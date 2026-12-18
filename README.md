@@ -25,7 +25,7 @@ Ferrisdesk is a desktop toolkit for **Windows 10 / 11**, written in Rust with th
 (no UI framework, everything is drawn by hand into layered windows). It is **compatible
 with most animated wallpapers**: the folded corner shows your live wallpaper on its back.
 
-> **Status: early version (0.1).** It runs daily on the author's machines, but expect rough edges.
+> **Status: early version (0.2).** It runs daily on the author's machines, but expect rough edges.
 > Feedback and issues are welcome.
 
 ## What's inside

@@ -25,7 +25,7 @@ Ferrisdesk est une boîte à outils de bureau pour **Windows 10 / 11**, écrite 
 (aucune bibliothèque d'interface : tout est dessiné à la main dans des fenêtres transparentes). Elle est
 **compatible avec la plupart des fonds d'écran animés** : le dos du coin replié affiche ton fond d'écran **en direct**.
 
-> **État : version de départ (0.1).** Elle tourne tous les jours chez l'auteur, mais il reste des aspérités.
+> **État : version de départ (0.2).** Elle tourne tous les jours chez l'auteur, mais il reste des aspérités.
 > Les retours et les tickets sont les bienvenus.
 
 ## Ce qu'il y a dedans

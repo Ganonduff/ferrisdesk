@@ -2,8 +2,8 @@
 1 ICON "assets/ferrisdesk.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -11,8 +11,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "Ferrisdesk"
       VALUE "ProductName", "Ferrisdesk"
-      VALUE "ProductVersion", "0.1.0"
-      VALUE "FileVersion", "0.1.0"
+      VALUE "ProductVersion", "0.2.0"
+      VALUE "FileVersion", "0.2.0"
       VALUE "OriginalFilename", "ferrisdesk.exe"
       VALUE "InternalName", "ferrisdesk"
     END
