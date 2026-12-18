@@ -92,6 +92,16 @@ pub fn stash_dir() -> PathBuf {
     p
 }
 
+/// Le dossier Téléchargements de l'utilisateur (même déplacé ailleurs).
+pub fn telechargements_dir() -> Option<PathBuf> {
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        (!s.is_empty()).then(|| PathBuf::from(s))
+    }
+}
+
 pub fn desktop_dir() -> PathBuf {
     unsafe {
         if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Desktop, KNOWN_FOLDER_FLAG(0), None) {
@@ -192,6 +202,7 @@ pub fn drag_out(hwnd: HWND, items: &[PathBuf]) {
             let consts: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| *p as *const _).collect();
             if let Ok(arr) = SHCreateShellItemArrayFromIDLists(&consts) {
                 if let Ok(data) = arr.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) {
+                    image_glissement(hwnd, &data, &items[0]);
                     let _ = SHDoDragDrop(hwnd, &data, None, DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK);
                 }
             }
@@ -199,6 +210,33 @@ pub fn drag_out(hwnd: HWND, items: &[PathBuf]) {
         for p in pidls {
             CoTaskMemFree(Some(p as *const c_void));
         }
+    }
+}
+
+/// L'image qui suit la souris : l'icône seule, sur fond transparent. Sans elle, Windows
+/// fabrique un grand carré blanc autour des images qui n'ont pas de vraie miniature.
+unsafe fn image_glissement(hwnd: HWND, data: &windows::Win32::System::Com::IDataObject, fichier: &Path) {
+    use windows::Win32::Foundation::{COLORREF, HANDLE, POINT, SIZE};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    let Some(icone) = file_icon(fichier) else { return };
+    let t = 48 * GetDpiForWindow(hwnd).max(96) as i32 / 96;
+    let mut c = crate::render::Canvas::new(t, t);
+    c.draw_image(&icone, 0, 0, t, 1.0, &|_, _| true);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: t, biHeight: -t, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let Ok(bmp) = CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0) else { return };
+    std::ptr::copy_nonoverlapping(c.px.as_ptr(), bits as *mut u32, c.px.len());
+    // 0xFFFFFFFF (CLR_NONE) : pas de couleur transparente, la transparence est dans l'image.
+    let image = SHDRAGIMAGE { sizeDragImage: SIZE { cx: t, cy: t }, ptOffset: POINT { x: t / 2, y: t / 2 }, hbmpDragImage: bmp, crColorKey: COLORREF(0xFFFF_FFFF) };
+    let pose = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).and_then(|h| h.InitializeFromBitmap(&image, data));
+    // En cas de réussite, l'image appartient à Windows.
+    if let Err(e) = pose {
+        let _ = DeleteObject(bmp);
+        crate::journal::log(&format!("Glisser-déposer : image non posée ({e})"));
     }
 }
 
@@ -404,6 +442,50 @@ pub fn set_autostart(on: bool) {
             let _ = RegDeleteValueW(hk, VALUE);
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Clic droit sur le bureau vide (clé de l'utilisateur, pas besoin d'admin)
+
+const CLE_BUREAU: &str = "Software\\Classes\\DesktopBackground\\Shell\\Ferrisdesk";
+
+/// Ajoute « Réglages de Ferrisdesk » au menu du bureau, ou l'enlève. Réécrit à chaque
+/// démarrage, car le programme a pu changer de dossier et l'utilisateur de langue.
+pub fn menu_bureau(on: bool) {
+    static FAIT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let exe = std::env::current_exe().unwrap_or_default().display().to_string();
+    let texte = crate::i18n::tr("Réglages de Ferrisdesk", "Ferrisdesk settings");
+    let voulu = if on { format!("{texte}|{exe}") } else { String::new() };
+    let Ok(mut fait) = FAIT.lock() else { return };
+    if fait.as_deref() == Some(voulu.as_str()) {
+        return;
+    }
+    let cle = |s: &str| wide(std::ffi::OsStr::new(s));
+    let ok = unsafe {
+        if on {
+            let commande = format!("{CLE_BUREAU}\\command");
+            [
+                (CLE_BUREAU, "MUIVerb", texte.to_string()),
+                (CLE_BUREAU, "Icon", format!("\"{exe}\",0")),
+                (CLE_BUREAU, "Position", "Bottom".to_string()),
+                (commande.as_str(), "", format!("\"{exe}\" --reglages")),
+            ]
+            .iter()
+            .all(|(c, nom, v)| {
+                let (c, nom, v) = (cle(c), cle(nom), cle(v));
+                RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(c.as_ptr()), PCWSTR(nom.as_ptr()), REG_SZ.0, Some(v.as_ptr() as *const c_void), (v.len() * 2) as u32) == ERROR_SUCCESS
+            })
+        } else {
+            let c = cle(CLE_BUREAU);
+            let r = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(c.as_ptr()));
+            r == ERROR_SUCCESS || r == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND
+        }
+    };
+    if ok {
+        *fait = Some(voulu);
+    } else {
+        crate::journal::log("Menu du bureau : clé de registre non modifiée");
+    }
 }
 
 // ---------------------------------------------------------------------------

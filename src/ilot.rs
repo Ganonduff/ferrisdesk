@@ -291,32 +291,19 @@ fn destroy(h: HWND) {
             if i.clip_listening {
                 let _ = RemoveClipboardFormatListener(h);
             }
+            crate::glisser::refuser(h);
             let _ = DestroyWindow(h);
         }
     }
 }
 
-fn create(ecran: &str) {
-    unsafe {
-        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let class = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(proc_),
-            hInstance: hinst,
-            hCursor: LoadCursorW(HINSTANCE::default(), IDC_HAND).unwrap_or_default(),
-            lpszClassName: w!("FerrisdeskIlot"),
-            ..Default::default()
-        };
-        RegisterClassExW(&class);
-        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_ACCEPTFILES;
-        let Ok(hwnd) = CreateWindowExW(ex, w!("FerrisdeskIlot"), w!("Ferrisdesk"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None) else {
-            return;
-        };
+impl Island {
+    fn nouveau(hwnd: HWND, ecran: &str) -> Self {
         let shelf = extras::shelf_load();
         let shelf_items = shelf.iter().map(|p| stash::load_item(p.clone())).collect();
         // Un minuteur peut déjà tourner sur un autre écran.
         let (timer, timer_done) = IL.with(|s| s.borrow().first().map(|i| (i.timer.clone(), i.timer_done))).unwrap_or_default();
-        let isl = Island {
+        Self {
             hwnd,
             ecran: ecran.to_string(),
             chef: false,
@@ -324,7 +311,7 @@ fn create(ecran: &str) {
             mon: RECT::default(),
             win: (0, 0, 1, 1),
             canvas: Canvas::new(1, 1),
-            surface: Surface::new(1, 1),
+            surface: unsafe { Surface::new(1, 1) },
             text: Text::new(),
             bold: Text::with_fonts(&["seguisb.ttf", "segoeuib.ttf", "segoeui.ttf"]),
             icons: Text::with_fonts(&["SegoeIcons.ttf", "segmdl2.ttf"]),
@@ -360,7 +347,28 @@ fn create(ecran: &str) {
             last_app: String::new(),
             app_icons: std::collections::HashMap::new(),
             pill_apps: Vec::new(),
+        }
+    }
+}
+
+fn create(ecran: &str) {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc_),
+            hInstance: hinst,
+            hCursor: LoadCursorW(HINSTANCE::default(), IDC_HAND).unwrap_or_default(),
+            lpszClassName: w!("FerrisdeskIlot"),
+            ..Default::default()
         };
+        RegisterClassExW(&class);
+        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_ACCEPTFILES;
+        let Ok(hwnd) = CreateWindowExW(ex, w!("FerrisdeskIlot"), w!("Ferrisdesk"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None) else {
+            return;
+        };
+        crate::glisser::accepter(hwnd, windows::Win32::System::Ole::DROPEFFECT_LINK, None);
+        let isl = Island::nouveau(hwnd, ecran);
         IL.with(|s| s.borrow_mut().push(isl));
         let _p = pour(hwnd);
         with(|i| {
@@ -643,8 +651,10 @@ impl Island {
             }
         }
         if cfg.ilot_perf {
-            let p = crate::sysinfo::perf();
-            out.push((9, self.text.measure(&perf_text(&p), 11.5 * k)));
+            let t = crate::perf::tuiles(&cfg.perf_mesures, &crate::sysinfo::perf());
+            if !t.is_empty() {
+                out.push((9, crate::perf::largeur_ligne(&mut self.text, &t, k)));
+            }
         }
         if cfg.ilot_batterie {
             if let Some((p, _)) = media::battery() {
@@ -1172,7 +1182,9 @@ impl Island {
                 }
                 9 => {
                     let p = crate::sysinfo::perf();
-                    self.label(false, *x, cy - 11.5 * k * 0.68, &perf_text(&p), 11.5 * k, lk.fg, 0.85 * op);
+                    crate::perf::avancer(&p);
+                    let t = crate::perf::tuiles(&config::get().perf_mesures, &p);
+                    crate::perf::ligne(&mut self.canvas, &mut self.text, &t, *x, cy, k, lk.fg, op);
                 }
                 n if n >= 100 => {
                     let i = (n - 100) as usize;
@@ -1669,57 +1681,10 @@ impl Island {
     }
 
     fn page_system(&mut self, lk: &Look, c: R4, op: f32, _e: f32) {
-        let k = self.k;
-        let (cx, cy, cw, ch) = c;
         let p = crate::sysinfo::perf();
-        let rows: Vec<(&str, Option<f32>, String, &std::collections::VecDeque<f32>, [u8; 3])> = vec![
-            (tr("Processeur", "CPU"), Some(p.cpu), format!("{:.0} %", p.cpu), &p.cpu_hist, [10, 132, 255]),
-            (tr("Carte graphique", "GPU"), p.gpu, p.gpu.map(|g| format!("{g:.0} %")).unwrap_or("—".into()), &p.gpu_hist, [175, 82, 222]),
-            ("RAM", Some(p.ram), format!("{:.1} / {:.0} Go", p.ram_used_gb, p.ram_total_gb), &p.ram_hist, [52, 199, 89]),
-            (
-                tr("Mémoire vidéo", "VRAM"),
-                match (p.vram_used_gb, p.vram_total_gb) {
-                    (Some(u), Some(t)) if t > 0.0 => Some(u / t * 100.0),
-                    _ => None,
-                },
-                match (p.vram_used_gb, p.vram_total_gb) {
-                    (Some(u), Some(t)) => format!("{u:.1} / {t:.0} Go"),
-                    _ => "—".into(),
-                },
-                &p.vram_hist,
-                [255, 159, 10],
-            ),
-        ];
-        let rh = ch / 4.0;
-        for (i, (name, pct, val, hist, col)) in rows.into_iter().enumerate() {
-            let y = cy + rh * i as f32;
-            self.label(false, cx, y + 2.0 * k, name, 12.0 * k, lk.fg, 0.75 * op);
-            let vw = self.bold.measure(&val, 12.0 * k);
-            self.label(true, cx + 118.0 * k - vw, y + 2.0 * k + 15.0 * k, &val, 12.0 * k, lk.fg, op);
-            // Petit graphique de la dernière minute.
-            let (gx, gw) = (cx + 130.0 * k, cw - 130.0 * k);
-            let (gy, gh) = (y + 4.0 * k, rh - 10.0 * k);
-            self.canvas.fill_round_rect(gx, gy, gw, gh, 5.0 * k, lk.fg, 0.06 * op);
-            let n = hist.len();
-            if n > 1 {
-                let step = gw / 59.0;
-                let x0 = gx + gw - step * (n - 1) as f32;
-                let mut prev: Option<(f32, f32)> = None;
-                for (j, v) in hist.iter().enumerate() {
-                    let px = x0 + step * j as f32;
-                    let py = gy + gh - gh * (v / 100.0).clamp(0.0, 1.0);
-                    self.canvas.fill_round_rect(px - step / 2.0, py, step + 0.5, gy + gh - py, 0.0, col, 0.18 * op);
-                    if let Some((ax, ay)) = prev {
-                        self.canvas.line(ax, ay, px, py, 1.6 * k, col, op);
-                    }
-                    prev = Some((px, py));
-                }
-            }
-            if pct.is_none() {
-                let na = tr("non disponible", "not available");
-                self.label(false, gx + 8.0 * k, gy + gh / 2.0 - 7.0 * k, na, 11.0 * k, lk.fg, 0.45 * op);
-            }
-        }
+        crate::perf::avancer(&p);
+        let t = crate::perf::tuiles(&config::get().perf_mesures, &p);
+        crate::perf::rangees(&mut self.canvas, &mut self.text, &mut self.bold, &t, c, self.k, lk.fg, op);
     }
 
     fn present(&mut self) {
@@ -1759,10 +1724,6 @@ impl Island {
             extras::brightness_set(b);
         }
     }
-}
-
-fn perf_text(p: &crate::sysinfo::Perf) -> String {
-    format!("CPU {:.0}%  RAM {:.0}%", p.cpu, p.ram)
 }
 
 /// Raccourcis système de l'onglet Applis : (nom, icône).
@@ -2331,4 +2292,16 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+}
+
+/// L'îlot replié de l'écran principal, dessiné hors écran (image du README).
+#[cfg(test)]
+pub(crate) fn vitrine() -> Canvas {
+    let mut i = Island::nouveau(HWND::default(), &ecrans::tous()[0].cle);
+    i.clock = clock_text(false);
+    i.relayout();
+    let (w, h) = i.target();
+    (i.w.x, i.h.x) = (w, h);
+    i.draw();
+    i.canvas
 }

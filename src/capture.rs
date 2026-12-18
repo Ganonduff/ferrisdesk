@@ -2,7 +2,7 @@
 //!
 //! La fenêtre de Ferrisdesk est exclue de la capture (WDA_EXCLUDEFROMCAPTURE),
 //! donc on récupère ce qu'il y a *sous* elle : le fond d'écran, y compris
-//! quand il est rendu par Wallpaper Engine.
+//! quand il est rendu par un programme de fonds animés.
 
 use windows::core::{factory, Interface, Result};
 use windows::Graphics::Capture::{

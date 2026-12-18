@@ -2,7 +2,7 @@
 name = "ferrisdesk"
 version = "0.1.0"
 edition = "2021"
-description = "Ton bureau Windows, en Rust : rabat, enclos, îlot, dock et widgets — compatible Wallpaper Engine"
+description = "Ton bureau Windows, en Rust : rabat, enclos, îlot, dock et widgets — compatible avec la plupart des fonds d'écran animés"
 repository = "https://github.com/Ganonduff/ferrisdesk"
 readme = "README.md"
 
@@ -10,6 +10,7 @@ readme = "README.md"
 fontdue = "0.9"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+windows-core = "0.58"
 
 [build-dependencies]
 embed-resource = "3"
@@ -28,6 +29,7 @@ features = [
     "Networking_Connectivity",
     "Storage_Streams",
     "Web_Http",
+    "Web_Http_Headers",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Win32_Devices_Display",
@@ -40,6 +42,8 @@ features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Media_Audio_Endpoints",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging_Appx",
@@ -57,6 +61,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_System_Variant",
@@ -65,11 +70,14 @@ features = [
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
+    "implement",
 ]
 
 [profile.release]

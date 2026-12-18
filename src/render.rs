@@ -52,6 +52,31 @@ impl Canvas {
 
     /// Mélange d'un pixel déjà prémultiplié, avec une opacité globale.
     #[inline]
+    /// Reflets d'une vitre : lumière en haut, bande oblique, bords brillants.
+    pub fn reflets(&mut self, s: f32) {
+        let (w, h) = (self.w as f32, self.h as f32);
+        let haut = (h * 0.45).min(90.0 * s);
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let (fx, fy) = (x as f32, y as f32);
+                let lumiere = 0.13 * (1.0 - fy / haut).max(0.0).powi(2);
+                // Bande oblique, aux bords adoucis.
+                let d = (fx + fy * 0.8 - w * 0.62).abs() / (w * 0.13).max(1.0);
+                let bande = 0.05 * (1.0 - d).clamp(0.0, 1.0);
+                let bord = if y == 0 {
+                    0.42
+                } else if y == self.h - 1 {
+                    0.16
+                } else if x == 0 || x == self.w - 1 {
+                    0.12 + 0.18 * (1.0 - fy / h)
+                } else {
+                    0.0
+                };
+                self.blend(x, y, [255, 255, 255], lumiere + bande + bord);
+            }
+        }
+    }
+
     pub fn blend_premul(&mut self, x: i32, y: i32, s: u32, op: f32) {
         if x < 0 || y < 0 || x >= self.w || y >= self.h {
             return;

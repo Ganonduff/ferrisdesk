@@ -1,0 +1,170 @@
+//! Pose un fichier à l'endroit précis du bureau où on l'a lâché.
+//!
+//! Déplacer un fichier dans le dossier Bureau ne dit pas à Windows où mettre son icône :
+//! il prend le premier emplacement libre. On attend donc que l'icône apparaisse, puis on
+//! demande à la vue du bureau de la placer sous le curseur.
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use windows::core::{Interface, PCWSTR, VARIANT};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Com::*;
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::*;
+
+use crate::{enclos, journal, stash};
+
+/// Un dépôt qui peut finir sur le bureau : ce que le bureau contenait avant.
+pub struct Pose {
+    avant: HashSet<PathBuf>,
+}
+
+fn fichiers() -> HashSet<PathBuf> {
+    std::fs::read_dir(stash::desktop_dir()).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default()
+}
+
+impl Pose {
+    /// À appeler avant le déplacement.
+    pub fn preparer() -> Self {
+        Self { avant: fichiers() }
+    }
+
+    /// À appeler après le déplacement : place les icônes arrivées entre-temps (leur nom a pu
+    /// changer en cas de doublon). Ne fait rien si (x, y) n'est pas sur le bureau : une fenêtre
+    /// ou un enclos a reçu le fichier. Ne bloque pas.
+    pub fn placer_nouveaux(self, x: i32, y: i32) {
+        if enclos::on_desktop(x, y).is_none() {
+            return;
+        }
+        std::thread::spawn(move || unsafe {
+            // L'Explorateur fait le déplacement de son côté, un peu après le lâcher.
+            let mut nouveaux: Vec<PathBuf> = Vec::new();
+            for _ in 0..40 {
+                nouveaux = fichiers().difference(&self.avant).cloned().collect();
+                if !nouveaux.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            for p in &nouveaux {
+                if let Err(e) = placer(p, x, y) {
+                    journal::log(&format!("Bureau : icône non placée ({e})"));
+                }
+            }
+            if com {
+                CoUninitialize();
+            }
+        });
+    }
+}
+
+unsafe fn vue() -> windows::core::Result<(IFolderView2, HWND)> {
+    let sw: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
+    let mut h = 0i32;
+    let disp = sw.FindWindowSW(&VARIANT::from(0i32 /* CSIDL_DESKTOP */), &VARIANT::default(), SWC_DESKTOP, &mut h, SWFO_NEEDDISPATCH)?;
+    let sp: IServiceProvider = disp.cast()?;
+    let browser: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser)?;
+    let v = browser.QueryActiveShellView()?;
+    let h = enclos::desktop_listview().unwrap_or(v.GetWindow()?);
+    Ok((v.cast()?, h))
+}
+
+unsafe fn placer(fichier: &Path, x: i32, y: i32) -> windows::core::Result<()> {
+    let (vue, liste) = vue()?;
+    let nom: Vec<u16> = fichier.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    SHParseDisplayName(PCWSTR(nom.as_ptr()), None, &mut pidl, 0, None)?;
+    let enfant = ILFindLastID(pidl) as *const ITEMIDLIST;
+
+    // L'Explorateur met un instant à montrer la nouvelle icône.
+    let mut r = vue.GetItemPosition(enfant).map(|_| ());
+    for _ in 0..60 {
+        if r.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        r = vue.GetItemPosition(enfant).map(|_| ());
+    }
+    if r.is_ok() {
+        // L'icône centrée sous le curseur, comme l'aperçu pendant le glissement.
+        let mut p = POINT { x, y };
+        let _ = ScreenToClient(liste, &mut p);
+        let (mut mode, mut taille) = (FOLDERVIEWMODE::default(), 48i32);
+        let _ = vue.GetViewModeAndIconSize(&mut mode, &mut taille);
+        p.x -= taille / 2;
+        p.y -= taille / 2;
+        // Windows l'a déjà mise au bon endroit (à une demi-case près) : on n'y touche plus.
+        let mut pas = POINT { x: 96, y: 96 };
+        let _ = vue.GetSpacing(&mut pas);
+        if vue.GetItemPosition(enfant).is_ok_and(|q| (q.x - p.x).abs() <= pas.x / 2 + 2 && (q.y - p.y).abs() <= pas.y / 2 + 2) {
+            CoTaskMemFree(Some(pidl as *const c_void));
+            return Ok(());
+        }
+        r = vue.SelectAndPositionItems(1, &enfant, Some(&p), SVSI_POSITIONITEM.0 as u32);
+    }
+    CoTaskMemFree(Some(pidl as *const c_void));
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe fn position(p: &Path) -> Option<(i32, i32)> {
+        let (v, _) = vue().ok()?;
+        let nom: Vec<u16> = p.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        SHParseDisplayName(PCWSTR(nom.as_ptr()), None, &mut pidl, 0, None).ok()?;
+        let r = v.GetItemPosition(ILFindLastID(pidl)).ok().map(|p| (p.x, p.y));
+        CoTaskMemFree(Some(pidl as *const c_void));
+        r
+    }
+
+    /// Pose deux vrais fichiers de test sur le bureau (puis les efface) :
+    /// `cargo test --release pose_reelle -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn pose_reelle() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let (v, l) = vue().unwrap();
+            println!("{} icône(s), drapeaux {:#x}, espacement {:?}, liste {:?}", v.ItemCount(SVGIO_ALLVIEW).unwrap(), v.GetCurrentFolderFlags().unwrap(), { let mut e = POINT::default(); let _ = v.GetSpacing(&mut e); (e.x, e.y) }, l);
+            let src = std::env::temp_dir().join("ferrisdesk-pose");
+            let _ = std::fs::create_dir_all(&src);
+            let bureau = stash::desktop_dir();
+            let cas = [("ferrisdesk test A.txt", 1000, 500), ("ferrisdesk test B.txt", 1010, 510), ("ferrisdesk test C.txt", 2900, 600)];
+            let mut vus = Vec::new();
+            for (n, x, y) in cas {
+                let f = src.join(n);
+                std::fs::write(&f, "test").unwrap();
+                let avant = fichiers();
+                assert!(stash::move_to(HWND::default(), &[f], &bureau));
+                assert_eq!(fichiers().difference(&avant).count(), 1);
+                placer(&bureau.join(n), x, y).unwrap();
+                std::thread::sleep(Duration::from_millis(2500));
+                let p = position(&bureau.join(n));
+                println!("{n} : lâché en ({x}, {y}), icône en {p:?}");
+                vus.push(p);
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            let apres: Vec<_> = cas.iter().map(|(n, ..)| position(&bureau.join(n))).collect();
+            for (n, ..) in cas {
+                let _ = std::fs::remove_file(bureau.join(n));
+            }
+            println!("3 s plus tard : {apres:?}");
+            // B est lâché sur A : Windows lui donne la place et décale A. B et C ne bougent plus.
+            assert_eq!(apres[1..], vus[1..]);
+            for (p, (_, x, y)) in vus.iter().zip(cas) {
+                let p = p.expect("icône absente du bureau");
+                // À une demi-case près (grille du bureau).
+                assert!((p.0 + 24 - x).abs() <= 50 && (p.1 + 24 - y).abs() <= 50, "{p:?} pour ({x}, {y})");
+            }
+        }
+    }
+}

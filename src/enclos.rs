@@ -32,7 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::config::{self, Effet, TailleIcones};
 use crate::i18n::tr;
 use crate::render::{Canvas, Text};
-use crate::{reglages, stash, Surface};
+use crate::menu_shell::{self, Choix};
+use crate::titre::{Cote, Rendu, Style};
+use crate::{glisser, reglages, stash, Surface};
 
 /// Message envoyé à la fenêtre principale par le crochet souris : double-clic quelque part.
 pub const WM_DESKTOP_DBLCLK: u32 = WM_APP + 4;
@@ -171,13 +173,15 @@ pub struct EnclosData {
     pub replie: bool,
     /// Verrouillée : ne bouge plus et ne change plus de taille.
     pub verrouille: bool,
+    /// Police, taille, alignement et visibilité du titre, propres à cet enclos.
+    pub titre: Style,
     /// Position et taille [x, y, largeur, hauteur] par résolution d'écran (« 2560x1440 »).
     pub places: HashMap<String, [i32; 4]>,
 }
 
 impl Default for EnclosData {
     fn default() -> Self {
-        Self { id: 0, nom: String::new(), dossier: None, regle: Regle::Aucune, teinte: Teinte::Sombre, replie: false, verrouille: false, places: HashMap::new() }
+        Self { id: 0, nom: String::new(), dossier: None, regle: Regle::Aucune, teinte: Teinte::Sombre, replie: false, verrouille: false, titre: Style::default(), places: HashMap::new() }
     }
 }
 
@@ -192,6 +196,21 @@ impl EnclosData {
                 d
             }
         }
+    }
+
+    /// Barre de titre masquée : le choix de cet enclos, sinon celui des réglages.
+    fn titre_masque(&self) -> bool {
+        self.titre.masque.unwrap_or_else(|| config::get().enclos_titre_masque)
+    }
+
+    /// Titre masqué : le montrer au passage de la souris ?
+    fn titre_survol(&self) -> bool {
+        self.titre.survol.unwrap_or_else(|| config::get().enclos_titre_survol)
+    }
+
+    /// Hauteur de la barre de titre, en pixels.
+    fn barre(&self, scale: f32) -> f32 {
+        self.titre.barre() * scale
     }
 
     fn is_group(&self) -> bool {
@@ -261,6 +280,8 @@ struct Enclos {
     /// Enclos repliée, dépliée le temps du survol.
     peek: bool,
     edit: HWND,
+    /// L'élément qu'on renomme avec `edit` (sinon : le titre de l'enclos).
+    renomme: Option<PathBuf>,
     /// Animation de hauteur en cours : (départ, arrivée, instant de départ).
     anim: Option<(f32, f32, std::time::Instant)>,
     /// Défilement visé (le défilement réel le rejoint en douceur).
@@ -272,6 +293,8 @@ struct Enclos {
     hover_in: bool,
     /// Visibilité de la barre de titre, de 0 à 1 (animée).
     title_t: f32,
+    /// Titre déjà dessiné (refait seulement s'il change).
+    rendu: Option<Rendu>,
 }
 
 struct State {
@@ -351,6 +374,7 @@ pub fn shutdown() {
         save_state(st);
         for f in &st.enclos {
             unsafe {
+                glisser::refuser(f.hwnd);
                 let _ = DestroyWindow(f.hwnd);
             }
         }
@@ -486,6 +510,7 @@ fn open_window(d: EnclosData) {
             return;
         };
         let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        let title_t = if d.titre_masque() { 0.0 } else { 1.0 };
         let f = Enclos {
             data: d,
             hwnd,
@@ -499,12 +524,14 @@ fn open_window(d: EnclosData) {
             press: None,
             peek: false,
             edit: HWND::default(),
+            renomme: None,
             anim: None,
             scroll_target: 0.0,
             btn_hover: 0,
             btn_press: 0,
             hover_in: false,
-            title_t: if config::get().enclos_titre_auto { 0.0 } else { 1.0 },
+            title_t,
+            rendu: None,
         };
         let hidden = with(|st| {
             st.enclos.push(f);
@@ -512,6 +539,7 @@ fn open_window(d: EnclosData) {
         })
         .unwrap_or(false);
         apply_effect(hwnd);
+        glisser::accepter(hwnd, windows::Win32::System::Ole::DROPEFFECT_MOVE, None);
         refresh(hwnd);
         set_height(hwnd, false);
         if !hidden {
@@ -544,11 +572,20 @@ pub(crate) unsafe fn apply_glass(hwnd: HWND, teinte: Teinte) {
     let backdrop = match effet {
         Effet::VerreDepoli => DWMSBT_TRANSIENTWINDOW,
         Effet::Flou => DWMSBT_MAINWINDOW,
-        Effet::Teinte => DWMSBT_NONE,
+        Effet::Teinte | Effet::VerreTransparent => DWMSBT_NONE,
     };
+    let clair = effet == Effet::VerreTransparent;
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop as *const _ as *const c_void, 4);
-    let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+    // Le cadre étendu porte le verre dépoli et le Mica. Pour une vitre claire, pas de cadre :
+    // Windows mélange alors notre image telle quelle avec ce qu'il y a derrière. (Ce mode
+    // s'appelle « flou », mais il ne floute que la région donnée, vide ici.)
+    let k = if clair { 0 } else { -1 };
+    let m = MARGINS { cxLeftWidth: k, cxRightWidth: k, cyTopHeight: k, cyBottomHeight: k };
     let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
+    let vide = CreateRectRgn(0, 0, -1, -1);
+    let flou = DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION, fEnable: clair.into(), hRgnBlur: vide, fTransitionOnMaximized: FALSE };
+    let _ = DwmEnableBlurBehindWindow(hwnd, &flou);
+    let _ = DeleteObject(vide);
     let round = DWMWCP_ROUND;
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const c_void, 4);
     let none: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
@@ -592,8 +629,7 @@ fn refresh(hwnd: HWND) -> bool {
 /// Hauteur réelle : juste le titre si l'enclos est replié.
 /// `animate` : l'enclos glisse en douceur jusqu'à sa nouvelle hauteur.
 unsafe fn set_height(hwnd: HWND, animate: bool) {
-    let Some((rolled, full, scale)) = with_enclos(hwnd, |f, _| (f.data.replie && !f.peek, place_for(&f.data), f.scale)) else { return };
-    let (title_h, _, _) = sizes(scale);
+    let Some((rolled, full, title_h)) = with_enclos(hwnd, |f, _| (f.data.replie && !f.peek, place_for(&f.data), f.data.barre(f.scale))) else { return };
     let mut r = RECT::default();
     let _ = GetWindowRect(hwnd, &mut r);
     let cur = (r.bottom - r.top) as f32;
@@ -650,9 +686,9 @@ fn locked(f: &Enclos) -> bool {
 
 /// Boutons du titre (coordonnées client) : (replier, cadenas). Le cadenas
 /// disparaît sur un enclos très étroite.
-fn title_buttons(w: f32, scale: f32) -> ((f32, f32, f32, f32), Option<(f32, f32, f32, f32)>) {
+fn title_buttons(w: f32, barre: f32, scale: f32) -> ((f32, f32, f32, f32), Option<(f32, f32, f32, f32)>) {
     let b = 22.0 * scale;
-    let y = 5.0 * scale;
+    let y = (barre - b) / 2.0;
     let roll = (w - b - 6.0 * scale, y, b, b);
     let lock = (w > 150.0 * scale).then(|| (w - 2.0 * b - 8.0 * scale, y, b, b));
     (roll, lock)
@@ -668,7 +704,7 @@ fn button_at(f: &Enclos, x: i32, y: i32) -> u8 {
     if f.title_t < 0.5 {
         return 0;
     }
-    let (roll, lock) = title_buttons(f.canvas.w as f32, f.scale);
+    let (roll, lock) = title_buttons(f.canvas.w as f32, f.data.barre(f.scale), f.scale);
     if in_rect(roll, x, y) {
         1
     } else if lock.is_some_and(|l| in_rect(l, x, y)) {
@@ -683,24 +719,36 @@ impl Enclos {
         self.data.replie && !self.peek
     }
 
-    /// La barre de titre doit-elle être visible ? (toujours, sauf option « au survol »)
+    /// La barre de titre doit-elle être visible ? Toujours, sauf si elle est masquée :
+    /// elle n'apparaît alors qu'au survol (si l'option est cochée), quand l'enclos est
+    /// replié (le titre sert d'étiquette) ou pendant qu'on le renomme.
     fn title_wanted(&self) -> bool {
-        !config::get().enclos_titre_auto || self.hover_in || self.data.replie || !self.edit.is_invalid()
+        !self.data.titre_masque() || (self.data.titre_survol() && self.hover_in) || self.data.replie || !self.edit.is_invalid()
+    }
+
+    /// Titre masqué et sans survol : une fine zone invisible en haut sert encore à
+    /// déplacer l'enclos (le menu clic droit donne le reste : renommer, replier…).
+    fn drag_strip(&self) -> f32 {
+        if self.data.titre_masque() && !self.data.titre_survol() && !self.data.replie {
+            14.0 * self.scale
+        } else {
+            0.0
+        }
     }
 
     /// Début du contenu : sous la barre de titre, ou tout en haut quand la
     /// barre n'apparaît qu'au survol (elle passe alors par-dessus les icônes).
     fn top(&self) -> f32 {
-        if config::get().enclos_titre_auto && !self.data.replie {
+        if self.data.titre_masque() && !self.data.replie {
             0.0
         } else {
-            sizes(self.scale).0
+            self.data.barre(self.scale)
         }
     }
 
     /// Hauteur actuelle de la barre de titre (elle glisse quand elle se cache).
     fn title_h(&self) -> f32 {
-        sizes(self.scale).0 * self.title_t
+        self.data.barre(self.scale) * self.title_t
     }
 
     /// Rectangle (x, y) de chaque case, en coordonnées client (sans le défilement).
@@ -741,19 +789,20 @@ impl Enclos {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
         let (w, h) = (rc.right.max(1), rc.bottom.max(1));
-        if self.canvas.w != w || self.canvas.h != h {
+        // (Sans fenêtre, dans les tests : la toile garde sa taille.)
+        if !self.hwnd.is_invalid() && (self.canvas.w != w || self.canvas.h != h) {
             self.canvas = Canvas::new(w, h);
             self.surface = unsafe { Surface::new(w, h) };
         }
+        let (w, h) = (self.canvas.w, self.canvas.h);
         let s = self.scale;
         let cfg = config::get();
         let tint = self.data.teinte.rgb();
         let fg = self.data.teinte.text();
-        let mut alpha = cfg.enclos_opacite as f32 / 100.0;
-        if cfg.enclos_effet == Effet::Teinte {
-            // Fond opaque : la teinte couvre tout.
-            alpha = 0.6 + alpha * 0.4;
-        }
+        let alpha = cfg.enclos_effet.voile(cfg.enclos_opacite);
+        let clair = cfg.enclos_effet == Effet::VerreTransparent;
+        // Sans flou derrière, le texte a besoin d'une ombre plus marquée.
+        let ombre = if clair { 0.85 } else { 0.55 };
         let (_, cell, icon_px) = sizes(s);
         let rolled = self.rolled();
         let top = self.top();
@@ -769,6 +818,9 @@ impl Enclos {
             c.fill_round_rect(0.0, hf - 1.0, wf, 1.0, 0.0, edge, 0.04);
             c.fill_round_rect(0.0, 0.0, 1.0, hf, 0.0, edge, 0.05);
             c.fill_round_rect(wf - 1.0, 0.0, 1.0, hf, 0.0, edge, 0.05);
+            if clair {
+                c.reflets(s);
+            }
         }
 
         if !rolled {
@@ -807,7 +859,7 @@ impl Enclos {
                     let x = cx + (cell - lw) / 2.0;
                     let y = cy + 6.0 * s + icon_px + 3.0 * s + k as f32 * font * 1.22;
                     if shadow {
-                        text.draw(c, x + 1.0, y + 1.0, line, font, [0, 0, 0], 0.55, &clip);
+                        text.draw(c, x + 1.0, y + 1.0, line, font, [0, 0, 0], ombre, &clip);
                     }
                     text.draw(c, x, y, line, font, fg, 1.0, &clip);
                 }
@@ -823,19 +875,19 @@ impl Enclos {
 
         // Barre de titre, dessinée en dernier : avec l'option « au survol », elle
         // glisse depuis le haut PAR-DESSUS les icônes, qui ne bougent pas.
-        self.draw_title(text, wf, tint, fg, alpha, shadow);
+        self.draw_title(wf, tint, fg, alpha, shadow);
         self.blit();
     }
 
-    fn draw_title(&mut self, text: &mut Text, wf: f32, tint: [u8; 3], fg: [u8; 3], alpha: f32, shadow: bool) {
+    fn draw_title(&mut self, wf: f32, tint: [u8; 3], fg: [u8; 3], alpha: f32, shadow: bool) {
         let s = self.scale;
         let cfg = config::get();
-        let base = sizes(s).0;
+        let base = self.data.barre(s);
         let tt = self.title_t;
         if tt < 0.02 {
             return;
         }
-        let overlay = cfg.enclos_titre_auto && !self.data.replie;
+        let overlay = self.data.titre_masque() && !self.data.replie;
         // Décalage vertical : la barre descend du haut quand elle apparaît.
         let yo = if overlay { -(1.0 - tt) * base } else { 0.0 };
         let rolled = self.rolled();
@@ -848,8 +900,7 @@ impl Enclos {
         // En surimpression, la barre est plus opaque pour bien se détacher des icônes.
         let strip_a = if overlay { (alpha + 0.45).min(0.92) * tt } else { (alpha + 0.18).min(0.95) };
         c.fill_round_rect(0.0, yo, wf, base, 0.0, tint, strip_a);
-        let all = |_: i32, _: i32| true;
-        let (roll_b, lock_b) = title_buttons(wf, s);
+        let (roll_b, lock_b) = title_buttons(wf, base, s);
         let is_locked = self.data.verrouille || cfg.enclos_verrou;
         for (k, r) in [(1u8, Some(roll_b)), (2u8, lock_b)] {
             let Some(r) = r else { continue };
@@ -879,33 +930,31 @@ impl Enclos {
                 c.line(cx + ax * 0.45, top, cx + ax, top + 2.5 * s, lw, fg, op);
             }
         }
-        // Titre centré, raccourci avec « … » s'il ne tient pas.
-        let fs = 13.0 * s;
-        let room = if lock_b.is_some() { wf - 2.0 * (2.0 * 22.0 + 14.0) * s } else { wf - 2.0 * (22.0 + 10.0) * s };
-        let max_w = room.max(20.0 * s);
-        let mut tline = title.clone();
-        if text.measure(&tline, fs) > max_w {
-            let mut chars: Vec<char> = title.chars().collect();
-            while !chars.is_empty() {
-                chars.pop();
-                tline = format!("{}…", chars.iter().collect::<String>().trim_end());
-                if text.measure(&tline, fs) <= max_w {
-                    break;
-                }
-            }
-        }
-        let tw = text.measure(&tline, fs);
-        let ty = yo + (base - fs * 1.3) / 2.0;
+        // Place du titre : entre le bord gauche et les boutons. Au centre, la même marge des
+        // deux côtés, pour qu'il soit au milieu de l'enclos.
+        let bord = 12.0 * s;
+        let droite = lock_b.unwrap_or(roll_b).0 - 8.0 * s;
+        let cote = self.data.titre.cote;
+        let max_w = if cote == Cote::Centre { wf - 2.0 * (wf - droite) } else { droite - bord };
+        self.rendu = Rendu::nouveau(self.rendu.take(), &title, &self.data.titre, s, max_w.max(20.0 * s));
+        let Some(r) = &self.rendu else { return };
+        let x = match cote {
+            Cote::Gauche => bord,
+            Cote::Centre => (wf - r.largeur()) / 2.0,
+            Cote::Droite => droite - r.largeur(),
+        };
+        let y = yo + (base - r.hauteur()) / 2.0;
         if shadow {
-            text.draw(c, (wf - tw) / 2.0 + 1.0, ty + 1.0, &tline, fs, [0, 0, 0], 0.45 * tt, &all);
+            let ombre = if cfg.enclos_effet == Effet::VerreTransparent { 0.8 } else { 0.45 };
+            r.poser(c, x + 1.0, y + 1.0, [0, 0, 0], ombre * tt);
         }
-        text.draw(c, (wf - tw) / 2.0, ty, &tline, fs, fg, 0.95 * tt, &all);
+        r.poser(c, x, y, fg, 0.95 * tt);
     }
 
     fn blit(&mut self) {
         let (w, h) = (self.canvas.w, self.canvas.h);
         unsafe {
-            if self.surface.bits.is_null() {
+            if self.surface.bits.is_null() || self.hwnd.is_invalid() {
                 return;
             }
             std::ptr::copy_nonoverlapping(self.canvas.px.as_ptr(), self.surface.bits, (w * h) as usize);
@@ -1053,7 +1102,7 @@ fn class_of(h: HWND) -> String {
 }
 
 /// Le point (écran) est-il sur le bureau lui-même (pas sur une fenêtre) ?
-fn on_desktop(x: i32, y: i32) -> Option<HWND> {
+pub(crate) fn on_desktop(x: i32, y: i32) -> Option<HWND> {
     unsafe {
         let h = WindowFromPoint(POINT { x, y });
         if h.is_invalid() {
@@ -1166,6 +1215,8 @@ pub fn desktop_up(x: i32, y: i32) {
     }
     e.push(Entry::Item(3, tr("Créer un enclos dossier ici…", "Create a folder pen here…"), false));
     e.push(Entry::Sep);
+    e.push(Entry::Sub(tr("Créer un widget ici", "Create a widget here"), crate::widgets::menu_sortes(10)));
+    e.push(Entry::Sep);
     e.push(Entry::Item(4, tr("Annuler", "Cancel"), false));
     match show_menu(main, &e) {
         1 => create_at(None, Some(r), &[]),
@@ -1175,6 +1226,7 @@ pub fn desktop_up(x: i32, y: i32) {
                 create_at(Some(p), Some(r), &[]);
             }
         }
+        n @ 10..=19 => crate::widgets::create_at((n - 10) as usize, Some(r)),
         _ => {}
     }
 }
@@ -1224,7 +1276,7 @@ pub fn toggle_hidden() {
 }
 
 /// La liste d'icônes du bureau (SysListView32 sous SHELLDLL_DefView).
-fn desktop_listview() -> Option<HWND> {
+pub(crate) fn desktop_listview() -> Option<HWND> {
     unsafe {
         let find_in = |parent: HWND| -> Option<HWND> {
             let view = FindWindowExW(parent, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null()).ok()?;
@@ -1269,6 +1321,8 @@ fn wide(s: &str) -> Vec<u16> {
 
 pub(crate) enum Entry<'a> {
     Item(u32, &'a str, bool),
+    /// Élément grisé (titre de section, commande indisponible).
+    Off(&'a str),
     Sep,
     Sub(&'a str, Vec<Entry<'a>>),
 }
@@ -1281,6 +1335,10 @@ unsafe fn build(m: HMENU, entries: &[Entry]) {
                 let flags = if *checked { MF_STRING | MF_CHECKED } else { MF_STRING };
                 let _ = AppendMenuW(m, flags, *id as usize, PCWSTR(wl.as_ptr()));
             }
+            Entry::Off(label) => {
+                let wl = wide(label);
+                let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, PCWSTR(wl.as_ptr()));
+            }
             Entry::Sep => {
                 let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
             }
@@ -1292,6 +1350,24 @@ unsafe fn build(m: HMENU, entries: &[Entry]) {
                 }
             }
         }
+    }
+}
+
+/// Comme `show_menu`, mais le bas du menu s'aligne sur `y` (écran) si on le donne : le dock s'en sert pour
+/// ouvrir le menu au-dessus de l'icône agrandie par la loupe.
+pub(crate) fn show_menu_bas_en(hwnd: HWND, entries: &[Entry], y: Option<i32>) -> u32 {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return 0 };
+        build(m, entries);
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        if let Some(y) = y {
+            pt.y = y;
+        }
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None).0 as u32;
+        let _ = DestroyMenu(m);
+        cmd
     }
 }
 
@@ -1317,6 +1393,7 @@ fn enclos_menu(hwnd: HWND) {
         Entry::Item(2, if data.replie { tr("Déplier", "Unroll") } else { tr("Replier", "Roll up") }, false),
         Entry::Item(10, tr("Verrouiller", "Lock"), data.verrouille),
         Entry::Sub(tr("Couleur", "Color"), teintes),
+        Entry::Sub(tr("Barre de titre", "Title bar"), menu_titre(&data)),
     ];
     if data.is_group() {
         e.push(Entry::Sub(tr("Règle de tri", "Sorting rule"), regles));
@@ -1360,6 +1437,7 @@ fn enclos_menu(hwnd: HWND) {
                 unsafe { apply_effect(hwnd) };
             }
         }
+        300..=399 => changer_titre(hwnd, cmd, data),
         200..=299 => {
             if let Some(r) = REGLES.get((cmd - 200) as usize) {
                 with_enclos(hwnd, |f, _| f.data.regle = *r);
@@ -1373,22 +1451,75 @@ fn enclos_menu(hwnd: HWND) {
     }
 }
 
-fn item_menu(hwnd: HWND, idx: usize) {
-    let Some((path, group)) = with_enclos(hwnd, |f, _| f.items.get(idx).map(|it| (it.path.clone(), f.data.is_group()))).flatten() else { return };
-    let mut e = vec![Entry::Item(1, tr("Ouvrir", "Open"), false), Entry::Item(2, tr("Afficher dans l'Explorateur", "Show in File Explorer"), false)];
-    if group {
-        e.push(Entry::Item(3, tr("Remettre sur le bureau", "Put back on the desktop"), false));
+/// Sous-menu « Barre de titre » : le style de cet enclos seulement.
+fn menu_titre(data: &EnclosData) -> Vec<Entry<'static>> {
+    let t = &data.titre;
+    let mut e = vec![
+        Entry::Item(300, tr("Police et taille…", "Font and size…"), false),
+        Entry::Item(301, tr("Gras", "Bold"), t.gras),
+        Entry::Item(302, tr("Italique", "Italic"), t.italique),
+        Entry::Item(303, tr("Souligné", "Underline"), t.souligne),
+        Entry::Sep,
+        Entry::Item(304, tr("À gauche", "Left"), t.cote == Cote::Gauche),
+        Entry::Item(305, tr("Au centre", "Center"), t.cote == Cote::Centre),
+        Entry::Item(306, tr("À droite", "Right"), t.cote == Cote::Droite),
+        Entry::Sep,
+        Entry::Item(307, tr("Masquer la barre de titre", "Hide the title bar"), data.titre_masque()),
+    ];
+    if data.titre_masque() {
+        e.push(Entry::Item(308, tr("La montrer au passage de la souris", "Show it when the mouse passes over"), data.titre_survol()));
     }
     e.push(Entry::Sep);
-    e.push(Entry::Item(4, tr("Options de l'enclos…", "Pen options…"), false));
-    match show_menu(hwnd, &e) {
-        1 => stash::open(&path),
-        2 => stash::reveal(&path),
-        3 => {
+    e.push(Entry::Item(309, tr("Revenir au style par défaut", "Back to the default style"), false));
+    e
+}
+
+/// Commande du sous-menu « Barre de titre ».
+fn changer_titre(hwnd: HWND, cmd: u32, data: EnclosData) {
+    let mut t = data.titre.clone();
+    match cmd {
+        300 => {
+            if !t.choisir(hwnd) {
+                return;
+            }
+        }
+        301 => t.gras = !t.gras,
+        302 => t.italique = !t.italique,
+        303 => t.souligne = !t.souligne,
+        304 => t.cote = Cote::Gauche,
+        305 => t.cote = Cote::Centre,
+        306 => t.cote = Cote::Droite,
+        307 => t.masque = Some(!data.titre_masque()),
+        308 => t.survol = Some(!data.titre_survol()),
+        309 => t = Style::default(),
+        _ => return,
+    }
+    with_enclos(hwnd, |f, _| f.data.titre = t);
+    save();
+    unsafe {
+        // Replié, l'enclos a la hauteur de son titre ; et la barre a pu apparaître ou se cacher.
+        set_height(hwnd, false);
+        SetTimer(hwnd, ANIM_TIMER, 8, None);
+    }
+}
+
+fn item_menu(hwnd: HWND, idx: usize) {
+    let Some((path, group)) = with_enclos(hwnd, |f, _| f.items.get(idx).map(|it| (it.path.clone(), f.data.is_group()))).flatten() else { return };
+    // Le menu de Windows pour ce fichier, puis nos commandes.
+    let mut e = vec![(2, tr("Afficher dans l'Explorateur", "Show in File Explorer"))];
+    if group {
+        e.push((3, tr("Remettre sur le bureau", "Put back on the desktop")));
+    }
+    e.push((4, tr("Options de l'enclos…", "Pen options…")));
+    match menu_shell::montrer(&path, &e) {
+        Choix::Windows => refresh_all(), // supprimé, coupé... (sinon vu dans les 2 secondes)
+        Choix::Renommer => renommer_element(hwnd, &path),
+        Choix::Notre(2) => stash::reveal(&path),
+        Choix::Notre(3) => {
             stash::move_to(hwnd, &[path], &stash::desktop_dir());
             refresh_all();
         }
-        4 => enclos_menu(hwnd),
+        Choix::Notre(4) => enclos_menu(hwnd),
         _ => {}
     }
 }
@@ -1425,6 +1556,7 @@ fn delete(hwnd: HWND, data: &EnclosData, count: usize) {
         save_state(st);
     });
     unsafe {
+        glisser::refuser(hwnd);
         let _ = DestroyWindow(hwnd);
     }
 }
@@ -1451,24 +1583,78 @@ fn toggle_lock(hwnd: HWND) {
 // Renommage (une petite zone de texte sur le titre)
 
 fn start_rename(hwnd: HWND) {
-    let Some((nom, scale)) = with_enclos(hwnd, |f, _| (f.data.nom.clone(), f.scale)) else { return };
+    let Some((nom, scale, title_h, style)) = with_enclos(hwnd, |f, _| (f.data.nom.clone(), f.scale, f.data.barre(f.scale), f.data.titre.clone())) else { return };
     unsafe {
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        let (title_h, _, _) = sizes(scale);
-        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let text = wide(&nom);
-        let style = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | ES_CENTER as u32 | ES_AUTOHSCROLL as u32);
         let pad = (6.0 * scale) as i32;
+        let cadre = RECT { left: pad * 2, top: pad, right: rc.right - pad * 2, bottom: title_h as i32 - pad };
+        ouvrir_saisie(hwnd, &wide(&nom), cadre, scale, -1, &style);
+    }
+}
+
+/// Nom affiché d'un fichier (les raccourcis sans leur extension) et l'extension cachée.
+fn nom_affiche(chemin: &Path) -> (String, &'static str) {
+    let nom = chemin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    for ext in [".lnk", ".url"] {
+        if let Some(n) = nom.strip_suffix(ext) {
+            return (n.to_string(), ext);
+        }
+    }
+    (nom, "")
+}
+
+/// Renomme un fichier ou un dossier. Jamais par-dessus un autre ; changer seulement les
+/// majuscules est permis.
+fn renommer_fichier(ancien: &Path, nom: &str) -> bool {
+    let (avant, ext) = nom_affiche(ancien);
+    let nouveau = ancien.with_file_name(format!("{nom}{ext}"));
+    let permis = !nom.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']);
+    permis && (!nouveau.exists() || nom.to_lowercase() == avant.to_lowercase()) && std::fs::rename(ancien, &nouveau).is_ok()
+}
+
+/// Ouvre la saisie d'un nouveau nom, directement sous l'icône de l'élément.
+fn renommer_element(hwnd: HWND, chemin: &Path) {
+    let place = with_enclos(hwnd, |f, _| {
+        let i = f.items.iter().position(|it| it.path == *chemin)?;
+        let (cells, _) = f.cells();
+        let (cx, cy) = *cells.get(i)?;
+        f.renomme = Some(chemin.to_path_buf());
+        Some((f.scale, cx, cy - f.scroll))
+    });
+    let Some((scale, cx, cy)) = place.flatten() else { return };
+    let (_, cell, icone) = sizes(scale);
+    let (nom, _) = nom_affiche(chemin);
+    // Comme Windows : l'extension d'un fichier n'est pas sélectionnée.
+    let fin = match nom.rfind('.') {
+        Some(p) if p > 0 && !chemin.is_dir() => nom[..p].encode_utf16().count() as isize,
+        _ => -1,
+    };
+    let haut = (cy + icone + 10.0 * scale) as i32;
+    let cadre = RECT { left: cx as i32, top: haut, right: (cx + cell) as i32, bottom: haut + (20.0 * scale) as i32 };
+    ouvrir_saisie(hwnd, &wide(&nom), cadre, scale, fin, &Style::default());
+}
+
+/// Champ de saisie dans l'enclos. `fin` : fin de la partie sélectionnée (-1 : tout).
+fn ouvrir_saisie(hwnd: HWND, text: &[u16], cadre: RECT, scale: f32, fin: isize, style: &Style) {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let cote = match style.cote {
+            Cote::Gauche => ES_LEFT,
+            Cote::Centre => ES_CENTER,
+            Cote::Droite => ES_RIGHT,
+        };
+        let police = style.police_gdi(scale);
+        let style = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | cote as u32 | ES_AUTOHSCROLL as u32);
         let Ok(edit) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
             PCWSTR(text.as_ptr()),
             style,
-            pad * 2,
-            pad,
-            rc.right - pad * 4,
-            title_h as i32 - pad * 2,
+            cadre.left,
+            cadre.top,
+            cadre.right - cadre.left,
+            cadre.bottom - cadre.top,
             hwnd,
             HMENU::default(),
             hinst,
@@ -1476,14 +1662,13 @@ fn start_rename(hwnd: HWND) {
         ) else {
             return;
         };
-        let font = CreateFontW((-13.0 * scale) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, 0, 0, CLEARTYPE_QUALITY.0 as u32, 0, w!("Segoe UI"));
-        SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        SendMessageW(edit, WM_SETFONT, WPARAM(police.0 as usize), LPARAM(1));
         let _ = SetWindowSubclass(edit, Some(edit_proc), 1, 0);
         with_enclos(hwnd, |f, _| f.edit = edit);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(edit);
         const EM_SETSEL: u32 = 0x00B1;
-        SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+        SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(fin));
     }
 }
 
@@ -1509,24 +1694,36 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 fn finish_rename(hwnd: HWND, keep: bool) {
-    let Some(edit) = with_enclos(hwnd, |f, _| std::mem::take(&mut f.edit)) else { return };
+    let Some((edit, element)) = with_enclos(hwnd, |f, _| (std::mem::take(&mut f.edit), f.renomme.take())) else { return };
     if edit.is_invalid() {
         return;
     }
+    let mut refuse = false;
     unsafe {
         if keep {
             let mut buf = [0u16; 256];
             let n = GetWindowTextW(edit, &mut buf);
             let name = String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string();
-            // Un nom vide est permis : l'enclos n'a alors pas de titre.
-            with_enclos(hwnd, |f, _| f.data.nom = name.clone());
-            let t = wide(&name);
-            let _ = SetWindowTextW(hwnd, PCWSTR(t.as_ptr()));
-            save();
+            if let Some(ancien) = &element {
+                refuse = !name.is_empty() && name != nom_affiche(ancien).0 && !renommer_fichier(ancien, &name);
+            } else {
+                // Un nom vide est permis : l'enclos n'a alors pas de titre.
+                with_enclos(hwnd, |f, _| f.data.nom = name.clone());
+                let t = wide(&name);
+                let _ = SetWindowTextW(hwnd, PCWSTR(t.as_ptr()));
+                save();
+            }
         }
         let _ = RemoveWindowSubclass(edit, Some(edit_proc), 1);
         let _ = DestroyWindow(edit);
         let _ = InvalidateRect(hwnd, None, false);
+        if element.is_some() {
+            refresh_all();
+        }
+        if refuse {
+            let m = wide(tr("Ce nom n'est pas possible : il est déjà pris, interdit par Windows, ou le fichier est ouvert.", "This name can't be used: it is already taken, not allowed by Windows, or the file is open."));
+            MessageBoxW(hwnd, PCWSTR(m.as_ptr()), w!("Ferrisdesk"), MB_OK | MB_ICONWARNING);
+        }
     }
 }
 
@@ -1664,7 +1861,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 let (sx, sy) = client_pt(lp);
                 let mut r = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut r);
-                let Some((scale, rolled, is_locked)) = with_enclos(hwnd, |f, _| (f.scale, f.rolled(), locked(f))) else {
+                let Some((scale, rolled, is_locked, title_h)) = with_enclos(hwnd, |f, _| (f.scale, f.rolled(), locked(f), f.title_h().max(f.drag_strip()))) else {
                     return LRESULT(HTCLIENT as isize);
                 };
                 let mut pt = POINT { x: sx, y: sy };
@@ -1677,7 +1874,6 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     return LRESULT(HTCLIENT as isize);
                 }
                 let b = (6.0 * scale) as i32;
-                let title_h = with_enclos(hwnd, |f, _| f.title_h()).unwrap_or(sizes(scale).0);
                 let (x, y) = (sx - r.left, sy - r.top);
                 let (w, h) = (r.right - r.left, r.bottom - r.top);
                 let (l, rt, t, bt) = (x < b, x >= w - b, y < b, y >= h - b && !rolled);
@@ -1935,5 +2131,165 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Un enclos fictif, dessiné hors écran (image du README).
+    pub(crate) fn vitrine(nom: &str, items: Vec<stash::Item>, w: i32, h: i32) -> Canvas {
+        let mut e = unsafe { essai(Style { gras: true, ..Default::default() }, false, (w, h), HWND::default()) };
+        e.data.nom = nom.into();
+        e.items = items;
+        e.paint(&mut Text::new());
+        e.canvas
+    }
+
+    /// Un enclos de test, sans l'enregistrer.
+    unsafe fn essai(style: Style, replie: bool, taille: (i32, i32), hwnd: HWND) -> Enclos {
+        Enclos {
+            data: EnclosData { nom: "Documents".into(), titre: style, replie, ..Default::default() },
+            hwnd,
+            scale: 1.0,
+            listing: Vec::new(),
+            items: Vec::new(),
+            canvas: Canvas::new(taille.0, taille.1),
+            surface: Surface::new(taille.0, taille.1),
+            scroll: 0.0,
+            hover: None,
+            press: None,
+            peek: false,
+            edit: HWND::default(),
+            renomme: None,
+            anim: None,
+            scroll_target: 0.0,
+            btn_hover: 0,
+            btn_press: 0,
+            hover_in: false,
+            title_t: 1.0,
+            rendu: None,
+        }
+    }
+
+    /// Planche de barres de titre, dessinée hors écran :
+    /// `FERRISDESK_RENDU=dossier cargo test --release rendu_titres -- --ignored`
+    #[test]
+    #[ignore]
+    fn rendu_titres() {
+        let d = Style::default;
+        let styles = [
+            d(),
+            Style { cote: Cote::Gauche, gras: true, ..d() },
+            Style { cote: Cote::Droite, italique: true, ..d() },
+            Style { souligne: true, police: "Georgia".into(), taille: 18.0, ..d() },
+            Style { cote: Cote::Gauche, police: "Comic Sans MS".into(), taille: 28.0, gras: true, italique: true, souligne: true, ..d() },
+            Style { cote: Cote::Droite, taille: 48.0, ..d() },
+        ];
+        let mut planche = Canvas::new(360, 430);
+        let mut y0 = 4;
+        for st in styles {
+            let h = st.barre() as i32;
+            let mut e = unsafe { essai(st, false, (340, h), HWND::default()) };
+            e.draw_title(340.0, [14, 14, 18], [250, 250, 252], 0.35, true);
+            for y in 0..h {
+                for x in 0..340 {
+                    planche.blend_premul(x + 10, y + y0, e.canvas.px[(y * 340 + x) as usize], 1.0);
+                }
+            }
+            y0 += h + 8;
+        }
+        crate::render::enregistrer(&planche, "titres");
+    }
+
+    /// Le vrai enclos, sauf qu'il reste devant les autres fenêtres.
+    unsafe extern "system" fn proc_essai(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if m == WM_WINDOWPOSCHANGING { DefWindowProcW(h, m, wp, lp) } else { proc_(h, m, wp, lp) }
+    }
+
+    unsafe extern "system" fn proc_fond(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if m == WM_PAINT {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            for i in 0..24 {
+                let b = CreateSolidBrush(COLORREF([0x0030_90F0, 0x00C0_5020, 0x0040_B060][i % 3]));
+                FillRect(dc, &RECT { left: i as i32 * 20, top: 0, right: i as i32 * 20 + 20, bottom: 400 }, b);
+                let _ = DeleteObject(b);
+            }
+            let _ = EndPaint(h, &ps);
+            return LRESULT(0);
+        }
+        DefWindowProcW(h, m, wp, lp)
+    }
+
+    /// Les quatre effets, photographiés à l'écran devant des rayures (fenêtres visibles 4 s).
+    /// LOCALAPPDATA doit désigner un dossier d'essai, pour ne pas toucher aux vrais réglages.
+    #[test]
+    #[ignore]
+    fn rendu_effets() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            for (nom, p) in [(w!("EssaiEnclos"), proc_essai as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (w!("EssaiFond"), proc_fond)] {
+                RegisterClassExW(&WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(p), hInstance: hinst, lpszClassName: nom, ..Default::default() });
+            }
+            let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+            let fond = CreateWindowExW(ex, w!("EssaiFond"), w!(""), WS_POPUP, 700, 350, 480, 240, HWND::default(), HMENU::default(), hinst, None).unwrap();
+            let h = CreateWindowExW(ex, w!("EssaiEnclos"), w!(""), WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN, 740, 380, 400, 180, HWND::default(), HMENU::default(), hinst, None).unwrap();
+            let mut e = essai(Style { cote: Cote::Gauche, gras: true, ..Default::default() }, false, (400, 180), h);
+            e.items = [r"C:\Windows", r"C:\Windows\notepad.exe", r"C:\Windows\win.ini"].iter().map(|p| stash::load_item(p.into())).collect();
+            ST.with(|s| *s.borrow_mut() = Some(State { enclos: vec![e], text: Text::new(), hidden: false, main: HWND::default(), seen: HashSet::new() }));
+            for (nom, effet) in [("depoli", Effet::VerreDepoli), ("mica", Effet::Flou), ("opaque", Effet::Teinte), ("clair", Effet::VerreTransparent), ("depoli2", Effet::VerreDepoli)] {
+                config::update(|c| c.enclos_effet = effet);
+                apply_effect(h);
+                let _ = ShowWindow(fond, SW_SHOWNOACTIVATE);
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(h, HWND_TOPMOST, 740, 380, 400, 180, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                let _ = InvalidateRect(h, None, false);
+                let t0 = std::time::Instant::now();
+                while t0.elapsed().as_millis() < 750 {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let photo = Surface::new(480, 240);
+                let ecran = GetDC(HWND::default());
+                let _ = BitBlt(photo.dc, 0, 0, 480, 240, ecran, 700, 350, SRCCOPY);
+                ReleaseDC(HWND::default(), ecran);
+                let mut c = Canvas::new(480, 240);
+                for (d, s) in c.px.iter_mut().zip(std::slice::from_raw_parts(photo.bits, 480 * 240)) {
+                    *d = s | 0xFF00_0000;
+                }
+                crate::render::enregistrer(&c, nom);
+            }
+            let _ = DestroyWindow(h);
+            let _ = DestroyWindow(fond);
+        }
+    }
+
+    #[test]
+    fn renommer_un_element() {
+        let d = std::env::temp_dir().join(format!("ferrisdesk-renommer-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for n in ["a.txt", "b.txt", "Atlas.lnk"] {
+            std::fs::write(d.join(n), n).unwrap();
+        }
+        assert_eq!(nom_affiche(&d.join("Atlas.lnk")), ("Atlas".to_string(), ".lnk"));
+        // Un raccourci garde son extension cachée.
+        assert!(renommer_fichier(&d.join("Atlas.lnk"), "Atlas 2"));
+        assert!(d.join("Atlas 2.lnk").exists());
+        // Jamais par-dessus un autre fichier, ni hors du dossier.
+        assert!(!renommer_fichier(&d.join("a.txt"), "b.txt"));
+        assert!(!renommer_fichier(&d.join("a.txt"), "..\\c.txt"));
+        assert_eq!(std::fs::read_to_string(d.join("b.txt")).unwrap(), "b.txt");
+        // Changer seulement les majuscules.
+        assert!(renommer_fichier(&d.join("a.txt"), "A.txt"));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -14,11 +14,16 @@
   <a href="https://ganonduff.github.io/ferrisdesk/">Website</a>
 </p>
 
+<p align="center">
+  <img src="docs/img/desktop.png" alt="A desktop with Ferrisdesk: clear-glass pens, the open flap, the island, two widgets and the dock">
+  <br><sub>Drawn by Ferrisdesk's own rendering code, with made-up apps, files and wallpaper.</sub>
+</p>
+
 ---
 
 Ferrisdesk is a desktop toolkit for **Windows 10 / 11**, written in Rust with the raw Win32 API
-(no UI framework, everything is drawn by hand into layered windows). It is **compatible with
-Wallpaper Engine**: the folded corner shows your live wallpaper on its back.
+(no UI framework, everything is drawn by hand into layered windows). It is **compatible
+with most animated wallpapers**: the folded corner shows your live wallpaper on its back.
 
 > **Status: early version (0.1).** It runs daily on the author's machines, but expect rough edges.
 > Feedback and issues are welcome.
@@ -27,12 +32,14 @@ Wallpaper Engine**: the folded corner shows your live wallpaper on its back.
 
 | Feature | What it does |
 |---|---|
-| **Flap** (*rabat*) | Fold back a corner of your desktop and keep files under it. The back of the flap shows your wallpaper **live**, Wallpaper Engine included. Drag files onto the corner to stash them. |
-| **Pens** (*Enclos*) | Frosted-glass boxes on the desktop that group your icons. A *group* pen keeps its files in its own folder; a *folder* pen shows an existing folder (Downloads…). Roll them up with a double-click on the title, hide them (and the desktop icons) with a double-click on the empty desktop, sort with rules, draw a rectangle to create one. Acrylic, Mica or solid look. |
-| **Island** (*Îlot*) | A pill, a notch or a bar at the top of the screen: clock, now playing, battery, timer. Click it for tabs: Home (media + volume), Timer (countdown, Pomodoro, stopwatch), Shelf (files you drop on it), Clipboard history, Controls (Wi-Fi, Bluetooth, dark mode, brightness, screenshot, lock). Optional weather and CPU/memory. |
-| **Dock** | A macOS-style dock: pinned apps, running apps with a dot, magnification, window previews on hover, badges (Recycle Bin, unread, attention), one dock per screen. It can **replace the Windows taskbar** — it then hosts the **notification area** itself (app tray icons, network, volume, clock). |
-| **Widgets** | Analog or digital clock, calendar with the events of an `.ics` file or link, checklist memo. |
+| **Flap** (*rabat*) | Fold back a corner of your desktop and keep files under it. The back of the flap shows your wallpaper **live**, animated ones included. Drag files onto the corner to stash them: each one stays where you put it. |
+| **Pens** (*Enclos*) | Glass boxes on the desktop that group your icons. A *group* pen keeps its files in its own folder; a *folder* pen shows an existing folder (Downloads…). Roll them up with a double-click on the title, hide them (and the desktop icons) with a double-click on the empty desktop, sort with rules, draw a rectangle to create one (or a widget). Right-click an icon for the full Windows menu. Each pen has its own title font, size, style and alignment, and can hide its title bar. Frosted, clear glass, Mica or solid look. |
+| **Island** (*Îlot*) | A pill, a notch or a bar at the top of the screen: clock, now playing, battery, timer. Click it for tabs: Home (media + volume), Timer (countdown, Pomodoro, stopwatch), Shelf (files you drop on it), Clipboard history, Controls (Wi-Fi, Bluetooth, dark mode, brightness, screenshot, lock). Optional weather and system performance. |
+| **Dock** | A macOS-style dock: pinned apps, running apps with a dot (in the order you opened them, like the taskbar), drag icons to reorder them, magnification, window previews on hover, badges (unread, attention), one dock per screen. Right-click an app for its recent items and the native window commands; the Recycle Bin shows its real empty/full icon and can be emptied, restored, or hidden from the desktop. It can hide itself always, or only when a window is maximized. It can **replace the Windows taskbar** — it then hosts the **notification area** itself (app tray icons, network, volume, clock). |
+| **Widgets** | Analog or digital clock, calendar with the events of an `.ics` file or link, checklist memo, system performance. |
+| **Performance** | CPU, GPU, RAM, VRAM, temperatures (when Windows exposes them), download and upload speed, with small animated icons — in the dock, the island or a widget. You choose what to show. |
 | **Settings** | One frosted-glass window with tabs, French and English. |
+| **Updates** | Checks the GitHub releases at startup and every 6 hours (you can turn it off), and installs a new version with one click after checking its SHA-256. |
 
 ## Build
 
@@ -58,7 +65,7 @@ Requirements: **Windows 10 version 2004 or later** (the window is excluded from 
 | Drag the corner down / left | Opens or closes the stash; the flap follows the mouse |
 | Drop files on the corner | They go into the stash |
 | Double-click an item | Opens it |
-| Drag an item out of the dark area | Puts it back on the desktop |
+| Drag an item out of the dark area | Puts it on the desktop, in a pen, a folder or an app, right where you drop it |
 | Tray icon | Left-click: open / close the flap. Right-click: stash folder, pens, island, dock, taskbar replacement, settings, quit |
 
 Files are really moved to `%LOCALAPPDATA%\Ferrisdesk\Reserve`. If the app closes, nothing is lost.
@@ -70,7 +77,7 @@ If Ferrisdesk ever closes by itself, `%LOCALAPPDATA%\Ferrisdesk\ferrisdesk.log` 
 
 ## How it works (the short version)
 
-- **Wallpaper Engine.** The window is *not* attached to the wallpaper layer (WorkerW) where Wallpaper Engine draws.
+- **Animated wallpapers.** The window is *not* attached to the wallpaper layer (WorkerW), where animated wallpapers draw.
   It is a transparent layered window kept just above the desktop, and **excluded from screen capture**
   (`SetWindowDisplayAffinity`). While the corner is hovered or open, the app captures the area with
   **Windows.Graphics.Capture** — it is invisible to the capture, so it gets what is *under* it: the live wallpaper.
@@ -89,7 +96,11 @@ src/enclos.rs    pens: frosted-glass boxes of icons on the desktop
 src/ilot.rs      the island
 src/dock.rs      the dock (and taskbar replacement)
 src/trayhost.rs  notification-area host
-src/widgets.rs   clock, calendar, memo
+src/widgets.rs   clock, calendar, memo, performance
+src/sysinfo.rs   system readings and weather; src/perf.rs draws them
+src/glisser.rs   drag & drop target (the icon follows the mouse)
+src/update.rs    updates from the GitHub releases
+src/vitrine.rs   draws the picture above (test only)
 src/reglages.rs  settings window
 assets/          icon (make_icon.py draws it: pure Python, no dependency)
 docs/            the GitHub Pages site
@@ -99,15 +110,15 @@ docs/            the GitHub Pages site
 
 - The flap works on the primary monitor for now; docks and islands exist on every screen.
 - Rendering is on the CPU: a few percent of one core while the flap is open (animated wallpaper).
-- If the flap hides behind the desktop (depends on the Windows version and Wallpaper Engine setup), enable
+- If the flap hides behind the desktop (depends on the Windows version and your wallpaper app), enable
   **Always on top of windows** in Settings → General.
 - `Win+D` can hide the flap on some Windows versions: click the tray icon to bring it back.
 
 ## About the name
 
 *Ferris* is the unofficial mascot of the Rust community; *desk* is the desktop. Ferrisdesk is an independent hobby
-project, **not affiliated with the Rust Project or the Rust Foundation**. Wallpaper Engine belongs to its respective
-owners; Ferrisdesk only reads what Windows shows on screen.
+project, **not affiliated with the Rust Project or the Rust Foundation**. Ferrisdesk only
+reads what Windows shows on screen.
 
 ## License
 

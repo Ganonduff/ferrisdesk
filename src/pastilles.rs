@@ -46,6 +46,11 @@ pub fn suivre_corbeille() {
     });
 }
 
+/// La Corbeille contient-elle quelque chose ? (pour choisir son icône)
+pub fn corbeille_pleine() -> bool {
+    CORBEILLE.load(Ordering::Relaxed) > 0
+}
+
 pub fn corbeille() -> Option<Pastille> {
     let n = CORBEILLE.load(Ordering::Relaxed);
     (n > 0).then_some(Pastille::Nombre(n.min(u32::MAX as i64) as u32))

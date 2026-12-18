@@ -170,6 +170,10 @@ enum Act {
     Widget(usize),
     /// Champ de texte de la ville (météo) : ouvre une zone de saisie.
     City,
+    /// Mises à jour : chercher, installer, voir la page de la release.
+    MajVerifier,
+    MajInstaller,
+    MajPage,
 }
 
 struct Hit {
@@ -382,9 +386,11 @@ impl Ui {
         self.label(24.0 * s, 22.0 * s, "Ferrisdesk", 22.0, p.text);
         self.label(24.0 * s, 52.0 * s, tr("Ton bureau, en Rust", "Your desktop, in Rust"), 12.0, p.sub);
 
-        let tabs = [tr("Général", "General"), tr("Rabat", "Flap"), tr("Enclos", "Pens"), tr("Îlot", "Island"), "Widgets", "Dock", tr("Apparence", "Appearance"), tr("À propos", "About")];
-        for (i, name) in tabs.iter().enumerate() {
-            let r = (12.0 * s, (92.0 + i as f32 * 44.0) * s, (SIDE - 24.0) * s, 38.0 * s);
+        let tabs = [tr("Général", "General"), tr("Rabat", "Flap"), tr("Enclos", "Pens"), tr("Îlot", "Island"), "Widgets", "Dock", tr("Apparence", "Appearance"), tr("À propos", "About"), "Performances"];
+        // L'onglet 8 (Performances), ajouté après les autres, s'affiche juste après le Dock.
+        for (rang, i) in [0, 1, 2, 3, 4, 5, 8, 6, 7].into_iter().enumerate() {
+            let name = tabs[i];
+            let r = (12.0 * s, (92.0 + rang as f32 * 44.0) * s, (SIDE - 24.0) * s, 38.0 * s);
             let sel = self.tab == i;
             if sel || self.hot(r) {
                 let (c, a) = if sel { p.card_hot } else { p.card };
@@ -419,6 +425,16 @@ impl Ui {
                 });
                 let auto = stash::autostart_enabled();
                 self.toggle(p, x, &mut y, w, tr("Démarrer avec Windows", "Start with Windows"), tr("Ferrisdesk se lance à l'ouverture de session.", "Ferrisdesk starts when you sign in."), auto, Act::Autostart(!auto));
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Menu clic droit du bureau", "Desktop right-click menu"),
+                    tr("Ajoute « Réglages de Ferrisdesk » (Windows 11 : dans « Afficher plus d'options »).", "Adds “Ferrisdesk settings” (Windows 11: under “Show more options”)."),
+                    c.menu_bureau,
+                    Act::Set(Box::new(|c| c.menu_bureau = !c.menu_bureau)),
+                );
                 self.toggle(
                     p,
                     x,
@@ -479,11 +495,26 @@ impl Ui {
                     x,
                     &mut y,
                     w,
-                    tr("Barre de titre seulement au survol", "Title bar only on hover"),
-                    tr("Les enclos montrent leur titre quand la souris passe dessus.", "Pens show their title when the mouse is over them."),
-                    c.enclos_titre_auto,
-                    Act::Set(Box::new(|c| c.enclos_titre_auto = !c.enclos_titre_auto)),
+                    tr("Masquer la barre de titre", "Hide the title bar"),
+                    tr("Pour tous, sauf ceux réglés à part (clic droit sur un enclos → Barre de titre).", "For all pens, except those set on their own (right-click a pen → Title bar)."),
+                    c.enclos_titre_masque,
+                    Act::Set(Box::new(|c| c.enclos_titre_masque = !c.enclos_titre_masque)),
                 );
+                if c.enclos_titre_masque {
+                    self.toggle(
+                        p,
+                        x,
+                        &mut y,
+                        w,
+                        tr("La montrer au passage de la souris", "Show it when the mouse passes over"),
+                        tr(
+                            "Sinon elle reste cachée : déplace l'enclos par son bord haut, le clic droit donne le reste.",
+                            "Otherwise it stays hidden: drag the pen by its top edge, right-click for the rest.",
+                        ),
+                        c.enclos_titre_survol,
+                        Act::Set(Box::new(|c| c.enclos_titre_survol = !c.enclos_titre_survol)),
+                    );
+                }
                 self.toggle(
                     p,
                     x,
@@ -546,9 +577,10 @@ impl Ui {
                     Effet::VerreDepoli => 0,
                     Effet::Flou => 1,
                     Effet::Teinte => 2,
+                    Effet::VerreTransparent => 3,
                 };
-                self.segmented(p, x, &mut y, w, tr("Effet", "Effect"), &[tr("Verre dépoli", "Frosted glass"), tr("Mica (fond d'écran)", "Mica (wallpaper)"), tr("Opaque", "Solid")], ef, |i| {
-                    Box::new(move |c: &mut Config| c.enclos_effet = [Effet::VerreDepoli, Effet::Flou, Effet::Teinte][i])
+                self.segmented(p, x, &mut y, w, tr("Effet", "Effect"), &[tr("Verre dépoli", "Frosted"), "Mica", tr("Opaque", "Solid"), tr("Verre clair", "Clear glass")], ef, |i| {
+                    Box::new(move |c: &mut Config| c.enclos_effet = [Effet::VerreDepoli, Effet::Flou, Effet::Teinte, Effet::VerreTransparent][i])
                 });
                 self.slider(p, x, &mut y, w, tr("Opacité de la teinte", "Tint opacity"), c.enclos_opacite, 0, 90, "%", |c, v| c.enclos_opacite = v);
             }
@@ -672,8 +704,8 @@ impl Ui {
                     x,
                     &mut y,
                     w,
-                    tr("Processeur et mémoire dans la pilule", "CPU and memory in the pill"),
-                    tr("Le détail (GPU, mémoire vidéo, graphiques) est dans l'onglet Système de l'îlot.", "Details (GPU, video memory, graphs) are in the island's System tab."),
+                    tr("Performances dans la pilule", "Performance in the pill"),
+                    tr("Mesures à choisir dans l'onglet Performances. Le détail est dans l'onglet Système de l'îlot.", "Choose the readings in the Performance tab. Details are in the island's System tab."),
                     c.ilot_perf,
                     Act::Set(Box::new(|c| c.ilot_perf = !c.ilot_perf)),
                 );
@@ -736,6 +768,7 @@ impl Ui {
                         (tr("+ Horloge", "+ Clock"), Act::Widget(0)),
                         (tr("+ Calendrier", "+ Calendar"), Act::Widget(1)),
                         (tr("+ Mémo", "+ Memo"), Act::Widget(2)),
+                        (tr("+ Performances", "+ Performance"), Act::Widget(3)),
                     ],
                 );
                 self.label(
@@ -913,6 +946,18 @@ impl Ui {
                     c.dock_auto,
                     Act::Set(Box::new(|c| c.dock_auto = !c.dock_auto)),
                 );
+                if c.dock_auto {
+                    self.toggle(
+                        p,
+                        x,
+                        &mut y,
+                        w,
+                        tr("Seulement si une fenêtre est maximisée", "Only when a window is maximized"),
+                        tr("Sinon il reste visible. Chaque dock regarde son propre écran.", "Otherwise it stays visible. Each dock watches its own screen."),
+                        c.dock_auto_max,
+                        Act::Set(Box::new(|c| c.dock_auto_max = !c.dock_auto_max)),
+                    );
+                }
                 self.label(
                     x,
                     y,
@@ -923,6 +968,61 @@ impl Ui {
                     12.0,
                     p.sub,
                 );
+            }
+            8 => {
+                crate::sysinfo::start_perf();
+                self.title(p, x, &mut y, "Performances");
+                self.label(x, y, tr("Où les afficher", "Where to show them"), 16.0, p.text);
+                y += 30.0 * self.scale;
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Dans le dock", "In the dock"),
+                    tr("Icônes animées entre la Corbeille et les notifications.", "Animated icons between the Recycle Bin and the notifications."),
+                    c.dock_perf,
+                    Act::Set(Box::new(|c| c.dock_perf = !c.dock_perf)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Dans l'îlot", "In the island"),
+                    tr("À côté de l'heure. Moins il y a de mesures, plus l'îlot reste petit.", "Next to the clock. The fewer readings, the smaller the island."),
+                    c.ilot_perf,
+                    Act::Set(Box::new(|c| c.ilot_perf = !c.ilot_perf)),
+                );
+                self.button_row(p, x, &mut y, &[(tr("+ Widget Performances sur le bureau", "+ Performance widget on the desktop"), Act::Widget(3))]);
+                y += 6.0 * self.scale;
+                self.label(x, y, tr("Quoi afficher", "What to show"), 16.0, p.text);
+                y += 30.0 * self.scale;
+                let s = self.scale;
+                let (gap, bh) = (6.0 * s, 38.0 * s);
+                let bw = (w - gap * 3.0) / 4.0;
+                for (i, m) in crate::perf::MESURES.into_iter().enumerate() {
+                    let r = (x + (i % 4) as f32 * (bw + gap), y + (i / 4) as f32 * (bh + gap), bw, bh);
+                    let on = c.perf_mesures.contains(&m);
+                    if on {
+                        self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 8.0 * s, p.accent, 0.95);
+                    } else {
+                        let hot = self.hot(r);
+                        self.card(p, r, hot);
+                    }
+                    let tw = self.text.measure(m.nom(), 12.5 * s);
+                    self.label(r.0 + (bw - tw) / 2.0, r.1 + 10.5 * s, m.nom(), 12.5, if on { [255, 255, 255] } else { p.text });
+                    self.hits.push(Hit { r, act: Act::Set(Box::new(move |c| crate::perf::basculer(&mut c.perf_mesures, m))) });
+                }
+                y += 2.0 * (bh + gap) + 8.0 * s;
+                let mesures = crate::sysinfo::perf();
+                let absentes: Vec<&str> = crate::perf::MESURES.iter().filter(|m| mesures.pret && !m.existe(&mesures)).map(|m| m.nom()).collect();
+                if !absentes.is_empty() {
+                    self.label(x, y, &format!("{} {}", tr("Non disponible sur ce PC :", "Not available on this PC:"), absentes.join(", ")), 12.5, p.text);
+                    y += 22.0 * s;
+                }
+                self.label(x, y, tr("La température du CPU vient du capteur de la carte mère : elle peut différer un peu de celle de la puce.", "The CPU temperature comes from the motherboard sensor: it may differ slightly from the chip's own."), 12.0, p.sub);
+                y += 24.0 * s;
             }
             6 => {
                 self.title(p, x, &mut y, tr("Apparence", "Appearance"));
@@ -959,8 +1059,8 @@ impl Ui {
                 self.title(p, x, &mut y, tr("À propos", "About"));
                 let lines = [
                     format!("Ferrisdesk {}", env!("CARGO_PKG_VERSION")),
-                    tr("Replie un coin du bureau pour y ranger des fichiers.", "Fold a corner of your desktop to tuck files away.").to_string(),
-                    tr("Compatible Wallpaper Engine. Rien ne quitte ton PC.", "Works with Wallpaper Engine. Nothing leaves your PC.").to_string(),
+                    tr("Ton bureau Windows, en Rust : rabat, enclos, îlot, dock et widgets.", "Your Windows desktop, in Rust: flap, pens, island, dock and widgets.").to_string(),
+                    tr("Compatible avec la plupart des fonds d'écran animés. Rien ne quitte ton PC, sauf ce que tu actives.", "Works with most animated wallpapers. Nothing leaves your PC except what you turn on.").to_string(),
                 ];
                 for (i, l) in lines.iter().enumerate() {
                     let (px, col) = if i == 0 { (16.0, p.text) } else { (13.0, p.sub) };
@@ -968,6 +1068,40 @@ impl Ui {
                     y += 26.0 * s;
                 }
                 y += 12.0 * s;
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Chercher les mises à jour", "Check for updates"),
+                    tr("Au démarrage puis toutes les 6 h, sur GitHub. Rien n'est installé sans ton clic.", "At startup, then every 6 h, on GitHub. Nothing is installed without your click."),
+                    c.maj_auto,
+                    Act::Set(Box::new(|c| c.maj_auto = !c.maj_auto)),
+                );
+                use crate::update::Etat;
+                let etat = crate::update::etat();
+                let (msg, col) = match &etat {
+                    Etat::Inconnu => (String::new(), p.sub),
+                    Etat::Verification => (tr("Recherche en cours…", "Checking…").to_string(), p.sub),
+                    Etat::AJour => (tr("Tu as la dernière version.", "You have the latest version.").to_string(), p.sub),
+                    Etat::Disponible(r) => (format!("{} {} {}", tr("La version", "Version"), r.version, tr("est disponible.", "is available.")), p.accent),
+                    Etat::Telechargement => (tr("Téléchargement et installation…", "Downloading and installing…").to_string(), p.sub),
+                    Etat::Installee(_) => (tr("Installée : redémarrage…", "Installed: restarting…").to_string(), p.accent),
+                    Etat::Erreur(m) => (m.clone(), p.sub),
+                };
+                if !msg.is_empty() {
+                    self.label(x, y, &msg, 13.0, col);
+                    y += 30.0 * s;
+                }
+                match &etat {
+                    Etat::Disponible(r) => {
+                        let t = if r.installable() { format!("{} {}", tr("Installer la version", "Install version"), r.version) } else { tr("Ouvrir la page de téléchargement", "Open the download page").to_string() };
+                        self.button(p, x, &mut y, &t, Act::MajInstaller);
+                        self.button(p, x, &mut y, tr("Voir les nouveautés", "See what's new"), Act::MajPage);
+                    }
+                    Etat::Verification | Etat::Telechargement | Etat::Installee(_) => {}
+                    _ => self.button(p, x, &mut y, tr("Chercher maintenant", "Check now"), Act::MajVerifier),
+                }
                 self.button(p, x, &mut y, tr("Remettre les réglages par défaut", "Reset all settings"), Act::Reset);
             }
         }
@@ -1199,6 +1333,20 @@ impl Ui {
                 self.open_city_edit(r);
                 false
             }
+            Act::MajVerifier => {
+                let h = HWND(MAIN.load(Ordering::Relaxed) as *mut c_void);
+                crate::update::verifier(h, false);
+                false
+            }
+            Act::MajInstaller => {
+                let h = HWND(MAIN.load(Ordering::Relaxed) as *mut c_void);
+                crate::update::installer(h);
+                false
+            }
+            Act::MajPage => {
+                crate::update::ouvrir_page();
+                false
+            }
             Act::Widget(kind) => {
                 let h = HWND(MAIN.load(Ordering::Relaxed) as *mut c_void);
                 unsafe {
@@ -1366,3 +1514,40 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
 }
 
 const WM_MOUSELEAVE_: u32 = 0x02A3;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dessine chaque onglet hors écran :
+    /// `FERRISDESK_RENDU=dossier cargo test --release rendu_reglages -- --ignored`
+    #[test]
+    #[ignore]
+    fn rendu_reglages() {
+        crate::sysinfo::start_perf();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        for tab in 0..9 {
+            let mut u = Ui {
+                hwnd: HWND::default(),
+                scale: 1.0,
+                glass: false,
+                canvas: Canvas::new(W as i32, H as i32),
+                surface: unsafe { Surface::new(1, 1) },
+                text: Text::new(),
+                tab,
+                hits: Vec::new(),
+                hover: None,
+                drag: None,
+                scroll: 0.0,
+                content_h: 0.0,
+                edit: HWND::default(),
+            };
+            let pal = palette();
+            let [r, g, b] = pal.solid;
+            u.canvas.px.fill(0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32);
+            u.draw_sidebar(&pal);
+            u.draw_content(&pal);
+            crate::render::enregistrer(&u.canvas, &format!("reglages{tab}"));
+        }
+    }
+}

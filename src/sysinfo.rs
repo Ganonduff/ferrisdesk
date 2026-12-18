@@ -1,4 +1,4 @@
-//! Mesures de l'ordinateur (processeur, carte graphique, mémoire, mémoire vidéo)
+//! Mesures de l'ordinateur (processeur, carte graphique, mémoires, températures, réseau)
 //! et météo (Open-Meteo, gratuit, sans compte).
 //!
 //! Tout est relevé dans des fils à part : l'interface lit seulement les
@@ -33,11 +33,21 @@ pub struct Perf {
     pub ram_total_gb: f32,
     pub vram_used_gb: Option<f32>,
     pub vram_total_gb: Option<f32>,
+    /// Températures en °C ; `None` si Windows ne les donne pas sur ce PC.
+    pub cpu_temp: Option<f32>,
+    pub gpu_temp: Option<f32>,
+    /// Réseau, en octets par seconde.
+    pub recu: f64,
+    pub envoye: f64,
+    /// Une première mesure a été faite.
+    pub pret: bool,
     /// Historique de la dernière minute, pour les petits graphiques.
     pub cpu_hist: VecDeque<f32>,
     pub gpu_hist: VecDeque<f32>,
     pub ram_hist: VecDeque<f32>,
     pub vram_hist: VecDeque<f32>,
+    /// Réseau : reçu + envoyé, en octets par seconde.
+    pub net_hist: VecDeque<f32>,
 }
 
 fn perf_cell() -> &'static Mutex<Perf> {
@@ -47,6 +57,12 @@ fn perf_cell() -> &'static Mutex<Perf> {
 
 pub fn perf() -> Perf {
     perf_cell().lock().map(|p| p.clone()).unwrap_or_default()
+}
+
+/// Remplace les mesures (images de démonstration).
+#[cfg(test)]
+pub fn simuler(p: Perf) {
+    *perf_cell().lock().unwrap() = p;
 }
 
 fn ft(f: FILETIME) -> u64 {
@@ -60,8 +76,8 @@ fn push(h: &mut VecDeque<f32>, v: f32) {
     }
 }
 
-/// Somme d'un compteur à plusieurs instances (ex. tous les moteurs 3D du GPU).
-unsafe fn counter_sum(counter: isize) -> Option<f64> {
+/// Valeurs d'un compteur à plusieurs instances (ex. tous les moteurs 3D du GPU).
+unsafe fn counter_values(counter: isize) -> Option<Vec<f64>> {
     let mut size = 0u32;
     let mut count = 0u32;
     let _ = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, None);
@@ -73,30 +89,119 @@ unsafe fn counter_sum(counter: isize) -> Option<f64> {
     if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, Some(items)) != 0 {
         return None;
     }
-    let mut sum = 0.0;
+    let mut out = Vec::new();
     for i in 0..count as usize {
         let it = &*items.add(i);
         if it.FmtValue.CStatus == 0 {
-            sum += it.FmtValue.Anonymous.doubleValue;
+            out.push(it.FmtValue.Anonymous.doubleValue);
         }
     }
-    Some(sum)
+    Some(out)
 }
 
-/// Mémoire vidéo dédiée de la plus grosse carte graphique, en octets.
-fn vram_total() -> Option<u64> {
+unsafe fn counter_sum(counter: isize) -> Option<f64> {
+    counter_values(counter).map(|v| v.iter().sum())
+}
+
+/// Température du processeur : la plus chaude des « zones thermiques » de la carte mère.
+/// (Le capteur dans la puce elle-même n'est lisible que par un pilote.) Dixièmes de kelvin.
+unsafe fn zone_thermique(counter: isize) -> Option<f32> {
+    let max = counter_values(counter)?.into_iter().fold(0.0, f64::max);
+    Some((max / 10.0 - 273.15) as f32).filter(|t| (5.0..130.0).contains(t))
+}
+
+// Interface du noyau graphique utilisée par le Gestionnaire des tâches ; marche avec les
+// cartes de toutes les marques, sans leurs logiciels.
+#[repr(C)]
+struct OuvrirCarte {
+    luid: windows::Win32::Foundation::LUID,
+    carte: u32,
+}
+#[repr(C)]
+struct InterrogerCarte {
+    carte: u32,
+    question: i32,
+    donnees: *mut std::ffi::c_void,
+    taille: u32,
+}
+/// D3DKMT_ADAPTER_PERFDATA
+#[repr(C)]
+#[derive(Default)]
+struct EtatCarte {
+    indice: u32,
+    frequence: u64,
+    frequence_max: u64,
+    frequence_max_oc: u64,
+    debit_memoire: u64,
+    debit_pcie: u64,
+    ventilateur: u32,
+    puissance: u32,
+    /// Dixièmes de degré ; 0 si la carte ne la donne pas.
+    temperature: u32,
+    force: u8,
+}
+#[link(name = "gdi32")]
+extern "system" {
+    fn D3DKMTOpenAdapterFromLuid(p: *mut OuvrirCarte) -> i32;
+    fn D3DKMTQueryAdapterInfo(p: *mut InterrogerCarte) -> i32;
+}
+
+/// La carte graphique principale.
+struct Carte {
+    poignee: Option<u32>,
+    memoire: Option<u64>,
+    /// Puce intégrée au processeur : elle emprunte la mémoire vive, sans mémoire à elle.
+    integree: bool,
+}
+
+impl Carte {
+    unsafe fn temperature(&self) -> Option<f32> {
+        const ETAT: i32 = 62; // KMTQAITYPE_ADAPTERPERFDATA
+        let mut e = EtatCarte::default();
+        let mut q = InterrogerCarte { carte: self.poignee?, question: ETAT, donnees: &mut e as *mut _ as *mut _, taille: std::mem::size_of::<EtatCarte>() as u32 };
+        (D3DKMTQueryAdapterInfo(&mut q) >= 0).then_some(e.temperature as f32 / 10.0).filter(|t| (5.0..130.0).contains(t))
+    }
+}
+
+/// Octets reçus et envoyés depuis le démarrage, sur les vraies cartes réseau (sans compter
+/// deux fois ce qui passe par un VPN ou une machine virtuelle).
+unsafe fn octets_reseau() -> Option<(u64, u64)> {
+    use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+    let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    if GetIfTable2(&mut t).0 != 0 || t.is_null() {
+        return None;
+    }
+    let lignes = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
+    // Bits : 1 = carte matérielle, 2 = filtre posé sur une autre carte (déjà comptée).
+    let vraies = lignes.iter().filter(|l| l.InterfaceAndOperStatusFlags._bitfield & 3 == 1);
+    let r = vraies.fold((0u64, 0u64), |a, l| (a.0.wrapping_add(l.InOctets), a.1.wrapping_add(l.OutOctets)));
+    FreeMibTable(t as *const _);
+    Some(r)
+}
+
+/// La carte avec le plus de mémoire à elle ; sinon la puce intégrée.
+fn carte_principale() -> Carte {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     unsafe {
-        let f: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut best = 0u64;
+        let rien = Carte { poignee: None, memoire: None, integree: false };
+        let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else { return rien };
+        let mut best: Option<windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1> = None;
         let mut i = 0;
         while let Ok(a) = f.EnumAdapters1(i) {
             if let Ok(d) = a.GetDesc1() {
-                best = best.max(d.DedicatedVideoMemory as u64);
+                // (Flags & 2 : carte simulée par logiciel.)
+                if d.Flags & 2 == 0 && best.as_ref().is_none_or(|b| d.DedicatedVideoMemory > b.DedicatedVideoMemory) {
+                    best = Some(d);
+                }
             }
             i += 1;
         }
-        (best > 0).then_some(best)
+        let Some(d) = best else { return rien };
+        let integree = d.DedicatedVideoMemory < 512 * 1024 * 1024;
+        let memoire = if integree { d.SharedSystemMemory } else { d.DedicatedVideoMemory } as u64;
+        let mut o = OuvrirCarte { luid: d.AdapterLuid, carte: 0 };
+        let poignee = (D3DKMTOpenAdapterFromLuid(&mut o) >= 0).then_some(o.carte);
+        Carte { poignee, memoire: (memoire > 0).then_some(memoire), integree }
     }
 }
 
@@ -107,13 +212,18 @@ pub fn start_perf() {
         return;
     }
     std::thread::spawn(|| unsafe {
-        let vram_tot = vram_total();
+        let carte = carte_principale();
+        let vram_tot = carte.memoire;
         let mut query: isize = 0;
         let mut gpu_c: isize = 0;
         let mut vram_c: isize = 0;
         let pdh_ok = PdhOpenQueryW(windows::core::PCWSTR::null(), 0, &mut query) == 0;
         let gpu_ok = pdh_ok && PdhAddEnglishCounterW(query, w!("\\GPU Engine(*engtype_3D)\\Utilization Percentage"), 0, &mut gpu_c) == 0;
-        let vram_ok = pdh_ok && PdhAddEnglishCounterW(query, w!("\\GPU Adapter Memory(*)\\Dedicated Usage"), 0, &mut vram_c) == 0;
+        let usage = if carte.integree { w!("\\GPU Adapter Memory(*)\\Shared Usage") } else { w!("\\GPU Adapter Memory(*)\\Dedicated Usage") };
+        let vram_ok = pdh_ok && PdhAddEnglishCounterW(query, usage, 0, &mut vram_c) == 0;
+        let mut temp_c: isize = 0;
+        let temp_ok = pdh_ok && PdhAddEnglishCounterW(query, w!("\\Thermal Zone Information(*)\\High Precision Temperature"), 0, &mut temp_c) == 0;
+        let mut reseau = (octets_reseau(), std::time::Instant::now());
         if pdh_ok {
             let _ = PdhCollectQueryData(query);
         }
@@ -135,7 +245,7 @@ pub fn start_perf() {
             let ram_total = ms.ullTotalPhys as f32 / gb;
             let ram_used = (ms.ullTotalPhys - ms.ullAvailPhys) as f32 / gb;
             // Carte graphique
-            let (mut gpu, mut vram_used) = (None, None);
+            let (mut gpu, mut vram_used, mut cpu_temp) = (None, None, None);
             if pdh_ok && PdhCollectQueryData(query) == 0 {
                 if gpu_ok {
                     gpu = counter_sum(gpu_c).map(|v| v.clamp(0.0, 100.0) as f32);
@@ -143,8 +253,24 @@ pub fn start_perf() {
                 if vram_ok {
                     vram_used = counter_sum(vram_c).map(|v| (v / gb as f64) as f32);
                 }
+                if temp_ok {
+                    cpu_temp = zone_thermique(temp_c);
+                }
             }
+            let gpu_temp = carte.temperature();
+            // Réseau : différence depuis le relevé précédent.
+            let maintenant = (octets_reseau(), std::time::Instant::now());
+            let secs = (maintenant.1 - reseau.1).as_secs_f64().max(0.1);
+            let (recu, envoye) = match (reseau.0, maintenant.0) {
+                (Some(a), Some(b)) => (b.0.saturating_sub(a.0) as f64 / secs, b.1.saturating_sub(a.1) as f64 / secs),
+                _ => (0.0, 0.0),
+            };
+            reseau = maintenant;
             if let Ok(mut p) = perf_cell().lock() {
+                p.pret = true;
+                (p.cpu_temp, p.gpu_temp) = (cpu_temp, gpu_temp);
+                (p.recu, p.envoye) = (recu, envoye);
+                push(&mut p.net_hist, (recu + envoye) as f32);
                 p.cpu = cpu;
                 p.gpu = gpu;
                 p.ram = ms.dwMemoryLoad as f32;
@@ -164,6 +290,25 @@ pub fn start_perf() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    /// Affiche les vraies mesures de ce PC : `cargo test --release mesures_reelles -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mesures_reelles() {
+        super::start_perf();
+        for _ in 0..6 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let p = super::perf();
+            println!(
+                "cpu {:.0} % {:?} | gpu {:?} {:?} | ram {:.1}/{:.1} | vram {:?}/{:?} | recu {:.0} envoye {:.0}",
+                p.cpu, p.cpu_temp, p.gpu, p.gpu_temp, p.ram_used_gb, p.ram_total_gb, p.vram_used_gb, p.vram_total_gb, p.recu, p.envoye
+            );
+        }
+        assert!(super::perf().pret);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -14,11 +14,16 @@
   <a href="https://ganonduff.github.io/ferrisdesk/">Site web</a>
 </p>
 
+<p align="center">
+  <img src="docs/img/desktop.png" alt="Un bureau avec Ferrisdesk : enclos en verre clair, rabat ouvert, îlot, deux widgets et le dock">
+  <br><sub>Image dessinée par le code de Ferrisdesk, avec des applis, des fichiers et un fond inventés.</sub>
+</p>
+
 ---
 
 Ferrisdesk est une boîte à outils de bureau pour **Windows 10 / 11**, écrite en Rust avec l'API Win32 brute
 (aucune bibliothèque d'interface : tout est dessiné à la main dans des fenêtres transparentes). Elle est
-**compatible Wallpaper Engine** : le dos du coin replié affiche ton fond d'écran **en direct**.
+**compatible avec la plupart des fonds d'écran animés** : le dos du coin replié affiche ton fond d'écran **en direct**.
 
 > **État : version de départ (0.1).** Elle tourne tous les jours chez l'auteur, mais il reste des aspérités.
 > Les retours et les tickets sont les bienvenus.
@@ -27,12 +32,14 @@ Ferrisdesk est une boîte à outils de bureau pour **Windows 10 / 11**, écrite 
 
 | Fonction | Ce qu'elle fait |
 |---|---|
-| **Rabat** | Replie un coin du bureau pour y ranger des fichiers. Le dos du rabat montre ton fond d'écran **en direct**, Wallpaper Engine compris. Glisse des fichiers sur le coin pour les ranger. |
-| **Enclos** | Des cadres en verre dépoli posés sur le bureau, qui regroupent tes icônes. Un enclos « groupe » garde ses fichiers dans son propre dossier ; un enclos « dossier » montre un dossier existant (Téléchargements…). Double-clic sur le titre pour le replier, double-clic sur le bureau vide pour cacher les enclos (et les icônes), règles de tri, dessine un rectangle pour en créer un. Style Acrylic, Mica ou plein. |
-| **Îlot** | Une pilule, une encoche ou une barre en haut de l'écran : heure, morceau en cours, batterie, minuteur. Un clic ouvre des onglets : Accueil (média + volume), Minuteur (compte à rebours, Pomodoro, chronomètre), Étagère (fichiers déposés dessus), Presse-papiers, Contrôles (Wi-Fi, Bluetooth, mode sombre, luminosité, capture, verrouillage). Météo et processeur/mémoire en option. |
-| **Dock** | Un dock à la macOS : applis gardées, applis ouvertes avec un point, effet loupe, aperçu des fenêtres au survol, pastilles (Corbeille, non lus, attention), un dock par écran. Il peut **remplacer la barre des tâches** de Windows — il héberge alors lui-même la **zone de notification** (icônes des applis, réseau, volume, heure). |
-| **Widgets** | Horloge analogique ou numérique, calendrier avec les événements d'un fichier ou lien `.ics`, mémo à cocher. |
+| **Rabat** | Replie un coin du bureau pour y ranger des fichiers. Le dos du rabat montre ton fond d'écran **en direct**, même animé. Glisse des fichiers sur le coin pour les ranger : chacun reste où tu le poses. |
+| **Enclos** | Des cadres en verre posés sur le bureau, qui regroupent tes icônes. Un enclos « groupe » garde ses fichiers dans son propre dossier ; un enclos « dossier » montre un dossier existant (Téléchargements…). Double-clic sur le titre pour le replier, double-clic sur le bureau vide pour cacher les enclos (et les icônes), règles de tri, dessine un rectangle pour en créer un (ou un widget). Clic droit sur une icône : le menu complet de Windows. Chaque enclos a sa police de titre, sa taille, son style et son alignement, et peut masquer sa barre de titre. Verre dépoli, verre clair, Mica ou plein. |
+| **Îlot** | Une pilule, une encoche ou une barre en haut de l'écran : heure, morceau en cours, batterie, minuteur. Un clic ouvre des onglets : Accueil (média + volume), Minuteur (compte à rebours, Pomodoro, chronomètre), Étagère (fichiers déposés dessus), Presse-papiers, Contrôles (Wi-Fi, Bluetooth, mode sombre, luminosité, capture, verrouillage). Météo et performances du PC en option. |
+| **Dock** | Un dock à la macOS : applis gardées, applis ouvertes avec un point (dans l'ordre d'ouverture, comme la barre des tâches), icônes déplaçables à la souris, effet loupe, aperçu des fenêtres au survol, pastilles (non lus, attention), un dock par écran. Clic droit sur une appli : ses éléments récents et les commandes natives de la fenêtre ; la Corbeille montre sa vraie icône vide ou pleine et peut être vidée, restaurée ou cachée du bureau. Il peut se masquer toujours, ou seulement si une fenêtre est maximisée. Il peut **remplacer la barre des tâches** de Windows — il héberge alors lui-même la **zone de notification** (icônes des applis, réseau, volume, heure). |
+| **Widgets** | Horloge analogique ou numérique, calendrier avec les événements d'un fichier ou lien `.ics`, mémo à cocher, performances du PC. |
+| **Performances** | CPU, GPU, RAM, VRAM, températures (quand Windows les donne), vitesses de téléchargement et d'envoi, avec de petites icônes animées — dans le dock, l'îlot ou un widget. Tu choisis quoi afficher. |
 | **Réglages** | Une fenêtre en verre dépoli avec des onglets, en français et en anglais. |
+| **Mises à jour** | Cherche les releases GitHub au démarrage puis toutes les 6 heures (désactivable), et installe une nouvelle version en un clic après avoir vérifié sa somme SHA-256. |
 
 ## Compiler
 
@@ -58,7 +65,7 @@ Configuration requise : **Windows 10 version 2004 ou plus récent** (la fenêtre
 | Tirer le coin vers le bas / la gauche | Ouvre ou referme la réserve ; le rabat suit la souris |
 | Déposer des fichiers sur le coin | Ils vont dans la réserve |
 | Double-clic sur un élément | L'ouvre |
-| Glisser un élément hors de la zone sombre | Le remet sur le bureau |
+| Glisser un élément hors de la zone sombre | Le pose sur le bureau, dans un enclos, un dossier ou une appli, là où tu le lâches |
 | Icône de la zone de notification | Clic gauche : ouvre / ferme le rabat. Clic droit : dossier de la réserve, enclos, îlot, dock, remplacement de la barre des tâches, réglages, quitter |
 
 Les fichiers sont réellement déplacés dans `%LOCALAPPDATA%\Ferrisdesk\Reserve`. Si l'app se ferme, rien n'est perdu.
@@ -70,7 +77,7 @@ Si Ferrisdesk se ferme tout seul, `%LOCALAPPDATA%\Ferrisdesk\ferrisdesk.log` dit
 
 ## Comment ça marche (en bref)
 
-- **Wallpaper Engine.** La fenêtre **ne s'attache pas** à la couche du fond d'écran (WorkerW), où Wallpaper Engine dessine.
+- **Fonds animés.** La fenêtre **ne s'attache pas** à la couche du fond d'écran (WorkerW), où dessinent les fonds animés.
   C'est une fenêtre transparente gardée juste au-dessus du bureau, et **exclue de la capture d'écran**
   (`SetWindowDisplayAffinity`). Pendant que le coin est survolé ou ouvert, l'app capture la zone avec
   **Windows.Graphics.Capture** — elle est invisible pour la capture, donc elle obtient ce qu'il y a *dessous* : le fond animé.
@@ -89,7 +96,11 @@ src/enclos.rs    enclos : cadres de verre d'icônes sur le bureau
 src/ilot.rs      l'îlot
 src/dock.rs      le dock (et le remplacement de la barre des tâches)
 src/trayhost.rs  hôte de la zone de notification
-src/widgets.rs   horloge, calendrier, mémo
+src/widgets.rs   horloge, calendrier, mémo, performances
+src/sysinfo.rs   mesures du PC et météo ; src/perf.rs les dessine
+src/glisser.rs   réception des glisser-déposer (l'icône suit la souris)
+src/update.rs    mises à jour depuis les releases GitHub
+src/vitrine.rs   dessine l'image ci-dessus (tests seulement)
 src/reglages.rs  fenêtre de réglages
 assets/          icône (make_icon.py la dessine : Python pur, sans dépendance)
 docs/            le site GitHub Pages
@@ -99,15 +110,14 @@ docs/            le site GitHub Pages
 
 - Le rabat fonctionne sur l'écran principal pour l'instant ; docks et îlots existent sur chaque écran.
 - Le rendu se fait sur le processeur : quelques pourcents d'un cœur quand le rabat est ouvert (fond animé).
-- Si le rabat disparaît derrière le bureau (selon la version de Windows et l'installation de Wallpaper Engine), active
+- Si le rabat disparaît derrière le bureau (selon la version de Windows et ton programme de fonds animés), active
   **Toujours au-dessus des fenêtres** dans Réglages → Général.
 - `Win+D` peut masquer le rabat sur certaines versions de Windows : clique l'icône de notification pour le faire revenir.
 
 ## À propos du nom
 
 *Ferris* est la mascotte non officielle de la communauté Rust ; *desk*, c'est le bureau. Ferrisdesk est un projet personnel
-indépendant, **sans lien avec le projet Rust ni la Rust Foundation**. Wallpaper Engine appartient à ses propriétaires ;
-Ferrisdesk lit seulement ce que Windows affiche à l'écran.
+indépendant, **sans lien avec le projet Rust ni la Rust Foundation**. Ferrisdesk lit seulement ce que Windows affiche à l'écran.
 
 ## Licence
 

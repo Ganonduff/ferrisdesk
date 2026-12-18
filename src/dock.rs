@@ -42,12 +42,66 @@ use crate::i18n::tr;
 use crate::render::{Canvas, Image, Text};
 use crate::panneau::{self, Genre};
 use crate::pastilles::{self, Pastille};
-use crate::{apercu, appid, ecrans, extras, media, reglages, stash, trayhost, Surface};
+use crate::enclos::{show_menu_bas_en, Entry};
+
+/// Menu du dock : s'ouvre au-dessus de l'icône (même agrandie par la loupe), et la loupe
+/// reste en place tant que le menu est ouvert.
+fn show_menu_bas(hwnd: HWND, entries: &[Entry]) -> u32 {
+    let y = debut_menu();
+    let cmd = show_menu_bas_en(hwnd, entries, y);
+    fin_menu(hwnd);
+    cmd
+}
+
+/// Marque le menu comme ouvert ; renvoie l'ordonnée écran du haut de l'icône sous la souris.
+fn debut_menu() -> Option<i32> {
+    let y = with(|d| {
+        d.menu = true;
+        // L'aperçu des fenêtres (ouvert, ou sur le point de s'ouvrir) cacherait le menu.
+        d.vise = None;
+        unsafe {
+            let _ = KillTimer(d.hwnd, APERCU);
+        }
+        let mx = d.mouse?;
+        let i = d.rects.iter().position(|r| mx >= r.0 - 4.0 && mx < r.0 + r.2 + 4.0)?;
+        let r = d.rects.get(i)?;
+        Some(d.win.1 + (r.1.min(d.canvas.h as f32 - d.bar_height()) - 6.0 * d.s) as i32)
+    })
+    .flatten();
+    apercu::fermer();
+    y
+}
+
+/// Le menu est refermé : la loupe suit de nouveau la souris, ou s'éteint si elle est partie.
+fn fin_menu(hwnd: HWND) {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    with(|d| {
+        d.menu = false;
+        let dedans = p.x >= d.win.0 && p.x < d.win.0 + d.win.2 && p.y >= d.win.1 && p.y < d.win.1 + d.win.3;
+        if dedans {
+            d.mouse = Some((p.x - d.win.0) as f32);
+            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+        } else {
+            d.mouse = None;
+            d.left_at = Some(Instant::now());
+        }
+        d.start_anim();
+    });
+}
+use crate::{apercu, appid, appmenu, corbeille, demarrer, ecrans, extras, media, perf, reglages, stash, trayhost, Surface};
 
 const ANIM: usize = 1;
 const REFRESH: usize = 2;
 /// Attente avant de montrer l'aperçu des fenêtres.
 const APERCU: usize = 3;
+/// Animation des icônes de performances.
+const PERF: usize = 4;
 const WM_APPBAR: u32 = WM_APP + 60;
 /// La liste des icônes de notification a changé.
 const WM_TRAY_CHANGED: u32 = WM_APP + 61;
@@ -63,6 +117,10 @@ enum Kind {
     /// Fenêtre réduite (section de droite, comme sur macOS).
     Minimized(HWND),
     Trash,
+    /// Raccourci vers le dossier Téléchargements (à gauche de la Corbeille).
+    Downloads,
+    /// Performances du PC : rang dans `Dock::tuiles`, et largeur.
+    Perf(usize, f32),
     /// Zone de notification (quand le dock remplace la barre des tâches).
     TrayChevron,
     TrayNet,
@@ -77,6 +135,7 @@ impl Kind {
         match self {
             Kind::TrayChevron | Kind::TrayNet | Kind::TrayVol => 0.55,
             Kind::TrayClock => 1.45,
+            Kind::Perf(_, l) => *l,
             Kind::ShowDesktop => 0.22,
             _ => 1.0,
         }
@@ -84,7 +143,7 @@ impl Kind {
 
     /// Les icônes d'applis grossissent sous la souris ; pas la zone de notification.
     fn magnifies(&self) -> bool {
-        matches!(self, Kind::Start | Kind::App { .. } | Kind::Minimized(_) | Kind::Trash)
+        matches!(self, Kind::Start | Kind::App { .. } | Kind::Minimized(_) | Kind::Trash | Kind::Downloads)
     }
 }
 
@@ -102,7 +161,27 @@ impl Item {
     }
 }
 
+/// Une icône qu'on est en train de déplacer à la souris.
+#[derive(Clone)]
+struct Glisse {
+    /// Position actuelle de l'icône dans `items` (elle change quand elle passe devant une autre).
+    idx: usize,
+    /// Position de la souris.
+    x: f32,
+    /// Écart entre la souris et le bord gauche de l'icône au moment de la saisir.
+    dx: f32,
+}
+
 struct Dock {
+    /// Un menu du dock est ouvert (la loupe ne doit pas s'éteindre).
+    menu: bool,
+    /// Une fenêtre est maximisée sur cet écran.
+    maximisee: bool,
+    tuiles: Vec<perf::Tuile>,
+    /// Ce qu'il y a derrière chaque tuile (x, y, largeur, pixels), pour les animer sans
+    /// redessiner tout le dock.
+    fonds: Vec<(i32, i32, i32, Vec<u32>)>,
+    perf_timer: bool,
     hwnd: HWND,
     /// Y a-t-il un dock sur plusieurs écrans ?
     plusieurs: bool,
@@ -133,6 +212,12 @@ struct Dock {
     clock: String,
     /// Élément sous la souris, pour l'aperçu.
     vise: Option<usize>,
+    /// Ordre des applis ouvertes non gardées : celui d'ouverture, comme la barre des
+    /// tâches de Windows. Il ne change plus quand on clique sur une appli.
+    ordre: Vec<String>,
+    /// Bouton enfoncé sur une appli (indice, x) : devient un glissement après quelques pixels.
+    appui: Option<(usize, f32)>,
+    glisse: Option<Glisse>,
 }
 
 thread_local! {
@@ -173,7 +258,7 @@ fn chacun(mut f: impl FnMut(&mut Dock)) {
     }
 }
 
-fn recomposer() {
+pub(crate) fn recomposer() {
     chacun(|d| {
         d.refresh();
         d.start_anim();
@@ -412,6 +497,7 @@ fn destroy(h: HWND) {
                 let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: h, ..Default::default() };
                 SHAppBarMessage(ABM_REMOVE, &mut abd);
             }
+            crate::glisser::refuser(h);
             let _ = DestroyWindow(h);
         }
     }
@@ -433,6 +519,7 @@ fn create(ecran: &str) {
         let Ok(hwnd) = CreateWindowExW(ex, w!("FerrisdeskDock"), w!("Ferrisdesk Dock"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None) else {
             return;
         };
+        crate::glisser::accepter(hwnd, windows::Win32::System::Ole::DROPEFFECT_LINK, None);
         let d = Dock::nouveau(hwnd, ecran);
         D.with(|s| s.borrow_mut().push(d));
         let _p = pour(hwnd);
@@ -469,6 +556,11 @@ fn exe_of(h: HWND) -> Option<String> {
 }
 
 /// Les fenêtres « d'applis » visibles, comme dans la barre des tâches.
+/// Une fenêtre maximisée (et pas réduite) sur cet écran ?
+pub(crate) fn fenetre_maximisee(hmon: HMONITOR) -> bool {
+    app_windows().into_iter().any(|h| unsafe { IsZoomed(h).as_bool() && !IsIconic(h).as_bool() } && ecrans::de_fenetre(h) == hmon)
+}
+
 fn app_windows() -> Vec<HWND> {
     let mut out: Vec<HWND> = Vec::new();
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
@@ -508,6 +600,46 @@ fn lnk_target(p: &std::path::Path) -> Option<String> {
         let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
         (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
     }
+}
+
+/// L'identifiant (AppUserModelID) d'un raccourci d'appli web de Chrome/Edge, s'il en est un.
+/// C'est celui que portent ses fenêtres ; le `--app-id=` de la ligne de commande ne convient
+/// pas, car Chrome en retire des lettres pour fabriquer l'identifiant.
+fn lnk_app_id(p: &std::path::Path) -> Option<String> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        let w: Vec<u16> = p.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        file.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
+        appmenu::id_de(&link.cast().ok()?).filter(|i| i.contains("_crx_"))
+    }
+}
+
+/// Le raccourci (menu Démarrer, bureau) qui lance cette appli web : c'est lui qu'on garde dans le dock.
+fn raccourci_appli_web(id: &str) -> Option<PathBuf> {
+    let mut racines: Vec<PathBuf> = Vec::new();
+    for var in ["APPDATA", "PROGRAMDATA"] {
+        if let Ok(v) = std::env::var(var) {
+            racines.push(PathBuf::from(v).join("Microsoft\\Windows\\Start Menu\\Programs"));
+        }
+    }
+    racines.push(stash::desktop_dir());
+    fn chercher(dir: &std::path::Path, id: &str, niveau: u32) -> Option<PathBuf> {
+        for e in std::fs::read_dir(dir).ok()?.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if niveau < 3 {
+                    if let Some(r) = chercher(&p, id, niveau + 1) {
+                        return Some(r);
+                    }
+                }
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) && lnk_app_id(&p).as_deref() == Some(id) {
+                return Some(p);
+            }
+        }
+        None
+    }
+    racines.iter().find_map(|r| chercher(r, id, 0))
 }
 
 fn window_icon(h: HWND) -> Option<Image> {
@@ -559,6 +691,14 @@ impl Dock {
             reserve: RECT::default(),
             clock: String::new(),
             vise: None,
+            ordre: Vec::new(),
+            appui: None,
+            glisse: None,
+            menu: false,
+            maximisee: false,
+            tuiles: Vec::new(),
+            fonds: Vec::new(),
+            perf_timer: false,
         }
     }
 
@@ -566,14 +706,24 @@ impl Dock {
         if let Some(i) = self.icon_cache.get(key) {
             return i.clone();
         }
-        let img = if key.starts_with("uwp:") { win.and_then(window_icon) } else { stash::load_item(path.to_path_buf()).icon };
+        let img = if key.starts_with("uwp:") || key.starts_with("pwa:") { win.and_then(window_icon) } else { stash::load_item(path.to_path_buf()).icon };
         let img = img.map(Arc::new);
         self.icon_cache.insert(key.to_string(), img.clone());
         img
     }
 
     fn refresh(&mut self) {
+        if self.glisse.is_some() {
+            return; // pas de reconstruction pendant qu'on déplace une icône
+        }
         let cfg = config::get();
+        let maximisee = cfg.dock_auto && cfg.dock_auto_max && fenetre_maximisee(self.hmon);
+        if maximisee != self.maximisee {
+            self.maximisee = maximisee;
+            if !self.hwnd.is_invalid() {
+                self.start_anim(); // le dock se masque ou revient
+            }
+        }
         let mut running: Vec<(String, PathBuf, String, HWND)> = Vec::new();
         for h in app_windows() {
             let Some(exe) = exe_of(h) else { continue };
@@ -581,6 +731,11 @@ impl Dock {
             if lower.ends_with("\\applicationframehost.exe") {
                 let t = win_title(h);
                 running.push((format!("uwp:{t}"), PathBuf::from(&exe), t, h));
+            } else if let Some(id) = appmenu::app_id(h).filter(|i| i.contains("_crx_")) {
+                // Appli web du navigateur (Chrome, Edge…) : sa propre icône et sa propre place,
+                // pas celles du navigateur.
+                let t = win_title(h);
+                running.push((format!("pwa:{id}"), PathBuf::from(&exe), t, h));
             } else {
                 let name = PathBuf::from(&exe).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 running.push((appid::identity(&exe), PathBuf::from(&exe), name, h));
@@ -621,7 +776,8 @@ impl Dock {
                 }
             }
             let target = if p.to_lowercase().ends_with(".lnk") { lnk_target(std::path::Path::new(&p)).unwrap_or_default() } else { p.clone() };
-            let id = appid::identity(&target);
+            // Raccourci d'une appli web : son identité est celle de l'appli, pas celle du navigateur.
+            let id = if p.to_lowercase().ends_with(".lnk") { lnk_app_id(std::path::Path::new(&p)).map(|i| format!("pwa:{i}")) } else { None }.unwrap_or_else(|| appid::identity(&target));
             // Une même appli gardée deux fois (raccourci et .exe) n'a qu'une icône.
             if id.is_empty() || !pins.iter().any(|x| x.1 == id) {
                 pins.push((p, id));
@@ -655,6 +811,15 @@ impl Dock {
                 groups.push((r.0.clone(), r.1.clone(), r.2.clone(), vec![r.3]));
             }
         }
+        // Ordre d'ouverture, stable : cliquer sur une appli la met devant les autres fenêtres
+        // mais ne doit pas déplacer son icône. Une appli refermée perd sa place.
+        for g in &groups {
+            if !self.ordre.contains(&g.0) {
+                self.ordre.push(g.0.clone());
+            }
+        }
+        self.ordre.retain(|k| groups.iter().any(|g| g.0 == *k));
+        groups.sort_by_key(|g| self.ordre.iter().position(|k| *k == g.0).unwrap_or(usize::MAX));
         let mut minimized = Vec::new();
         for (key, path, name, wins) in groups {
             let icon = self.icon_for(&key, &path, wins.first().copied());
@@ -669,7 +834,30 @@ impl Dock {
             }
         }
         items.extend(minimized);
-        items.push(Item::new(Kind::Trash, tr("Corbeille", "Recycle Bin"), None));
+        // La vraie icône de la Corbeille de Windows, vide ou pleine (elle change quand on la remplit).
+        let pleine = pastilles::corbeille_pleine();
+        let icone_corbeille = self.icon_cache.entry(if pleine { "corbeille:pleine" } else { "corbeille:vide" }.to_string()).or_insert_with(|| corbeille::icone(pleine).map(Arc::new)).clone();
+        if let Some(dossier) = stash::telechargements_dir() {
+            let icone = self.icon_cache.entry("dossier:telechargements".to_string()).or_insert_with(|| stash::load_item(dossier).icon.map(Arc::new)).clone();
+            items.push(Item::new(Kind::Downloads, tr("Téléchargements", "Downloads"), icone));
+        }
+        items.push(Item::new(Kind::Trash, tr("Corbeille", "Recycle Bin"), icone_corbeille));
+        self.tuiles.clear();
+        if cfg.dock_perf {
+            crate::sysinfo::start_perf();
+            self.tuiles = perf::tuiles(&cfg.perf_mesures, &crate::sysinfo::perf());
+            items.extend(self.tuiles.iter().enumerate().map(|(i, t)| Item::new(Kind::Perf(i, t.largeur()), t.bulle(), None)));
+        }
+        if cfg.dock_perf != self.perf_timer && !self.hwnd.is_invalid() {
+            self.perf_timer = cfg.dock_perf;
+            unsafe {
+                if cfg.dock_perf {
+                    SetTimer(self.hwnd, PERF, 50, None);
+                } else {
+                    let _ = KillTimer(self.hwnd, PERF);
+                }
+            }
+        }
         if zone_ici() {
             items.push(Item::new(Kind::TrayChevron, tr("Icônes cachées", "Hidden icons"), None));
             items.push(Item::new(Kind::TrayNet, tr("Réseau", "Network"), None));
@@ -750,6 +938,27 @@ impl Dock {
         }
     }
 
+    /// Une image de l'animation des performances : seules leurs tuiles sont redessinées.
+    fn animer_perf(&mut self) {
+        if self.timer_on || self.fonds.is_empty() || self.hidden_fs || self.hide_t > 0.02 || self.glisse.is_some() {
+            return; // caché, ou déjà redessiné en entier
+        }
+        perf::avancer(&crate::sysinfo::perf());
+        let b = self.taille();
+        let larg = self.canvas.w;
+        for (i, (x, y, w, px)) in self.fonds.iter().enumerate() {
+            for (j, rangee) in px.chunks_exact(*w as usize).enumerate() {
+                let d = ((y + j as i32) * larg + x) as usize;
+                self.canvas.px[d..d + *w as usize].copy_from_slice(rangee);
+            }
+            let h = px.len() as i32 / w;
+            if let Some(t) = self.tuiles.get(i) {
+                perf::tuile_dock(&mut self.canvas, &mut self.text, t, *x as f32, *y as f32 + h as f32 / 2.0, b);
+            }
+        }
+        self.present();
+    }
+
     fn start_anim(&mut self) {
         if !self.timer_on {
             unsafe { SetTimer(self.hwnd, ANIM, 15, None) };
@@ -761,7 +970,7 @@ impl Dock {
         let cfg = config::get();
         let target_hover = if self.mouse.is_some() { 1.0 } else { 0.0 };
         self.hover_t += (target_hover - self.hover_t) * 0.25;
-        let hide = cfg.dock_auto && self.mouse.is_none() && self.left_at.is_none_or(|t| t.elapsed().as_millis() > 700);
+        let hide = cfg.dock_auto && (!cfg.dock_auto_max || self.maximisee) && self.mouse.is_none() && self.left_at.is_none_or(|t| t.elapsed().as_millis() > 700);
         let target_hide = if hide { 1.0 } else { 0.0 };
         self.hide_t += (target_hide - self.hide_t) * 0.2;
         self.draw();
@@ -795,7 +1004,7 @@ impl Dock {
         let mut x = (cw - base_total) / 2.0 + gap;
         let mut sizes = base.clone();
         for (i, it) in self.items.iter().enumerate() {
-            if cfg.dock_loupe && it.kind.magnifies() {
+            if cfg.dock_loupe && it.kind.magnifies() && self.glisse.is_none() {
                 if let Some(mx) = self.mouse {
                     let c = x + base[i] / 2.0;
                     let d = (mx - c) / (b * 1.7);
@@ -823,6 +1032,7 @@ impl Dock {
         let (cw, ch) = (self.canvas.w as f32, self.canvas.h as f32);
         self.canvas.px.fill(0);
         self.rects.clear();
+        self.fonds.clear();
         let (sizes, total, gap) = self.layout();
         let pad = b * 0.16;
         let slide = self.hide_t * (b + pad * 2.0 + 14.0 * s);
@@ -856,23 +1066,33 @@ impl Dock {
         let apercu_ouvert = apercu::ouvert();
         let items = self.items.clone();
         let mut prev_section = 0;
+        let mut prev_gardee = false;
         for (i, it) in items.iter().enumerate() {
             let sz = sizes[i];
             let y = base_y - sz;
             // Séparateurs entre les sections (applis | réduites/corbeille | notification).
             let section = match it.kind {
                 Kind::Start | Kind::App { .. } => 0,
-                Kind::Minimized(_) | Kind::Trash => 1,
-                _ => 2,
+                Kind::Minimized(_) | Kind::Trash | Kind::Downloads => 1,
+                Kind::Perf(..) => 2,
+                _ => 3,
             };
-            if section != prev_section {
+            // Trait aussi entre les applis gardées et celles qui ne sont ouvertes que ponctuellement.
+            let ouverte_seule = matches!(it.kind, Kind::App { pinned: false, .. });
+            if section != prev_section || (ouverte_seule && prev_gardee) {
                 self.canvas.fill_round_rect(x - gap / 2.0 - 0.6 * s, bg_y + pad, 1.2 * s, b, 0.0, [255, 255, 255], 0.22);
                 prev_section = section;
             }
+            prev_gardee = matches!(it.kind, Kind::App { pinned: true, .. });
             if hover_i == Some(i) && !it.kind.magnifies() {
                 self.canvas.fill_round_rect(x - 3.0 * s, bg_y + pad * 0.6, sz + 6.0 * s, bg_h - pad * 1.2, 8.0 * s, [255, 255, 255], 0.12);
             }
+            let dragged = self.glisse.as_ref().is_some_and(|g| g.idx == i);
             match &it.kind {
+                Kind::App { .. } if dragged => {
+                    // Place laissée libre : l'icône suit la souris (dessinée plus bas, par-dessus).
+                    self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, [255, 255, 255], 0.10);
+                }
                 Kind::Start => {
                     let q = sz * 0.36;
                     let g = sz * 0.06;
@@ -882,6 +1102,15 @@ impl Dock {
                         self.canvas.fill_round_rect(ox + a * (q + g), oy + c * (q + g), q, q, q * 0.12, accent, 1.0);
                     }
                 }
+                Kind::Downloads => {
+                    if it.icon.is_some() {
+                        self.app_icon(it, x, y, sz);
+                    } else {
+                        self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, [58, 58, 66], 0.9);
+                        self.glyph('\u{E896}', x + sz / 2.0, y + sz / 2.0, sz * 0.46, white, 1.0);
+                    }
+                }
+                Kind::Trash if it.icon.is_some() => self.app_icon(it, x, y, sz),
                 Kind::Trash => {
                     self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, [58, 58, 66], 0.9);
                     self.glyph('\u{E74D}', x + sz / 2.0, y + sz / 2.0, sz * 0.46, white, 1.0);
@@ -906,6 +1135,18 @@ impl Dock {
                     self.app_icon(it, x + (sz - isz) / 2.0, y + (sz - isz) / 2.0, isz);
                     self.canvas.fill_round_rect(x + sz * 0.3, y + sz - 5.0 * s, sz * 0.4, 2.4 * s, 1.2 * s, [255, 255, 255], 0.8);
                 }
+                Kind::Perf(n, _) => {
+                    let (fx, fy) = (x.round() as i32, bg_y.round().max(0.0) as i32);
+                    let (fw, fh) = ((sz.ceil() as i32).min(self.canvas.w - fx), (bg_h as i32).min(self.canvas.h - fy));
+                    if fx >= 0 && fw > 0 && fh > 0 {
+                        let larg = self.canvas.w;
+                        let fond = (fy..fy + fh).flat_map(|j| self.canvas.px[(j * larg + fx) as usize..(j * larg + fx + fw) as usize].to_vec()).collect();
+                        self.fonds.push((fx, fy, fw, fond));
+                        if let Some(t) = self.tuiles.get(*n) {
+                            perf::tuile_dock(&mut self.canvas, &mut self.text, t, fx as f32, fy as f32 + fh as f32 / 2.0, b);
+                        }
+                    }
+                }
                 Kind::TrayChevron => self.glyph('\u{E70E}', x + sz / 2.0, mid_y, b * 0.26, white, 0.9),
                 Kind::TrayNet => self.glyph('\u{E701}', x + sz / 2.0, mid_y, b * 0.3, white, 0.95),
                 Kind::TrayVol => {
@@ -925,13 +1166,13 @@ impl Dock {
                     self.canvas.fill_round_rect(x + sz / 2.0 - 0.6 * s, bg_y + pad, 1.2 * s, b, 0.0, [255, 255, 255], 0.3);
                 }
             }
-            if let Some(p) = &it.badge {
+            if let (Some(p), false) = (&it.badge, dragged) {
                 self.pastille(p, x, y, sz, matches!(it.kind, Kind::Trash));
             }
             let hit_rect = if it.kind.magnifies() { (x, y, sz, sz) } else { (x, bg_y, sz, bg_h) };
             self.rects.push(hit_rect);
             // Nom au-dessus de l'élément survolé.
-            if hover_i == Some(i) && self.hover_t > 0.5 && !it.name.is_empty() && !apercu_ouvert {
+            if hover_i == Some(i) && self.hover_t > 0.5 && !it.name.is_empty() && !apercu_ouvert && self.glisse.is_none() {
                 let fs = 12.0 * s;
                 let name = if it.name.chars().count() > 60 { format!("{}…", it.name.chars().take(60).collect::<String>()) } else { it.name.clone() };
                 let tw = self.text.measure(&name, fs);
@@ -942,7 +1183,81 @@ impl Dock {
             }
             x += sz + gap;
         }
+        // L'icône qu'on déplace, soulevée, par-dessus les autres.
+        if let Some(g) = self.glisse.clone() {
+            if let Some(it) = items.get(g.idx) {
+                let sz = sizes[g.idx] * 1.1;
+                let gx = (g.x - g.dx).clamp(0.0, (cw - sz).max(0.0));
+                let gy = base_y - sz - 8.0 * s;
+                self.canvas.fill_round_rect(gx - 2.0 * s, gy + sz * 0.1, sz + 4.0 * s, sz, sz * 0.24, [0, 0, 0], 0.28);
+                self.app_icon(it, gx, gy, sz);
+            }
+        }
         self.present();
+    }
+
+    /// La souris bouge pendant que le bouton est enfoncé sur une appli : début ou suite d'un
+    /// glissement. Les icônes de la même rangée (gardées / ouvertes) se décalent au fur et à
+    /// mesure. Renvoie vrai si un glissement est en cours (la fenêtre est alors redessinée).
+    fn glisser(&mut self, x: f32) -> bool {
+        let Some((i, x0)) = self.appui else { return false };
+        if self.glisse.is_none() {
+            if (x - x0).abs() < 6.0 * self.s {
+                return false;
+            }
+            let bord = self.rects.get(i).map(|r| r.0).unwrap_or(x0);
+            self.glisse = Some(Glisse { idx: i, x, dx: x0 - bord });
+            self.vise = None;
+            apercu::fermer();
+            self.start_anim();
+        }
+        let Some(mut g) = self.glisse.clone() else { return false };
+        g.x = x;
+        let gardee = matches!(self.items.get(g.idx).map(|it| &it.kind), Some(Kind::App { pinned: true, .. }));
+        let largeur = self.rects.get(g.idx).map(|r| r.2).unwrap_or(0.0);
+        let centre = x - g.dx + largeur / 2.0;
+        // L'icône voisine dont le centre est le plus proche de l'icône déplacée, dans la même rangée.
+        let mut cible = g.idx;
+        let mut dist = f32::MAX;
+        for (j, it) in self.items.iter().enumerate() {
+            if let (Kind::App { pinned, .. }, Some(r)) = (&it.kind, self.rects.get(j)) {
+                let d = (r.0 + r.2 / 2.0 - centre).abs();
+                if *pinned == gardee && d < dist {
+                    dist = d;
+                    cible = j;
+                }
+            }
+        }
+        if cible != g.idx {
+            let it = self.items.remove(g.idx);
+            self.items.insert(cible, it);
+            g.idx = cible;
+        }
+        self.glisse = Some(g);
+        self.draw();
+        true
+    }
+
+    /// Le bouton est relâché. Si une icône était déplacée : mémorise le nouvel ordre
+    /// (écran, clés des applis gardées dans l'ordre) ; l'ordre des applis ouvertes
+    /// reste en mémoire pour la session.
+    fn relacher(&mut self) -> Option<(String, Vec<String>)> {
+        self.appui = None;
+        self.glisse.take()?;
+        let mut gardees = Vec::new();
+        let mut ouvertes = Vec::new();
+        for it in &self.items {
+            if let Kind::App { key, pinned, .. } = &it.kind {
+                if *pinned {
+                    gardees.push(key.clone());
+                } else {
+                    ouvertes.push(key.clone());
+                }
+            }
+        }
+        self.ordre = ouvertes;
+        self.draw();
+        Some((self.ecran.clone(), gardees))
     }
 
     /// Pastille en haut à droite de l'icône (grise pour la Corbeille : rien d'urgent).
@@ -1057,9 +1372,18 @@ fn click(hwnd: HWND, i: usize) {
     let Some(it) = with(|d| d.items.get(i).cloned()).flatten() else { return };
     apercu::fermer();
     match it.kind {
-        Kind::Start => extras::keys(&[VK_WIN]),
+        Kind::Start => {
+            let cible = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            demarrer::ouvrir(cible);
+        }
         Kind::Trash => {
             extras::run("shell:RecycleBinFolder");
+        }
+        Kind::Downloads => {
+            extras::run("shell:Downloads");
+        }
+        Kind::Perf(..) => {
+            extras::run("taskmgr.exe");
         }
         Kind::Minimized(h) => activate(h),
         Kind::TrayChevron | Kind::TrayNet | Kind::TrayVol | Kind::TrayClock => {
@@ -1129,20 +1453,57 @@ fn menu(hwnd: HWND, i: usize) {
     let mut e: Vec<(u32, String, bool)> = Vec::new();
     match &it.kind {
         Kind::App { path, pinned, wins, key, .. } => {
-            e.push((1, tr("Nouvelle fenêtre", "New window").into(), false));
-            if !key.starts_with("uwp:") {
-                e.push((2, if *pinned { tr("Retirer du dock", "Remove from dock") } else { tr("Garder dans le dock", "Keep in dock") }.into(), false));
+            let (path, pinned, wins, key) = (path.clone(), *pinned, wins.clone(), key.clone());
+            // Éléments récents de l'appli (sa liste de raccourcis), si Windows connaît son identifiant.
+            let recents: Vec<appmenu::Recent> = wins.first().and_then(|h| appmenu::app_id(*h)).map(|id| appmenu::recents(&id, 8)).unwrap_or_default();
+            let noms_recents: Vec<String> = recents.iter().map(|r| label_menu(&r.nom)).collect();
+            let titres: Vec<String> = wins.iter().take(6).map(|h| label_menu(&win_title(*h))).collect();
+            let cmds: Vec<Vec<(&'static str, bool)>> = wins.iter().take(6).map(|h| appmenu::commandes(*h)).collect();
+            let mut m: Vec<Entry> = Vec::new();
+            if !recents.is_empty() {
+                m.push(Entry::Off(tr("Récents", "Recent")));
+                for (i, n) in noms_recents.iter().enumerate() {
+                    m.push(Entry::Item(1000 + i as u32, n, false));
+                }
+                m.push(Entry::Sep);
+            }
+            if !key.starts_with("pwa:") {
+                m.push(Entry::Item(1, tr("Nouvelle fenêtre", "New window"), false));
+            }
+            // Appli web : on garde son raccourci (celui qui la lance), pas le navigateur.
+            let lien_web = key.strip_prefix("pwa:").and_then(raccourci_appli_web);
+            let epinglable = !key.starts_with("uwp:") && (!key.starts_with("pwa:") || lien_web.is_some());
+            if epinglable {
+                m.push(Entry::Item(2, if pinned { tr("Retirer du dock", "Remove from dock") } else { tr("Garder dans le dock", "Keep in dock") }, false));
             }
             if !wins.is_empty() {
-                e.push((3, if wins.len() > 1 { tr("Fermer toutes les fenêtres", "Close all windows") } else { tr("Fermer", "Close") }.into(), false));
+                if !m.is_empty() {
+                    m.push(Entry::Sep);
+                }
+                // Les commandes natives de chaque fenêtre (comme le menu système de Windows).
+                for (wi, cm) in cmds.iter().enumerate() {
+                    let sous: Vec<Entry> = cm.iter().enumerate().map(|(k, (nom, ok))| if *ok { Entry::Item(3000 + (wi * 10 + k) as u32, nom, false) } else { Entry::Off(nom) }).collect();
+                    m.push(Entry::Sub(if wins.len() == 1 { tr("Fenêtre", "Window") } else { &titres[wi] }, sous));
+                }
+                m.push(Entry::Item(3, if wins.len() > 1 { tr("Fermer toutes les fenêtres", "Close all windows") } else { tr("Fermer", "Close") }, false));
             }
-            e.push((0, String::new(), false));
-            e.push(settings);
-            let (path, pinned, wins) = (path.clone(), *pinned, wins.clone());
-            match show_checked(hwnd, &e) {
+            m.push(Entry::Sep);
+            m.push(Entry::Item(9, tr("Réglages du dock…", "Dock settings…"), false));
+            match show_menu_bas(hwnd, &m) {
+                n @ 1000..=1099 => {
+                    if let Some(r) = recents.get((n - 1000) as usize) {
+                        appmenu::ouvrir(r);
+                    }
+                }
+                n @ 3000..=3999 => {
+                    let (wi, k) = (((n - 3000) / 10) as usize, ((n - 3000) % 10) as usize);
+                    if let (Some(h), Some(sc)) = (wins.get(wi), appmenu::SC.get(k)) {
+                        appmenu::commande(*h, *sc);
+                    }
+                }
                 1 => stash::open(&path),
                 2 => {
-                    let p = path.display().to_string();
+                    let p = lien_web.as_ref().unwrap_or(&path).display().to_string();
                     changer_epingles(&ecran, |v| {
                         if pinned {
                             v.retain(|x| !x.eq_ignore_ascii_case(&p));
@@ -1171,6 +1532,62 @@ fn menu(hwnd: HWND, i: usize) {
                 3 => unsafe {
                     let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
                 },
+                _ => {}
+            }
+        }
+        Kind::Perf(..) => {
+            let mut m = perf::menu(100);
+            m.push(Entry::Sep);
+            m.push(Entry::Item(5, tr("Gestionnaire des tâches", "Task Manager"), false));
+            m.push(Entry::Item(9, tr("Réglages des performances…", "Performance settings…"), false));
+            match show_menu_bas(hwnd, &m) {
+                5 => {
+                    extras::run("taskmgr.exe");
+                }
+                9 => reglages::open_tab(8),
+                n @ 100.. => {
+                    if let Some(m) = perf::MESURES.get((n - 100) as usize) {
+                        config::update(|c| perf::basculer(&mut c.perf_mesures, *m));
+                        reglages::refresh();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Kind::Downloads => {
+            let m = vec![Entry::Item(1, tr("Ouvrir Téléchargements", "Open Downloads"), false), Entry::Sep, Entry::Item(9, tr("Réglages du dock…", "Dock settings…"), false)];
+            match show_menu_bas(hwnd, &m) {
+                1 => {
+                    extras::run("shell:Downloads");
+                }
+                9 => reglages::open_tab(5),
+                _ => {}
+            }
+        }
+        Kind::Trash => {
+            let pleine = pastilles::corbeille_pleine();
+            let cachee = corbeille::icone_bureau_cachee();
+            let (vider, restaurer) = (tr("Vider la Corbeille", "Empty Recycle Bin"), tr("Restaurer tous les éléments", "Restore all items"));
+            let mut m: Vec<Entry> = vec![Entry::Item(1, tr("Ouvrir la Corbeille", "Open Recycle Bin"), false)];
+            if pleine {
+                m.push(Entry::Item(2, vider, false));
+                m.push(Entry::Item(3, restaurer, false));
+            } else {
+                m.push(Entry::Off(vider));
+                m.push(Entry::Off(restaurer));
+            }
+            m.push(Entry::Sep);
+            m.push(Entry::Item(4, tr("Cacher l'icône du bureau", "Hide the desktop icon"), cachee));
+            m.push(Entry::Sep);
+            m.push(Entry::Item(9, tr("Réglages du dock…", "Dock settings…"), false));
+            match show_menu_bas(hwnd, &m) {
+                1 => {
+                    extras::run("shell:RecycleBinFolder");
+                }
+                2 => corbeille::vider(),
+                3 => corbeille::restaurer_tout(),
+                4 => corbeille::cacher_icone_bureau(!cachee),
+                9 => reglages::open_tab(5),
                 _ => {}
             }
         }
@@ -1207,6 +1624,12 @@ fn menu(hwnd: HWND, i: usize) {
     recomposer();
 }
 
+/// Texte d'un élément de menu : sans « & » (qui soulignerait une lettre) et pas trop long.
+fn label_menu(s: &str) -> String {
+    let s: String = s.chars().take(60).collect::<String>().replace('&', "&&");
+    if s.is_empty() { "…".to_string() } else { s }
+}
+
 fn show_checked(hwnd: HWND, entries: &[(u32, String, bool)]) -> u32 {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return 0 };
@@ -1221,9 +1644,13 @@ fn show_checked(hwnd: HWND, entries: &[(u32, String, bool)]) -> u32 {
         }
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
+        if let Some(y) = debut_menu() {
+            pt.y = y;
+        }
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None).0 as u32;
         let _ = DestroyMenu(m);
+        fin_menu(hwnd);
         cmd
     }
 }
@@ -1284,6 +1711,8 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             WM_TIMER => {
                 if wp.0 == ANIM {
                     with(|d| d.tick());
+                } else if wp.0 == PERF {
+                    with(|d| d.animer_perf());
                 } else if wp.0 == APERCU {
                     let _ = KillTimer(hwnd, APERCU);
                     montrer_apercu();
@@ -1315,8 +1744,30 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 }
                 LRESULT(0)
             }
+            WM_LBUTTONDOWN => {
+                // Bouton enfoncé sur une appli : clic, ou début d'un glissement pour la déplacer.
+                let (x, y) = pt(lp);
+                if let Some(i) = with(|d| d.item_at(x, y).filter(|&i| matches!(d.items.get(i).map(|it| &it.kind), Some(Kind::App { .. })))).flatten() {
+                    with(|d| d.appui = Some((i, x)));
+                    SetCapture(hwnd);
+                }
+                LRESULT(0)
+            }
+            0x0215 /* WM_CAPTURECHANGED */ => {
+                // Capture perdue (Alt+Tab...) : le glissement est annulé.
+                with(|d| {
+                    if d.glisse.take().is_some() || d.appui.take().is_some() {
+                        d.refresh();
+                        d.draw();
+                    }
+                });
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = pt(lp);
+                if with(|d| d.glisser(x)).unwrap_or(false) {
+                    return LRESULT(0);
+                }
                 let i = with(|d| d.item_at(x, y)).flatten();
                 viser(hwnd, i);
                 with(|d| {
@@ -1331,6 +1782,9 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 LRESULT(0)
             }
             0x02A3 /* WM_MOUSELEAVE */ => {
+                if with(|d| d.menu) == Some(true) {
+                    return LRESULT(0); // le menu vient de prendre la souris : on garde la loupe
+                }
                 viser(hwnd, None);
                 with(|d| {
                     d.mouse = None;
@@ -1341,6 +1795,15 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
             WM_LBUTTONUP => {
                 let (x, y) = pt(lp);
+                // D'abord relâcher le glissement : ReleaseCapture envoie WM_CAPTURECHANGED, qui l'annulerait.
+                let depose = with(|d| d.relacher()).flatten();
+                let _ = ReleaseCapture();
+                if let Some((ecran, gardees)) = depose {
+                    // Une icône vient d'être déposée : l'ordre des applis gardées est enregistré.
+                    changer_epingles(&ecran, |v| v.sort_by_key(|p| gardees.iter().position(|k| *k == p.to_lowercase()).unwrap_or(usize::MAX)));
+                    recomposer();
+                    return LRESULT(0);
+                }
                 if let Some(i) = with(|d| d.item_at(x, y)).flatten() {
                     click(hwnd, i);
                 }
@@ -1441,8 +1904,76 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Le dock avec des applis fictives (nom, icône, gardée, ouverte), dessiné hors écran
+    /// (image du README).
+    pub(crate) fn vitrine(applis: Vec<(String, Image, bool, bool)>, mesures: &crate::sysinfo::Perf) -> Canvas {
+        let mut d = Dock::nouveau(HWND::default(), &ecrans::tous()[0].cle);
+        d.relayout();
+        d.items = vec![Item::new(Kind::Start, "Start", None)];
+        for (i, (nom, icone, pinned, ouverte)) in applis.into_iter().enumerate() {
+            // Une fausse fenêtre suffit pour le point sous l'icône.
+            let wins = if ouverte { vec![HWND((0x7000_0000 + i) as *mut c_void)] } else { Vec::new() };
+            d.items.push(Item::new(Kind::App { key: nom.clone(), path: PathBuf::new(), pinned, wins, ailleurs: Vec::new() }, nom, Some(Arc::new(icone))));
+        }
+        d.items.push(Item::new(Kind::Downloads, "Downloads", None));
+        d.items.push(Item::new(Kind::Trash, "Recycle Bin", None));
+        d.tuiles = perf::tuiles(&config::get().perf_mesures, mesures);
+        d.items.extend(d.tuiles.iter().enumerate().map(|(i, t)| Item::new(Kind::Perf(i, t.largeur()), t.bulle(), None)));
+        for k in [Kind::TrayChevron, Kind::TrayNet, Kind::TrayVol, Kind::ShowDesktop] {
+            d.items.push(Item::new(k, "", None));
+        }
+        d.draw();
+        d.canvas
+    }
+
+    /// Applis web ouvertes et raccourci qui serait gardé dans le dock :
+    /// `cargo test --release applis_web_reelles -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn applis_web_reelles() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        for h in app_windows() {
+            if let Some(id) = appmenu::app_id(h).filter(|i| i.contains("_crx_")) {
+                let lien = raccourci_appli_web(&id);
+                println!("{} | {id} | {lien:?}", win_title(h));
+                assert_eq!(lien.and_then(|l| lnk_app_id(&l)), Some(id));
+            }
+        }
+    }
+
+    /// Dock avec les performances, et coût d'une image :
+    /// `FERRISDESK_RENDU=dossier cargo test --release rendu_dock_perf -- --ignored --nocapture`
+    /// (LOCALAPPDATA doit désigner un dossier d'essai.)
+    #[test]
+    #[ignore]
+    fn rendu_dock_perf() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        config::update(|c| (c.dock, c.dock_barre, c.dock_zone, c.dock_perf) = (true, true, true, true));
+        crate::sysinfo::start_perf();
+        std::thread::sleep(std::time::Duration::from_millis(3300));
+        let mut d = Dock::nouveau(HWND::default(), &ecrans::tous()[0].cle);
+        d.relayout();
+        d.refresh();
+        d.draw();
+        crate::render::enregistrer(&d.canvas, "dockperf");
+        let mesurer = |n: u32, f: &mut dyn FnMut()| {
+            let t = Instant::now();
+            (0..n).for_each(|_| f());
+            t.elapsed().as_secs_f64() * 1000.0 / n as f64
+        };
+        let tuiles = mesurer(200, &mut || d.animer_perf());
+        let complet = mesurer(50, &mut || d.draw());
+        println!("image : {tuiles:.2} ms (dock entier : {complet:.2} ms)");
+        assert_eq!(d.fonds.len(), d.tuiles.len());
+    }
 
     /// Dessine le dock de chaque écran hors écran :
     /// `FERRISDESK_RENDU=dossier cargo test rendu -- --ignored`

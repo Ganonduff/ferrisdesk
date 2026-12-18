@@ -1,32 +1,44 @@
 //! Ferrisdesk — replie le coin supérieur droit du bureau pour y ranger des fichiers.
 //!
-//! Compatible Wallpaper Engine : la fenêtre ne s'attache pas à la couche du
+//! Compatible avec la plupart des fonds d'écran animés : la fenêtre ne s'attache pas à la couche du
 //! fond d'écran (WorkerW). C'est une fenêtre transparente placée juste
 //! au-dessus du bureau, et le dos du rabat affiche le fond d'écran animé en
 //! direct grâce à Windows.Graphics.Capture.
 
 #![windows_subsystem = "windows"]
 
+mod bureau;
 mod capture;
 mod agenda;
 mod apercu;
+mod appmenu;
 mod appid;
 mod config;
+mod corbeille;
+mod demarrer;
 mod dock;
 mod ecrans;
 mod extras;
 mod enclos;
 mod i18n;
+mod glisser;
 mod ilot;
 mod journal;
 mod media;
+mod menu_shell;
 mod panneau;
 mod pastilles;
+mod perf;
+mod places;
 mod reglages;
 mod render;
 mod stash;
 mod sysinfo;
+mod titre;
 mod trayhost;
+mod update;
+#[cfg(test)]
+mod vitrine;
 mod widgets;
 
 use std::cell::RefCell;
@@ -37,7 +49,7 @@ use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::System::Ole::{OleInitialize, DROPEFFECT_MOVE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -56,6 +68,8 @@ const WM_OPEN_SETTINGS: u32 = WM_APP + 3;
 const TIMER_ID: usize = 1;
 /// Minuterie lente : relit les dossiers des enclos, range le bureau.
 const POLL_TIMER: usize = 2;
+/// Recherche de mise à jour : 20 s après le démarrage, puis toutes les 6 heures.
+const MAJ_TIMER: usize = 3;
 const CELL: f32 = 80.0; // taille d'une case d'élément (px à 100 %)
 const PAD: f32 = 14.0;
 
@@ -99,7 +113,7 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 enum Drag {
     None,
     Corner { start: (i32, i32), moved: bool },
-    Item { idx: usize, start: (i32, i32), cur: (i32, i32), moved: bool },
+    Item { idx: usize, start: (i32, i32) },
 }
 
 /// Surface GDI (DIB 32 bits) passée à UpdateLayeredWindow.
@@ -163,6 +177,9 @@ struct App {
     drag: Drag,
 
     items: Vec<stash::Item>,
+    /// Case de chaque élément de `items` (None : plus de place), et leur mémoire sur le disque.
+    cases: Vec<Option<usize>>,
+    places: places::Places,
     hot: Option<usize>,
 
     capture: Option<capture::Capture>,
@@ -175,12 +192,10 @@ struct App {
     /// Dernière taille de coin envoyée aux enclos/widgets pour les découper.
     clip_d: i32,
 
-    /// Fenêtre « fantôme » qui suit le curseur quand on fait glisser un élément.
-    ghost: HWND,
-    ghost_canvas: Canvas,
-    ghost_surface: Surface,
-    ghost_idx: Option<usize>,
-    ghost_visible: bool,
+    /// Élément de la réserve en cours de glissement (vrai glisser-déposer Windows).
+    glisse: Option<PathBuf>,
+    /// Case survolée par des fichiers glissés.
+    cible: Option<usize>,
 }
 
 impl App {
@@ -202,6 +217,8 @@ impl App {
             hovering: false,
             drag: Drag::None,
             items: Vec::new(),
+            cases: Vec::new(),
+            places: places::Places::charger(),
             hot: None,
             capture: None,
             capture_failed: false,
@@ -211,11 +228,8 @@ impl App {
             timer_on: false,
             dirty: true,
             clip_d: -1,
-            ghost: unsafe { create_ghost() },
-            ghost_canvas: Canvas::new(1, 1),
-            ghost_surface: unsafe { Surface::new(1, 1) },
-            ghost_idx: None,
-            ghost_visible: false,
+            glisse: None,
+            cible: None,
         };
         app.relayout();
         app.refresh_items();
@@ -257,7 +271,7 @@ impl App {
             self.surface = Surface::new(self.size, self.size);
             self.capture = None;
             self.capture_failed = false;
-            self.ghost_idx = None;
+            self.placer();
             self.dirty = true;
 
             let after = if topmost() { HWND_TOPMOST } else { HWND_BOTTOM };
@@ -276,7 +290,64 @@ impl App {
             .into_iter()
             .map(|p| old.remove(&p).unwrap_or_else(|| stash::load_item(p)))
             .collect();
+        self.placer();
         self.hot = None;
+        self.dirty = true;
+    }
+
+    fn noms(&self) -> Vec<String> {
+        self.items.iter().map(|it| it.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect()
+    }
+
+    /// Donne une case à chaque élément ; ceux qui en ont déjà une la gardent.
+    fn placer(&mut self) {
+        let (cases, change) = self.places.attribuer(&self.noms(), self.cells(self.open_d).len());
+        self.cases = cases;
+        if change {
+            self.enregistrer_places();
+        }
+    }
+
+    fn enregistrer_places(&mut self) {
+        let noms = self.noms();
+        self.places.oublier_absents(&noms);
+        self.places.enregistrer();
+    }
+
+    /// La case la plus proche d'un point ; seulement parmi les cases libres si `libre`.
+    fn case_proche(&self, x: i32, y: i32, libre: bool) -> Option<usize> {
+        let cells = self.cells(self.open_d);
+        let n = places::utilisables(self.items.len(), cells.len());
+        let demi = (CELL * self.scale) as i32 / 2;
+        (0..n).filter(|c| !libre || !self.cases.contains(&Some(*c))).min_by_key(|&c| {
+            let (dx, dy) = ((cells[c].0 + demi - x) as i64, (cells[c].1 + demi - y) as i64);
+            dx * dx + dy * dy
+        })
+    }
+
+    /// Un élément de la réserve est lâché à un autre endroit de la réserve.
+    fn deplacer(&mut self, idx: usize, x: i32, y: i32) {
+        let Some(c) = self.case_proche(x, y, false).filter(|_| idx < self.items.len()) else { return };
+        let noms = self.noms();
+        self.places.poser(&noms, &mut self.cases, idx, c);
+        self.enregistrer_places();
+        self.dirty = true;
+    }
+
+    /// Des fichiers viennent d'arriver, lâchés en (x, y) : ils vont dans les cases libres
+    /// les plus proches. `avant` : ce que la réserve contenait déjà.
+    fn installer_nouveaux(&mut self, avant: &[PathBuf], x: i32, y: i32) {
+        let noms = self.noms();
+        let nouveaux: Vec<usize> = (0..self.items.len()).filter(|&i| !avant.contains(&self.items[i].path)).collect();
+        for &i in &nouveaux {
+            self.cases[i] = None;
+        }
+        for &i in &nouveaux {
+            if let Some(c) = self.case_proche(x, y, true) {
+                self.places.poser(&noms, &mut self.cases, i, c);
+            }
+        }
+        self.enregistrer_places();
         self.dirty = true;
     }
 
@@ -300,8 +371,9 @@ impl App {
         u + v >= self.d && u <= self.d && v <= self.d && x >= 0 && y >= 0
     }
 
-    /// Cases disponibles dans le triangle révélé, du coin vers l'extérieur.
-    fn cells(&self) -> Vec<(i32, i32)> {
+    /// Cases disponibles dans un triangle révélé de taille `d`, du coin vers l'extérieur.
+    /// Le numéro d'une case ne dépend pas de `d`.
+    fn cells(&self, d: f32) -> Vec<(i32, i32)> {
         let c = CELL * self.scale;
         let p = PAD * self.scale;
         let mut out = Vec::new();
@@ -310,7 +382,7 @@ impl App {
                 let col = diag - r;
                 let u1 = p + (col as f32 + 1.0) * c;
                 let v1 = p + (r as f32 + 1.0) * c;
-                if u1 + v1 <= self.d - p * 0.5 {
+                if u1 + v1 <= d - p * 0.5 {
                     // Case calculée pour le coin haut-droit, puis retournée si besoin.
                     let (left, bottom) = flips();
                     let ci = c as i32;
@@ -331,10 +403,8 @@ impl App {
             return None;
         }
         let c = (CELL * self.scale) as i32;
-        self.cells()
-            .iter()
-            .take(self.items.len())
-            .position(|&(cx, cy)| x >= cx && x < cx + c && y >= cy && y < cy + c)
+        let case = self.cells(self.d).iter().position(|&(cx, cy)| x >= cx && x < cx + c && y >= cy && y < cy + c)?;
+        self.cases.iter().position(|p| *p == Some(case))
     }
 
     // --- animation / capture ----------------------------------------------
@@ -411,7 +481,6 @@ impl App {
             self.draw_items(fade);
         }
         self.present();
-        self.update_ghost();
         self.clip_desktop_items();
     }
 
@@ -430,78 +499,6 @@ impl App {
         enclos::corner_clip(Some(RECT { left: x, top: y, right: x + d, bottom: y + d }));
     }
 
-    /// Affiche (ou cache) l'icône + le nom de l'élément en cours de glisser,
-    /// dans une fenêtre à part pour qu'ils restent visibles partout à l'écran.
-    fn update_ghost(&mut self) {
-        let Drag::Item { idx, cur, moved: true, .. } = self.drag else {
-            if self.ghost_visible {
-                unsafe {
-                    let _ = ShowWindow(self.ghost, SW_HIDE);
-                }
-                self.ghost_visible = false;
-            }
-            self.ghost_idx = None;
-            return;
-        };
-        let Some(item) = self.items.get(idx) else { return };
-        let s = self.scale;
-        let icon_px = (44.0 * s) as i32;
-        let w = (CELL * s * 1.5) as i32;
-        let font = 12.0 * s;
-
-        if self.ghost_idx != Some(idx) {
-            let name = item.name.clone();
-            let lines = self.text.wrap2(&name, font, w as f32 - 10.0 * s);
-            let h = (6.0 * s) as i32 + icon_px + (4.0 * s) as i32 + (lines.len() as f32 * font * 1.25) as i32 + (8.0 * s) as i32;
-            let mut c = Canvas::new(w, h);
-            let all = |_: i32, _: i32| true;
-            // Fond bleuté translucide, comme la sélection du bureau Windows.
-            c.fill_rect(0, 0, w, h, [0, 120, 215], 0.30, &all);
-            if let Some(icon) = &item.icon {
-                c.draw_image(icon, (w - icon_px) / 2, (6.0 * s) as i32, icon_px, 0.9, &all);
-            }
-            for (k, line) in lines.iter().enumerate() {
-                let tw = self.text.measure(line, font);
-                let x = (w as f32 - tw) / 2.0;
-                let y = 6.0 * s + icon_px as f32 + 4.0 * s + k as f32 * font * 1.25;
-                // Petite ombre pour rester lisible sur un fond clair.
-                self.text.draw(&mut c, x + 1.0, y + 1.0, line, font, [0, 0, 0], 0.6, &all);
-                self.text.draw(&mut c, x, y, line, font, [255, 255, 255], 1.0, &all);
-            }
-            self.ghost_surface = unsafe { Surface::new(w, h) };
-            self.ghost_canvas = c;
-            self.ghost_idx = Some(idx);
-        }
-
-        let (gw, gh) = (self.ghost_canvas.w, self.ghost_canvas.h);
-        unsafe {
-            if self.ghost_surface.bits.is_null() {
-                return;
-            }
-            std::ptr::copy_nonoverlapping(self.ghost_canvas.px.as_ptr(), self.ghost_surface.bits, (gw * gh) as usize);
-            // L'icône est centrée sous le curseur.
-            let dst = POINT {
-                x: self.pos.0 + cur.0 - gw / 2,
-                y: self.pos.1 + cur.1 - (6.0 * s) as i32 - icon_px / 2,
-            };
-            let src = POINT { x: 0, y: 0 };
-            let sz = SIZE { cx: gw, cy: gh };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let screen = GetDC(HWND::default());
-            let _ = UpdateLayeredWindow(self.ghost, screen, Some(&dst), Some(&sz), self.ghost_surface.dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
-            ReleaseDC(HWND::default(), screen);
-            if !self.ghost_visible {
-                let _ = SetWindowPos(self.ghost, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                self.ghost_visible = true;
-            }
-        }
-    }
-
     fn draw_items(&mut self, fade: f32) {
         let s = self.scale;
         let size = self.size;
@@ -512,14 +509,11 @@ impl App {
             let v = if bottom { size - 1 - y } else { y };
             (u as f32 + 0.5) + (v as f32 + 0.5) < d - 1.0
         };
-        let cells = self.cells();
+        let cells = self.cells(self.d);
         let c = (CELL * s) as i32;
         let font = 12.0 * s;
         let icon_px = (44.0 * s) as i32;
-        let dragging = match self.drag {
-            Drag::Item { idx, moved: true, .. } => Some(idx),
-            _ => None,
-        };
+        let dragging = self.glisse.as_ref().and_then(|g| self.items.iter().position(|it| it.path == *g));
 
         if self.items.is_empty() {
             let (cu, cv) = (d * 0.34, d * 0.30);
@@ -537,20 +531,26 @@ impl App {
             return;
         }
 
-        let overflow = self.items.len() > cells.len();
-        for (i, &(cx, cy)) in cells.iter().enumerate() {
-            if i >= self.items.len() {
-                break;
-            }
-            let last_slot = overflow && i == cells.len() - 1;
-            if self.hot == Some(i) || dragging == Some(i) {
-                self.canvas.fill_rect(cx + 3, cy + 3, c - 6, c - 6, [255, 255, 255], 0.10 * fade, &clip);
-            }
-            if last_slot {
-                let label = format!("+{}", self.items.len() - i);
+        // Fichiers au-dessus de la réserve : la case où ils iront.
+        if let Some(&(cx, cy)) = self.cible.and_then(|k| cells.get(k)) {
+            self.canvas.fill_rect(cx + 3, cy + 3, c - 6, c - 6, [0, 120, 215], 0.35 * fade, &clip);
+        }
+
+        // Plus assez de place : le nombre d'éléments cachés, dans la dernière case.
+        let caches = self.cases.iter().filter(|p| p.is_none()).count();
+        if caches > 0 {
+            let total = self.cells(self.open_d).len();
+            if let Some(&(cx, cy)) = total.checked_sub(1).and_then(|k| cells.get(k)) {
+                let label = format!("+{caches}");
                 let tw = self.text.measure(&label, 20.0 * s);
                 self.text.draw(&mut self.canvas, cx as f32 + (c as f32 - tw) / 2.0, cy as f32 + c as f32 * 0.32, &label, 20.0 * s, [235, 235, 240], 0.85 * fade, &clip);
-                break;
+            }
+        }
+
+        for i in 0..self.items.len() {
+            let Some(&(cx, cy)) = self.cases.get(i).copied().flatten().and_then(|k| cells.get(k)) else { continue };
+            if self.hot == Some(i) || dragging == Some(i) {
+                self.canvas.fill_rect(cx + 3, cy + 3, c - 6, c - 6, [255, 255, 255], 0.10 * fade, &clip);
             }
             let op = if dragging == Some(i) { 0.5 } else { 1.0 } * fade;
             if let Some(icon) = &self.items[i].icon {
@@ -625,9 +625,16 @@ fn move_and_refresh(hwnd: HWND, items: &[PathBuf], dest: &std::path::Path) {
 
 fn tray_menu(hwnd: HWND) {
     let open = with_app(|a| a.open).unwrap_or(false);
-    let cmd = menu(
-        hwnd,
-        &[
+    let maj = match update::etat() {
+        update::Etat::Disponible(r) => Some(format!("{} {}…", tr("Mettre à jour vers", "Update to"), r.version)),
+        _ => None,
+    };
+    let mut entrees: Vec<(u32, &str, bool)> = Vec::new();
+    if let Some(m) = &maj {
+        entrees.push((14, m.as_str(), false));
+        entrees.push((0, "", false));
+    }
+    entrees.extend_from_slice(&[
             (1, if open { tr("Fermer le rabat", "Close the flap") } else { tr("Ouvrir le rabat", "Open the flap") }, false),
             (2, tr("Ouvrir le dossier de la réserve", "Open the stash folder"), false),
             (0, "", false),
@@ -644,8 +651,8 @@ fn tray_menu(hwnd: HWND) {
             (3, tr("Réglages…", "Settings…"), false),
             (0, "", false),
             (5, tr("Quitter", "Quit"), false),
-        ],
-    );
+    ]);
+    let cmd = menu(hwnd, &entrees);
     match cmd {
         1 => {
             with_app(|a| a.set_open(!a.open));
@@ -672,6 +679,7 @@ fn tray_menu(hwnd: HWND) {
             config::update(|c| c.dock_barre = !c.dock_barre);
             dock::config_changed();
         }
+        14 => reglages::open_tab(7),
         5 => unsafe {
             let _ = DestroyWindow(hwnd);
         },
@@ -697,6 +705,27 @@ fn add_tray(hwnd: HWND) {
     }
 }
 
+/// Petite bulle d'information au-dessus de l'icône de la zone de notification.
+fn tray_bulle(hwnd: HWND, titre: &str, texte: &str) {
+    unsafe {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        for (i, c) in titre.encode_utf16().take(nid.szInfoTitle.len() - 1).enumerate() {
+            nid.szInfoTitle[i] = c;
+        }
+        for (i, c) in texte.encode_utf16().take(nid.szInfo.len() - 1).enumerate() {
+            nid.szInfo[i] = c;
+        }
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
 fn remove_tray(hwnd: HWND) {
     unsafe {
         let nid = NOTIFYICONDATAW {
@@ -712,26 +741,17 @@ fn remove_tray(hwnd: HWND) {
 // ---------------------------------------------------------------------------
 // Procédure de fenêtre
 
-unsafe extern "system" fn ghost_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    DefWindowProcW(hwnd, msg, wp, lp)
-}
-
-/// Fenêtre transparente aux clics, toujours au-dessus, qui sert d'aperçu de glisser.
-unsafe fn create_ghost() -> HWND {
-    let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-    let class = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(ghost_proc),
-        hInstance: hinst,
-        lpszClassName: w!("FerrisdeskGhost"),
-        ..Default::default()
-    };
-    RegisterClassExW(&class);
-    let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-    let hwnd = CreateWindowExW(ex, w!("FerrisdeskGhost"), w!(""), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None).unwrap_or_default();
-    // Invisible pour la capture du fond d'écran (sinon il apparaîtrait au dos du rabat).
-    let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-    hwnd
+/// Des fichiers passent au-dessus du rabat : montre la case où ils iront.
+fn survol_reserve(p: Option<(i32, i32)>) {
+    with_app(|a| {
+        // Un élément de la réserve peut prendre une case occupée (échange), pas un nouveau.
+        let libre = a.glisse.is_none();
+        let cible = p.filter(|p| a.open && a.in_reserve(p.0, p.1)).and_then(|p| a.case_proche(p.0, p.1, libre));
+        if cible != a.cible {
+            a.cible = cible;
+            a.redraw();
+        }
+    });
 }
 
 fn mouse_pos(lp: LPARAM) -> (i32, i32) {
@@ -755,8 +775,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
 
             WM_TIMER => {
-                if wp.0 == POLL_TIMER {
+                if wp.0 == MAJ_TIMER {
+                    // Première recherche 20 s après le démarrage, puis toutes les 6 heures.
+                    SetTimer(hwnd, MAJ_TIMER, 6 * 3600 * 1000, None);
+                    if config::get().maj_auto || update_immediate(&std::env::args().collect::<Vec<_>>()) {
+                        update::verifier(hwnd, true);
+                    }
+                } else if wp.0 == POLL_TIMER {
                     enclos::poll();
+                    // Un fichier a pu entrer dans la réserve ou en sortir sans passer par nous.
+                    with_app(|a| {
+                        if a.open && a.glisse.is_none() && !stash::list().iter().eq(a.items.iter().map(|it| &it.path)) {
+                            a.refresh_items();
+                            a.start_timer();
+                        }
+                    });
                 } else {
                     with_app(|a| a.tick());
                 }
@@ -796,6 +829,34 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
             WM_MOUSEMOVE => {
                 let (x, y) = mouse_pos(lp);
+                // Glisser un élément de la réserve : vrai glisser-déposer Windows.
+                let sorti = with_app(|a| {
+                    let Drag::Item { idx, start } = a.drag else { return None };
+                    if (x - start.0).abs() + (y - start.1).abs() <= 6 {
+                        return None;
+                    }
+                    a.drag = Drag::None;
+                    a.hot = None;
+                    a.glisse = a.items.get(idx).map(|it| it.path.clone());
+                    a.redraw();
+                    a.glisse.clone()
+                })
+                .flatten();
+                if let Some(p) = sorti {
+                    let _ = ReleaseCapture();
+                    let pose = bureau::Pose::preparer();
+                    stash::drag_out(hwnd, &[p]);
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    pose.placer_nouveaux(pt.x, pt.y);
+                    with_app(|a| {
+                        a.glisse = None;
+                        a.cible = None;
+                        a.refresh_items();
+                        a.start_timer();
+                    });
+                    return LRESULT(0);
+                }
                 with_app(|a| {
                     if !a.hovering {
                         a.hovering = true;
@@ -824,13 +885,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 a.dirty = true;
                             }
                         }
-                        Drag::Item { start, cur, moved, .. } => {
-                            *cur = (x, y);
-                            if (x - start.0).abs() + (y - start.1).abs() > 6 {
-                                *moved = true;
-                            }
-                            a.dirty = true;
-                        }
+                        Drag::Item { .. } => {}
                         Drag::None => {
                             let hot = a.item_at(x, y);
                             if hot != a.hot {
@@ -865,7 +920,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         a.drag = Drag::Corner { start: (x, y), moved: false };
                         SetCapture(a.hwnd);
                     } else if let Some(idx) = a.item_at(x, y) {
-                        a.drag = Drag::Item { idx, start: (x, y), cur: (x, y), moved: false };
+                        a.drag = Drag::Item { idx, start: (x, y) };
                         SetCapture(a.hwnd);
                     }
                 });
@@ -874,8 +929,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
-                // Élément lâché hors de la réserve → retour sur le bureau.
-                let back = with_app(|a| {
+                with_app(|a| {
                     let drag = std::mem::replace(&mut a.drag, Drag::None);
                     a.dirty = true;
                     a.start_timer();
@@ -883,18 +937,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         Drag::Corner { moved: true, .. } => {
                             let open = a.d > (a.closed_d + a.open_d) * 0.4;
                             a.set_open(open);
-                            None
                         }
-                        Drag::Item { idx, cur, moved: true, .. } if !a.in_reserve(cur.0, cur.1) => {
-                            a.items.get(idx).map(|it| it.path.clone())
-                        }
-                        _ => None,
+                        _ => {}
                     }
-                })
-                .flatten();
-                if let Some(p) = back {
-                    move_and_refresh(hwnd, &[p], &stash::desktop_dir());
-                }
+                });
                 LRESULT(0)
             }
 
@@ -962,12 +1008,27 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     DragQueryFileW(hdrop, i, Some(&mut buf));
                     paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
                 }
+                let mut pt = POINT::default();
+                let _ = DragQueryPoint(hdrop, &mut pt);
                 DragFinish(hdrop);
                 let stash_dir = stash::stash_dir();
+                // Un élément de la réserve lâché dans la réserve : il change seulement de case.
+                if let Some(p) = paths.iter().find(|p| p.parent() == Some(stash_dir.as_path())).cloned() {
+                    with_app(|a| {
+                        if let (true, Some(i)) = (a.open, a.items.iter().position(|it| it.path == p)) {
+                            a.deplacer(i, pt.x, pt.y);
+                            a.start_timer();
+                        }
+                    });
+                }
                 paths.retain(|p| p.parent() != Some(stash_dir.as_path()));
                 if !paths.is_empty() {
+                    let avant = stash::list();
                     move_and_refresh(hwnd, &paths, &stash_dir);
                     with_app(|a| {
+                        if a.open {
+                            a.installer_nouveaux(&avant, pt.x, pt.y);
+                        }
                         if !a.open {
                             a.set_open(true);
                         }
@@ -982,6 +1043,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         with_app(|a| a.set_open(!a.open));
                     }
                     WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
+                    // Clic sur la bulle « nouvelle version » : l'onglet À propos.
+                    0x405 => reglages::open_tab(7),
                     _ => {}
                 }
                 LRESULT(0)
@@ -992,15 +1055,32 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
 
+            // Mise à jour : état changé (0), version trouvée (1), installée (2).
+            update::WM_MAJ => {
+                reglages::refresh();
+                match wp.0 {
+                    1 => {
+                        if let update::Etat::Disponible(r) = update::etat() {
+                            tray_bulle(hwnd, tr("Mise à jour disponible", "Update available"), &format!("Ferrisdesk {} — {}", r.version, tr("clique pour l'installer", "click to install it")));
+                        }
+                    }
+                    2 => {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+
             // Un réglage a changé dans la fenêtre de réglages.
             reglages::WM_CONFIG => {
                 reglages::config_handled();
+                stash::menu_bureau(config::get().menu_bureau);
                 enclos::config_changed();
                 widgets::config_changed();
                 ilot::config_changed();
                 dock::config_changed();
                 with_app(|a| {
-                    a.ghost_idx = None;
                     a.relayout();
                     a.set_open(a.open);
                 });
@@ -1057,8 +1137,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
+/// `--mettre-a-jour` : cherche et installe tout de suite, sans attendre un clic.
+fn update_immediate(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--mettre-a-jour")
+}
+
 fn main() {
     unsafe {
+        // Après une mise à jour, le nouveau programme attend que l'ancien ait fini de quitter.
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(i) = args.iter().position(|a| a == "--apres-maj") {
+            if let Some(pid) = args.get(i + 1).and_then(|p| p.parse::<u32>().ok()) {
+                update::attendre_ancien(pid);
+            }
+        }
+        if args.iter().any(|a| a == "--mettre-a-jour") {
+            update::installer_automatiquement();
+        }
+        update::nettoyer();
         // Une seule instance à la fois.
         let _mutex = CreateMutexW(None, true, w!("Local\\Ferrisdesk.Instance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -1095,10 +1191,11 @@ fn main() {
             return;
         };
 
-        // Clé de la compatibilité Wallpaper Engine : notre fenêtre est
+        // Clé de la compatibilité avec les fonds animés : notre fenêtre est
         // invisible pour la capture, qui voit donc le fond d'écran dessous.
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         DragAcceptFiles(hwnd, true);
+        glisser::accepter(hwnd, DROPEFFECT_MOVE, Some(survol_reserve));
         reglages::set_main(hwnd);
 
         // « Explorer redémarré » doit nous parvenir même si Ferrisdesk est lancé en administrateur.
@@ -1113,6 +1210,13 @@ fn main() {
         ilot::config_changed();
         dock::config_changed();
         SetTimer(hwnd, POLL_TIMER, 2000, None);
+        stash::menu_bureau(config::get().menu_bureau);
+        // Lancé depuis le menu du bureau alors que Ferrisdesk ne tournait pas.
+        if args.iter().any(|a| a == "--reglages") {
+            let _ = PostMessageW(hwnd, WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+        }
+        // Recherche de mise à jour : 20 s après le démarrage (5 s avec --mettre-a-jour).
+        SetTimer(hwnd, MAJ_TIMER, if update_immediate(&args) { 5_000 } else { 20_000 }, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {

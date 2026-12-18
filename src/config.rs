@@ -78,6 +78,20 @@ pub enum Effet {
     Flou,
     /// Fond plein, sans transparence.
     Teinte,
+    /// Vitre claire : on voit le fond d'écran net à travers, avec un léger reflet.
+    VerreTransparent,
+}
+
+impl Effet {
+    /// Opacité de la couleur de l'enclos, selon le réglage (en %).
+    pub fn voile(self, opacite: u32) -> f32 {
+        let a = opacite as f32 / 100.0;
+        match self {
+            Effet::Teinte => 0.6 + a * 0.4, // la teinte couvre tout
+            Effet::VerreTransparent => a * 0.4,
+            _ => a,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -149,9 +163,11 @@ pub struct Config {
     /// Dessiner un rectangle sur le bureau propose de créer un enclos.
     #[serde(alias = "fences_dessiner")]
     pub enclos_dessiner: bool,
-    /// La barre de titre des enclos n'apparaît qu'au survol.
-    #[serde(alias = "fences_titre_auto")]
-    pub enclos_titre_auto: bool,
+    /// La barre de titre des enclos est masquée (par-dessus les icônes quand elle apparaît).
+    #[serde(alias = "enclos_titre_auto", alias = "fences_titre_auto")]
+    pub enclos_titre_masque: bool,
+    /// Quand elle est masquée : elle réapparaît au passage de la souris (sinon, jamais).
+    pub enclos_titre_survol: bool,
 
     // --- Îlot ---
     pub ilot: bool,
@@ -208,6 +224,12 @@ pub struct Config {
     pub dock_reduites: bool,
     /// Le dock se cache et revient quand la souris touche le bas de l'écran.
     pub dock_auto: bool,
+    /// Avec `dock_auto` : ne se masque que si une fenêtre est maximisée sur son écran.
+    pub dock_auto_max: bool,
+    /// Performances du PC entre la Corbeille et la zone de notification.
+    pub dock_perf: bool,
+    /// Mesures affichées (dock, îlot et widget).
+    pub perf_mesures: Vec<crate::perf::Mesure>,
     /// Applis gardées dans le dock (chemins).
     pub dock_apps: Vec<String>,
     /// Le dock remplace la barre des tâches de Windows (cachée tant que Ferrisdesk tourne).
@@ -231,6 +253,13 @@ pub struct Config {
     pub dock_zone: bool,
     /// Un îlot sur chaque écran.
     pub ilot_tous_ecrans: bool,
+
+    /// « Réglages de Ferrisdesk » dans le menu clic droit du bureau.
+    pub menu_bureau: bool,
+
+    // --- Mises à jour ---
+    /// Cherche une nouvelle version sur GitHub au démarrage, puis toutes les 6 heures.
+    pub maj_auto: bool,
 
     // --- Widgets ---
     /// Calendrier .ics : un lien (https://, webcal://) ou un fichier.
@@ -259,7 +288,8 @@ impl Default for Config {
             enclos_opacite: 35,
             enclos_verrou: false,
             enclos_dessiner: true,
-            enclos_titre_auto: false,
+            enclos_titre_masque: false,
+            enclos_titre_survol: true,
             ilot: true,
             ilot_style: IlotStyle::Pilule,
             ilot_couleur: IlotCouleur::Noir,
@@ -293,6 +323,9 @@ impl Default for Config {
             dock_loupe: true,
             dock_reduites: true,
             dock_auto: false,
+            dock_auto_max: false,
+            dock_perf: false,
+            perf_mesures: crate::perf::MESURES.to_vec(),
             dock_apps: Vec::new(),
             dock_barre: false,
             barre_etat_origine: 0,
@@ -305,6 +338,8 @@ impl Default for Config {
             dock_heure: true,
             dock_zone: true,
             ilot_tous_ecrans: true,
+            menu_bureau: true,
+            maj_auto: true,
             agenda_source: String::new(),
             widget_secondes: true,
         }

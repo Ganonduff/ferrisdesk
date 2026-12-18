@@ -1,5 +1,5 @@
 //! Widgets de bureau en verre dépoli : horloge (numérique ou analogique),
-//! calendrier (avec les événements d'un agenda .ics) et mémo à cocher.
+//! calendrier (avec les événements d'un agenda .ics), mémo à cocher et performances.
 //!
 //! Comme les enclos, ce sont des fenêtres posées sur le bureau, sous les autres
 //! fenêtres. On les déplace en les tirant n'importe où, on les redimensionne par
@@ -31,10 +31,12 @@ use crate::{extras, reglages, stash, Surface};
 
 /// L'agenda a été relu : les calendriers se redessinent.
 pub const WM_AGENDA: u32 = WM_APP + 30;
-/// Commande venue des réglages : wparam = sorte de widget à créer (0, 1, 2).
+/// Commande venue des réglages : wparam = sorte de widget à créer (rang dans SORTES).
 pub const WM_WIDGET_CMD: u32 = WM_APP + 32;
 const WM_EDIT_DONE: u32 = WM_APP + 31;
 const TICK: usize = 1;
+/// Animation des icônes du widget de performances.
+const ANIM: usize = 2;
 
 type R4 = (f32, f32, f32, f32);
 
@@ -44,6 +46,25 @@ pub enum Kind {
     Horloge,
     Calendrier,
     Memo,
+    Perf,
+}
+
+const SORTES: [Kind; 4] = [Kind::Horloge, Kind::Calendrier, Kind::Memo, Kind::Perf];
+
+impl Kind {
+    fn nom(self) -> &'static str {
+        match self {
+            Kind::Horloge => tr("Horloge", "Clock"),
+            Kind::Calendrier => tr("Calendrier", "Calendar"),
+            Kind::Memo => tr("Mémo", "Memo"),
+            Kind::Perf => tr("Performances", "Performance"),
+        }
+    }
+}
+
+/// Entrées de menu pour créer un widget, numérotées à partir de `base`.
+pub fn menu_sortes(base: u32) -> Vec<Entry<'static>> {
+    SORTES.iter().enumerate().map(|(i, k)| Entry::Item(base + i as u32, k.nom(), false)).collect()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -93,6 +114,8 @@ struct Widget {
     /// Mémo : défilement.
     scroll: f32,
     edit: HWND,
+    /// Performances : une fenêtre maximisée le recouvre, inutile de l'animer.
+    couvert: bool,
 }
 
 struct State {
@@ -202,9 +225,14 @@ pub fn agenda_changed() {
     }
 }
 
-/// Crée un widget (0 = horloge, 1 = calendrier, 2 = mémo).
+/// Crée un widget (rang dans SORTES), à une place libre.
 pub fn create(kind: usize) {
-    let kind = [Kind::Horloge, Kind::Calendrier, Kind::Memo].get(kind).copied().unwrap_or(Kind::Horloge);
+    create_at(kind, None);
+}
+
+/// Crée un widget dans ce rectangle [x, y, largeur, hauteur] de l'écran.
+pub fn create_at(kind: usize, place: Option<[i32; 4]>) {
+    let kind = SORTES.get(kind).copied().unwrap_or(Kind::Horloge);
     let Some((id, n)) = with(|st| (st.list.iter().map(|w| w.data.id).max().unwrap_or(0) + 1, st.list.len() as i32)) else { return };
     let mut d = WidgetData { id, kind, ..Default::default() };
     if kind == Kind::Memo {
@@ -218,11 +246,15 @@ pub fn create(kind: usize) {
             Kind::Horloge => (280.0, 150.0),
             Kind::Calendrier => (310.0, 360.0),
             Kind::Memo => (270.0, 290.0),
+            Kind::Perf => (320.0, 270.0),
         };
         let _ = n;
         let (pw, ph) = ((w * s) as i32, (h * s) as i32);
-        let place = free_spot(&work, pw, ph, (20.0 * s) as i32);
-        d.places.insert(enclos::res_key(), [place.0, place.1, pw, ph]);
+        let place = place.map(|r| [r[0], r[1], r[2].max((120.0 * s) as i32), r[3].max((80.0 * s) as i32)]).unwrap_or_else(|| {
+            let (x, y) = free_spot(&work, pw, ph, (20.0 * s) as i32);
+            [x, y, pw, ph]
+        });
+        d.places.insert(enclos::res_key(), place);
     }
     open_window(d);
     save();
@@ -293,6 +325,7 @@ fn open_window(d: WidgetData) {
             month: 0,
             scroll: 0.0,
             edit: HWND::default(),
+            couvert: false,
         };
         with(|st| st.list.push(w));
         enclos::apply_glass(hwnd, teinte);
@@ -302,6 +335,11 @@ fn open_window(d: WidgetData) {
             Kind::Horloge => SetTimer(hwnd, TICK, 1000, None),
             Kind::Calendrier => SetTimer(hwnd, TICK, 60_000, None),
             Kind::Memo => 0,
+            Kind::Perf => {
+                crate::sysinfo::start_perf();
+                SetTimer(hwnd, ANIM, 70, None);
+                SetTimer(hwnd, TICK, 1000, None)
+            }
         };
     }
 }
@@ -388,17 +426,16 @@ impl Widget {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
         let (w, h) = (rc.right.max(1), rc.bottom.max(1));
-        if self.canvas.w != w || self.canvas.h != h {
+        // (Sans fenêtre, dans les tests : la toile garde sa taille.)
+        if !self.hwnd.is_invalid() && (self.canvas.w != w || self.canvas.h != h) {
             self.canvas = Canvas::new(w, h);
             self.surface = unsafe { Surface::new(w, h) };
         }
+        let (w, h) = (self.canvas.w, self.canvas.h);
         let cfg = config::get();
         let tint = self.data.teinte.rgb();
         let fg = self.data.teinte.text();
-        let mut alpha = cfg.enclos_opacite as f32 / 100.0;
-        if cfg.enclos_effet == config::Effet::Teinte {
-            alpha = 0.6 + alpha * 0.4;
-        }
+        let alpha = cfg.enclos_effet.voile(cfg.enclos_opacite);
         let (wf, hf) = (w as f32, h as f32);
         self.canvas.px.fill(0);
         self.canvas.fill_round_rect(0.0, 0.0, wf, hf, 0.0, tint, alpha);
@@ -407,6 +444,9 @@ impl Widget {
         self.canvas.fill_round_rect(0.0, hf - 1.0, wf, 1.0, 0.0, edge, 0.04);
         self.canvas.fill_round_rect(0.0, 0.0, 1.0, hf, 0.0, edge, 0.05);
         self.canvas.fill_round_rect(wf - 1.0, 0.0, 1.0, hf, 0.0, edge, 0.05);
+        if cfg.enclos_effet == config::Effet::VerreTransparent {
+            self.canvas.reflets(self.scale);
+        }
         self.buttons.clear();
         let kind = self.data.kind;
         let analog = self.data.analogique;
@@ -426,13 +466,23 @@ impl Widget {
                     let astuce = tr("Clic droit : ajouter un agenda .ics", "Right-click: add an .ics calendar");
                     calendar(&mut pen, wf, hf, s, fg, accent, month, hover, &mut buttons, astuce)
                 },
+                Kind::Perf => {
+                    let mesures = crate::sysinfo::perf();
+                    crate::perf::avancer(&mesures);
+                    let tuiles = crate::perf::tuiles(&cfg.perf_mesures, &mesures);
+                    // Plus petit que prévu : tout rétrécit ensemble.
+                    let n = tuiles.len().max(1) as f32;
+                    let k = s * ((hf - 20.0 * s) / (n * 42.0 * s)).min(wf / (190.0 * s)).clamp(0.5, 1.6);
+                    let m = 12.0 * s;
+                    crate::perf::rangees(pen.c, pen.text, pen.bold, &tuiles, (m, m * 0.8, wf - m * 2.0, hf - m * 1.6), k, fg, 1.0)
+                }
                 Kind::Memo => memo(&mut pen, wf, hf, s, fg, accent, &todos, scroll, hover, &mut buttons),
             }
         }
         self.buttons = buttons;
         let (w, h) = (self.canvas.w, self.canvas.h);
         unsafe {
-            if self.surface.bits.is_null() {
+            if self.surface.bits.is_null() || self.hwnd.is_invalid() {
                 return;
             }
             std::ptr::copy_nonoverlapping(self.canvas.px.as_ptr(), self.surface.bits, (w * h) as usize);
@@ -807,13 +857,14 @@ fn menu(hwnd: HWND, item: Option<usize>) {
             e.push(Entry::Item(6, tr("Ajouter une tâche", "Add a task"), false));
             e.push(Entry::Item(7, tr("Effacer les terminées", "Clear completed"), false));
         }
+        Kind::Perf => e.push(Entry::Sub(tr("Mesures affichées", "Shown readings"), crate::perf::menu(50))),
     }
     e.push(Entry::Sub(tr("Couleur", "Color"), teintes));
     e.push(Entry::Item(8, tr("Verrouiller", "Lock"), d.verrouille));
     e.push(Entry::Sep);
     e.push(Entry::Sub(
         tr("Nouveau widget", "New widget"),
-        vec![Entry::Item(30, tr("Horloge", "Clock"), false), Entry::Item(31, tr("Calendrier", "Calendar"), false), Entry::Item(32, tr("Mémo", "Memo"), false)],
+        menu_sortes(30),
     ));
     e.push(Entry::Item(9, tr("Réglages des widgets…", "Widget settings…"), false));
     e.push(Entry::Sep);
@@ -883,7 +934,14 @@ fn menu(hwnd: HWND, item: Option<usize>) {
                 save();
             }
         }
-        30..=32 => create((cmd - 30) as usize),
+        30..=39 => create((cmd - 30) as usize),
+        50..=59 => {
+            if let Some(m) = crate::perf::MESURES.get((cmd - 50) as usize) {
+                config::update(|c| crate::perf::basculer(&mut c.perf_mesures, *m));
+                crate::dock::recomposer();
+                reglages::refresh();
+            }
+        }
         100..=199 => {
             if let Some(t) = TEINTES.get((cmd - 100) as usize) {
                 with_w(hwnd, |w| w.data.teinte = *t);
@@ -1025,7 +1083,17 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == ANIM => {
+                if with_w(hwnd, |w| w.couvert) == Some(false) {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == TICK => {
+                if with_w(hwnd, |w| w.data.kind == Kind::Perf) == Some(true) {
+                    let couvert = crate::dock::fenetre_maximisee(crate::ecrans::de_fenetre(hwnd));
+                    with_w(hwnd, |w| w.couvert = couvert);
+                }
                 let is_cal = with_w(hwnd, |w| w.data.kind == Kind::Calendrier).unwrap_or(false);
                 if is_cal {
                     agenda::refresh(false, main_hwnd(), WM_AGENDA);
@@ -1084,7 +1152,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                         let max = (w.data.todos.len() as f32 * 28.0 * w.scale - (w.canvas.h as f32 - 90.0 * w.scale)).max(0.0);
                         w.scroll = (w.scroll - delta * 28.0 * w.scale).clamp(0.0, max);
                     }
-                    Kind::Horloge => {}
+                    Kind::Horloge | Kind::Perf => {}
                 });
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
@@ -1108,4 +1176,28 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+}
+
+/// Un widget dessiné hors écran (image du README) : les performances données, ou l'horloge.
+#[cfg(test)]
+pub(crate) fn vitrine(perf: Option<crate::sysinfo::Perf>, w: i32, h: i32) -> Canvas {
+    let mut wid = Widget {
+        data: WidgetData { kind: if perf.is_some() { Kind::Perf } else { Kind::Horloge }, ..Default::default() },
+        hwnd: HWND::default(),
+        scale: 1.0,
+        canvas: Canvas::new(w, h),
+        surface: unsafe { Surface::new(1, 1) },
+        buttons: Vec::new(),
+        hover: None,
+        month: 0,
+        scroll: 0.0,
+        edit: HWND::default(),
+        couvert: false,
+    };
+    if let Some(p) = perf {
+        crate::sysinfo::simuler(p);
+    }
+    let bold = || Text::with_fonts(&["seguisb.ttf", "segoeui.ttf"]);
+    wid.paint(&mut Text::new(), &mut bold(), &mut Text::with_fonts(&["SegoeIcons.ttf", "segmdl2.ttf"]));
+    wid.canvas
 }

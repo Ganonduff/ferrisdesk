@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ferrisdesk — your Windows desktop, in Rust</title>
-<meta name="description" content="A folding corner, glass pens for your icons, a dynamic pill, a dock and widgets — in one small native Windows app written in Rust. Wallpaper Engine compatible.">
+<meta name="description" content="A folding corner, glass pens for your icons, a dynamic pill, a dock and widgets — in one small native Windows app written in Rust. Works with most animated wallpapers.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="icon-192.png">
 <meta property="og:title" content="Ferrisdesk — your Windows desktop, in Rust">
-<meta property="og:description" content="A folding corner, glass pens, a pill, a dock and widgets. Native, small, Wallpaper Engine compatible.">
-<meta property="og:image" content="icon-192.png">
+<meta property="og:description" content="A folding corner, glass pens, a pill, a dock and widgets. Native, small, works with most animated wallpapers.">
+<meta property="og:image" content="https://ganonduff.github.io/ferrisdesk/img/desktop.png">
 <meta name="theme-color" content="#1c1c24">
 <style>
   :root{
@@ -40,6 +40,7 @@
   .btn.main{background:var(--rust);border-color:var(--rust);color:#fff}
   .btn.main:hover{background:var(--rust2);border-color:var(--rust2)}
   .note{font-size:14px;color:var(--dim);margin-top:14px}
+  .shot{margin:0} .shot img{width:100%;height:auto;display:block;border-radius:14px;border:1px solid var(--line)} .shot figcaption{font-size:14px;color:var(--dim);margin-top:10px}
   h2{font-size:28px;margin:64px 0 8px;letter-spacing:-.01em}
   .sub{color:var(--dim);margin:0 0 28px}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:16px}
@@ -75,8 +76,8 @@
         <span data-l="fr">Ton bureau Windows, <em>en Rust.</em></span>
       </h1>
       <p>
-        <span data-l="en">A folding corner, glass pens for your icons, a dynamic pill, a dock and widgets — in one small native app. Compatible with Wallpaper Engine.</span>
-        <span data-l="fr">Un coin qui se replie, des enclos de verre pour tes icônes, un îlot, un dock et des widgets — dans une petite appli native. Compatible Wallpaper Engine.</span>
+        <span data-l="en">A folding corner, glass pens for your icons, a dynamic pill, a dock and widgets — in one small native app. Works with most animated wallpapers.</span>
+        <span data-l="fr">Un coin qui se replie, des enclos de verre pour tes icônes, un îlot, un dock et des widgets — dans une petite appli native. Compatible avec la plupart des fonds d'écran animés.</span>
       </p>
       <div class="btns">
         <a class="btn main" href="https://github.com/Ganonduff/ferrisdesk/releases/latest"><span data-l="en">Download for Windows</span><span data-l="fr">Télécharger pour Windows</span></a>
@@ -90,6 +91,11 @@
     <div class="art"><img src="icon-192.png" alt="Ferrisdesk — a little orange crab on a desk"></div>
   </section>
 
+  <figure class="shot">
+    <img src="img/desktop.png" width="1600" height="900" alt="A desktop with Ferrisdesk: clear-glass pens, the open flap, the island, two widgets and the dock">
+    <figcaption><span data-l="en">Drawn by Ferrisdesk's own rendering code, with made-up apps, files and wallpaper.</span><span data-l="fr">Image dessinée par le code de Ferrisdesk, avec des applis, des fichiers et un fond inventés.</span></figcaption>
+  </figure>
+
   <section id="features">
     <h2><span data-l="en">What's inside</span><span data-l="fr">Ce qu'il y a dedans</span></h2>
     <p class="sub"><span data-l="en">Six small pieces that share one look and one settings window.</span><span data-l="fr">Six petits morceaux qui partagent le même style et la même fenêtre de réglages.</span></p>
@@ -97,11 +103,11 @@
       <div class="card">
         <img src="img/flap.png" alt="The flap: a folded desktop corner showing the live wallpaper on its back">
         <h3><span data-l="en">Flap</span><span data-l="fr">Rabat</span><small>rabat</small></h3>
-        <p><span data-l="en">Fold back a corner of the desktop and keep files under it. The back of the flap shows your wallpaper live — Wallpaper Engine included.</span><span data-l="fr">Replie un coin du bureau et range des fichiers dessous. Le dos du rabat montre ton fond d'écran en direct — Wallpaper Engine compris.</span></p>
+        <p><span data-l="en">Fold back a corner of the desktop and keep files under it. The back of the flap shows your wallpaper live, even an animated one.</span><span data-l="fr">Replie un coin du bureau et range des fichiers dessous. Le dos du rabat montre ton fond d'écran en direct, même animé.</span></p>
       </div>
       <div class="card">
         <h3><span data-l="en">Pens</span><span data-l="fr">Enclos</span></h3>
-        <p><span data-l="en">Frosted-glass boxes that group your desktop icons. Group pens keep their files; folder pens show a folder. Roll up, sort by rules, draw a rectangle to create one.</span><span data-l="fr">Des cadres en verre dépoli qui regroupent tes icônes. Les enclos « groupe » gardent leurs fichiers, les enclos « dossier » montrent un dossier. Replie, trie par règles, dessine un rectangle pour en créer un.</span></p>
+        <p><span data-l="en">Frosted or clear glass boxes that group your desktop icons. Group pens keep their files; folder pens show a folder. Roll up, sort by rules, draw a rectangle to create one.</span><span data-l="fr">Des cadres en verre dépoli ou clair qui regroupent tes icônes. Les enclos « groupe » gardent leurs fichiers, les enclos « dossier » montrent un dossier. Replie, trie par règles, dessine un rectangle pour en créer un.</span></p>
       </div>
       <div class="card">
         <h3><span data-l="en">Island</span><span data-l="fr">Îlot</span></h3>
@@ -113,7 +119,7 @@
       </div>
       <div class="card">
         <h3>Widgets</h3>
-        <p><span data-l="en">Analog or digital clock, a calendar fed by an .ics file or link, and a checklist memo — frosted glass on your desktop.</span><span data-l="fr">Horloge analogique ou numérique, calendrier alimenté par un fichier ou lien .ics, et mémo à cocher — en verre dépoli sur ton bureau.</span></p>
+        <p><span data-l="en">Analog or digital clock, a calendar fed by an .ics file or link, a checklist memo and system performance — CPU, GPU, memory, temperatures, network.</span><span data-l="fr">Horloge analogique ou numérique, calendrier alimenté par un fichier ou lien .ics, mémo à cocher et performances du PC — processeur, carte graphique, mémoire, températures, réseau.</span></p>
       </div>
       <div class="card">
         <h3><span data-l="en">Small and native</span><span data-l="fr">Petite et native</span></h3>
@@ -139,8 +145,8 @@ cargo build --release</pre>
 
   <footer>
     <div>
-      <span data-l="en">Ferrisdesk is an independent hobby project, not affiliated with the Rust Project or the Rust Foundation. <em>Ferris</em> is the Rust community's unofficial mascot. Wallpaper Engine belongs to its owners.</span>
-      <span data-l="fr">Ferrisdesk est un projet personnel indépendant, sans lien avec le projet Rust ni la Rust Foundation. <em>Ferris</em> est la mascotte non officielle de la communauté Rust. Wallpaper Engine appartient à ses propriétaires.</span>
+      <span data-l="en">Ferrisdesk is an independent hobby project, not affiliated with the Rust Project or the Rust Foundation. <em>Ferris</em> is the Rust community's unofficial mascot.</span>
+      <span data-l="fr">Ferrisdesk est un projet personnel indépendant, sans lien avec le projet Rust ni la Rust Foundation. <em>Ferris</em> est la mascotte non officielle de la communauté Rust.</span>
     </div>
   </footer>
 </div>
