@@ -1,0 +1,1368 @@
+//! Fenêtre de réglages en verre dépoli (Acrylic de Windows 11), avec onglets.
+//!
+//! Les contrôles sont dessinés à la main dans un tampon BGRA, comme le rabat :
+//! les zones laissées transparentes montrent le flou de Windows derrière.
+//! Sous Windows 10 (pas d'Acrylic), le fond devient simplement opaque.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::config::{self, Coin, Config, CouleurReserve, DosRabat, Effet, IlotCouleur, IlotPosition, IlotStyle, Langue, TailleIcones, Theme};
+use crate::enclos;
+use crate::i18n::tr;
+use crate::render::{Canvas, Text};
+use crate::{stash, Surface};
+
+const WM_CITY_DONE: u32 = WM_APP + 40;
+
+/// Entrée / Échap dans le champ de la ville.
+unsafe extern "system" fn city_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    let parent = GetParent(hwnd).unwrap_or_default();
+    match msg {
+        WM_KEYDOWN if wp.0 as u16 == VK_RETURN.0 => {
+            let _ = PostMessageW(parent, WM_CITY_DONE, WPARAM(1), LPARAM(0));
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+            let _ = PostMessageW(parent, WM_CITY_DONE, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
+        WM_CHAR if wp.0 == 13 || wp.0 == 27 => LRESULT(0),
+        WM_KILLFOCUS => {
+            let _ = PostMessageW(parent, WM_CITY_DONE, WPARAM(0), LPARAM(0));
+            windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        _ => windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wp, lp),
+    }
+}
+
+/// Message envoyé à la fenêtre principale quand un réglage change.
+pub const WM_CONFIG: u32 = WM_APP + 2;
+
+static MAIN: AtomicIsize = AtomicIsize::new(0);
+static PENDING: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+}
+
+/// Fenêtre principale à prévenir des changements.
+pub fn set_main(hwnd: HWND) {
+    MAIN.store(hwnd.0 as isize, Ordering::Relaxed);
+}
+
+/// La fenêtre principale a traité le dernier changement.
+pub fn config_handled() {
+    PENDING.store(false, Ordering::Relaxed);
+}
+
+fn notify_main() {
+    // Un seul message en attente à la fois (un curseur qu'on fait glisser en envoie beaucoup).
+    if !PENDING.swap(true, Ordering::Relaxed) {
+        let h = HWND(MAIN.load(Ordering::Relaxed) as *mut c_void);
+        unsafe {
+            let _ = PostMessageW(h, WM_CONFIG, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Couleurs
+
+struct Pal {
+    dark: bool,
+    text: [u8; 3],
+    sub: [u8; 3],
+    card: ([u8; 3], f32),
+    card_hot: ([u8; 3], f32),
+    track: ([u8; 3], f32),
+    accent: [u8; 3],
+    solid: [u8; 3],
+}
+
+fn system_light() -> bool {
+    let mut v: u32 = 0;
+    let mut sz = 4u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut c_void),
+            Some(&mut sz),
+        )
+    };
+    r.is_ok() && v != 0
+}
+
+/// Couleur d'accent de Windows.
+pub fn accent() -> [u8; 3] {
+    let (mut c, mut opaque) = (0u32, BOOL(0));
+    if unsafe { DwmGetColorizationColor(&mut c, &mut opaque) }.is_ok() {
+        [(c >> 16) as u8, (c >> 8) as u8, c as u8]
+    } else {
+        [0, 120, 215]
+    }
+}
+
+fn is_dark() -> bool {
+    match config::get().theme {
+        Theme::Sombre => true,
+        Theme::Clair => false,
+        Theme::Systeme => !system_light(),
+    }
+}
+
+fn palette() -> Pal {
+    let accent = accent();
+    if is_dark() {
+        Pal {
+            dark: true,
+            text: [242, 242, 247],
+            sub: [170, 170, 182],
+            card: ([255, 255, 255], 0.06),
+            card_hot: ([255, 255, 255], 0.10),
+            track: ([255, 255, 255], 0.20),
+            accent,
+            solid: [32, 32, 36],
+        }
+    } else {
+        Pal {
+            dark: false,
+            text: [22, 22, 26],
+            sub: [92, 92, 104],
+            card: ([255, 255, 255], 0.55),
+            card_hot: ([255, 255, 255], 0.78),
+            track: ([0, 0, 0], 0.16),
+            accent,
+            solid: [243, 243, 246],
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// État de la fenêtre
+
+enum Act {
+    Tab(usize),
+    Set(Box<dyn Fn(&mut Config)>),
+    Slider { min: u32, max: u32, set: fn(&mut Config, u32) },
+    Autostart(bool),
+    OpenStash,
+    Reset,
+    /// Commande d'enclos, exécutée par la fenêtre principale.
+    Enclos(usize),
+    /// Nouveau widget (0 horloge, 1 calendrier, 2 mémo), créé par la fenêtre principale.
+    Widget(usize),
+    /// Champ de texte de la ville (météo) : ouvre une zone de saisie.
+    City,
+}
+
+struct Hit {
+    r: (f32, f32, f32, f32),
+    act: Act,
+}
+
+struct Ui {
+    hwnd: HWND,
+    scale: f32,
+    glass: bool,
+    canvas: Canvas,
+    surface: Surface,
+    text: Text,
+    tab: usize,
+    hits: Vec<Hit>,
+    hover: Option<usize>,
+    drag: Option<usize>,
+    /// Défilement du contenu (onglets trop longs pour la fenêtre).
+    scroll: f32,
+    content_h: f32,
+    /// Zone de saisie ouverte (champ de la ville).
+    edit: HWND,
+}
+
+const W: f32 = 820.0;
+const H: f32 = 680.0;
+const SIDE: f32 = 210.0;
+
+fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    UI.with(|u| u.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+/// Redessine la fenêtre de réglages si elle est ouverte.
+pub fn refresh() {
+    if let Some(h) = with_ui(|u| u.hwnd) {
+        unsafe {
+            let _ = InvalidateRect(h, None, false);
+        }
+    }
+}
+
+/// Ouvre les réglages directement sur un onglet.
+pub fn open_tab(tab: usize) {
+    open();
+    if let Some(h) = with_ui(|u| {
+        u.tab = tab;
+        u.hwnd
+    }) {
+        unsafe {
+            let _ = InvalidateRect(h, None, false);
+        }
+    }
+}
+
+/// Ouvre la fenêtre de réglages (ou la ramène devant si elle est déjà ouverte).
+pub fn open() {
+    if let Some(h) = with_ui(|u| u.hwnd) {
+        unsafe {
+            let _ = ShowWindow(h, SW_RESTORE);
+            let _ = SetForegroundWindow(h);
+        }
+        return;
+    }
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc_),
+            hInstance: hinst,
+            hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
+            hIcon: stash::app_icon(false),
+            hIconSm: stash::app_icon(true),
+            lpszClassName: w!("FerrisdeskReglages"),
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let title = wide(&title());
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("FerrisdeskReglages"),
+            PCWSTR(title.as_ptr()),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            100,
+            100,
+            HWND::default(),
+            HMENU::default(),
+            hinst,
+            None,
+        ) else {
+            return;
+        };
+
+        let glass = apply_backdrop(hwnd);
+        let ui = Ui {
+            hwnd,
+            scale: 1.0,
+            glass,
+            canvas: Canvas::new(1, 1),
+            surface: Surface::new(1, 1),
+            text: Text::new(),
+            tab: 0,
+            hits: Vec::new(),
+            hover: None,
+            drag: None,
+            scroll: 0.0,
+            content_h: 0.0,
+            edit: HWND::default(),
+        };
+        UI.with(|u| *u.borrow_mut() = Some(ui));
+        fit_to_dpi(hwnd, GetDpiForWindow(hwnd), None);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn title() -> String {
+    format!("Ferrisdesk — {}", tr("Réglages", "Settings"))
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Active le verre dépoli (Acrylic) et la barre de titre sombre ou claire.
+unsafe fn apply_backdrop(hwnd: HWND) -> bool {
+    let dark: BOOL = is_dark().into();
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
+    let kind = DWMSBT_TRANSIENTWINDOW;
+    let ok = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind as *const _ as *const c_void, 4).is_ok();
+    if ok {
+        let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
+    }
+    ok
+}
+
+/// Taille et position de la fenêtre selon la mise à l'échelle de l'écran.
+unsafe fn fit_to_dpi(hwnd: HWND, dpi: u32, suggested: Option<&RECT>) {
+    let scale = dpi as f32 / 96.0;
+    with_ui(|u| u.scale = scale);
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    let mut r = RECT { left: 0, top: 0, right: (W * scale) as i32, bottom: (H * scale) as i32 };
+    let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dpi);
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let (x, y) = match suggested {
+        Some(s) => (s.left, s.top),
+        None => {
+            let mut work = RECT::default();
+            let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+            (work.left + (work.right - work.left - w) / 2, work.top + (work.bottom - work.top - h) / 2)
+        }
+    };
+    let _ = SetWindowPos(hwnd, HWND::default(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// ---------------------------------------------------------------------------
+// Dessin
+
+impl Ui {
+    fn paint(&mut self) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let (w, h) = (rc.right.max(1), rc.bottom.max(1));
+        if self.canvas.w != w || self.canvas.h != h {
+            self.canvas = Canvas::new(w, h);
+            self.surface = unsafe { Surface::new(w, h) };
+        }
+        let pal = palette();
+        if self.glass {
+            self.canvas.px.fill(0);
+        } else {
+            let [r, g, b] = pal.solid;
+            self.canvas.px.fill(0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32);
+        }
+        self.hits.clear();
+        self.draw_sidebar(&pal);
+        self.draw_content(&pal);
+
+        unsafe {
+            if self.surface.bits.is_null() {
+                return;
+            }
+            std::ptr::copy_nonoverlapping(self.canvas.px.as_ptr(), self.surface.bits, (w * h) as usize);
+            let dc = GetDC(self.hwnd);
+            let _ = BitBlt(dc, 0, 0, w, h, self.surface.dc, 0, 0, SRCCOPY);
+            ReleaseDC(self.hwnd, dc);
+        }
+    }
+
+    fn hot(&self, r: (f32, f32, f32, f32)) -> bool {
+        self.hover.and_then(|i| self.hits.get(i)).is_some_and(|h| h.r == r)
+    }
+
+    fn label(&mut self, x: f32, y: f32, s: &str, px: f32, rgb: [u8; 3]) {
+        let all = |_: i32, _: i32| true;
+        self.text.draw(&mut self.canvas, x, y, s, px * self.scale, rgb, 1.0, &all);
+    }
+
+    fn draw_sidebar(&mut self, p: &Pal) {
+        let s = self.scale;
+        // Bande latérale un peu plus marquée que le contenu.
+        let (c, a) = p.card;
+        self.canvas.fill_round_rect(0.0, 0.0, SIDE * s, self.canvas.h as f32, 0.0, c, a * 0.6);
+        self.label(24.0 * s, 22.0 * s, "Ferrisdesk", 22.0, p.text);
+        self.label(24.0 * s, 52.0 * s, tr("Ton bureau, en Rust", "Your desktop, in Rust"), 12.0, p.sub);
+
+        let tabs = [tr("Général", "General"), tr("Rabat", "Flap"), tr("Enclos", "Pens"), tr("Îlot", "Island"), "Widgets", "Dock", tr("Apparence", "Appearance"), tr("À propos", "About")];
+        for (i, name) in tabs.iter().enumerate() {
+            let r = (12.0 * s, (92.0 + i as f32 * 44.0) * s, (SIDE - 24.0) * s, 38.0 * s);
+            let sel = self.tab == i;
+            if sel || self.hot(r) {
+                let (c, a) = if sel { p.card_hot } else { p.card };
+                self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 6.0 * s, c, a + 0.04);
+            }
+            if sel {
+                self.canvas.fill_round_rect(r.0, r.1 + 10.0 * s, 3.0 * s, r.3 - 20.0 * s, 1.5 * s, p.accent, 1.0);
+            }
+            self.label(r.0 + 16.0 * s, r.1 + 10.0 * s, name, 14.0, p.text);
+            self.hits.push(Hit { r, act: Act::Tab(i) });
+        }
+    }
+
+    fn draw_content(&mut self, p: &Pal) {
+        let s = self.scale;
+        let x = (SIDE + 32.0) * s;
+        let w = self.canvas.w as f32 - x - 32.0 * s;
+        let mut y = 24.0 * s - self.scroll;
+        let y_start = y;
+        let c = config::get();
+
+        match self.tab {
+            0 => {
+                self.title(p, x, &mut y, tr("Général", "General"));
+                let lang = match c.langue {
+                    Langue::Auto => 0,
+                    Langue::Fr => 1,
+                    Langue::En => 2,
+                };
+                self.segmented(p, x, &mut y, w, tr("Langue", "Language"), &[tr("Automatique", "Automatic"), "Français", "English"], lang, |i| {
+                    Box::new(move |c: &mut Config| c.langue = [Langue::Auto, Langue::Fr, Langue::En][i])
+                });
+                let auto = stash::autostart_enabled();
+                self.toggle(p, x, &mut y, w, tr("Démarrer avec Windows", "Start with Windows"), tr("Ferrisdesk se lance à l'ouverture de session.", "Ferrisdesk starts when you sign in."), auto, Act::Autostart(!auto));
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Toujours au-dessus des fenêtres", "Always on top of windows"),
+                    tr("Sinon, le rabat reste collé au bureau, sous les fenêtres.", "Otherwise the flap stays on the desktop, under windows."),
+                    c.au_dessus,
+                    Act::Set(Box::new(|c| c.au_dessus = !c.au_dessus)),
+                );
+            }
+            1 => {
+                self.title(p, x, &mut y, tr("Rabat", "Flap"));
+                let coin = match c.coin {
+                    Coin::HautGauche => 0,
+                    Coin::HautDroite => 1,
+                    Coin::BasGauche => 2,
+                    Coin::BasDroite => 3,
+                };
+                self.segmented(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Coin de l'écran", "Screen corner"),
+                    &[tr("Haut gauche", "Top left"), tr("Haut droite", "Top right"), tr("Bas gauche", "Bottom left"), tr("Bas droite", "Bottom right")],
+                    coin,
+                    |i| Box::new(move |c: &mut Config| c.coin = [Coin::HautGauche, Coin::HautDroite, Coin::BasGauche, Coin::BasDroite][i]),
+                );
+                self.slider(p, x, &mut y, w, tr("Taille du rabat ouvert", "Open flap size"), c.taille_ouvert, config::OUVERT_MIN, config::OUVERT_MAX, "px", |c, v| c.taille_ouvert = v);
+                self.slider(p, x, &mut y, w, tr("Taille du coin replié", "Folded corner size"), c.taille_ferme, config::FERME_MIN, config::FERME_MAX, "px", |c, v| c.taille_ferme = v);
+                self.button(p, x, &mut y, tr("Ouvrir le dossier de la réserve", "Open the stash folder"), Act::OpenStash);
+            }
+            2 => {
+                self.title(p, x, &mut y, tr("Enclos", "Pens"));
+                self.button_row(
+                    p,
+                    x,
+                    &mut y,
+                    &[
+                        (tr("+ Nouvel enclos", "+ New pen"), Act::Enclos(enclos::CMD_NEW)),
+                        (tr("+ Enclos d'un dossier…", "+ Folder pen…"), Act::Enclos(enclos::CMD_NEW_FOLDER)),
+                        (tr("Ranger le bureau", "Tidy the desktop"), Act::Enclos(enclos::CMD_TIDY)),
+                    ],
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Verrouiller tous les enclos", "Lock all pens"),
+                    tr("Plus de déplacement ni de redimensionnement par accident.", "No more accidental moving or resizing."),
+                    c.enclos_verrou,
+                    Act::Set(Box::new(|c| c.enclos_verrou = !c.enclos_verrou)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Barre de titre seulement au survol", "Title bar only on hover"),
+                    tr("Les enclos montrent leur titre quand la souris passe dessus.", "Pens show their title when the mouse is over them."),
+                    c.enclos_titre_auto,
+                    Act::Set(Box::new(|c| c.enclos_titre_auto = !c.enclos_titre_auto)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Dessiner un rectangle pour créer un enclos", "Draw a rectangle to create a pen"),
+                    tr("Clic gauche maintenu sur le bureau vide, puis relâche.", "Hold left-click on the empty desktop, then release."),
+                    c.enclos_dessiner,
+                    Act::Set(Box::new(|c| c.enclos_dessiner = !c.enclos_dessiner)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Double-clic sur le bureau pour tout cacher", "Double-click the desktop to hide everything"),
+                    tr("Un double-clic sur le bureau vide cache ou montre les enclos.", "Double-clicking empty desktop hides or shows the pens."),
+                    c.enclos_double_clic,
+                    Act::Set(Box::new(|c| c.enclos_double_clic = !c.enclos_double_clic)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Cacher aussi les icônes du bureau", "Also hide desktop icons"),
+                    tr("Pour un bureau parfaitement vide d'un double-clic.", "For a perfectly clean desktop in one double-click."),
+                    c.enclos_cacher_icones,
+                    Act::Set(Box::new(|c| c.enclos_cacher_icones = !c.enclos_cacher_icones)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Ranger automatiquement les nouveaux fichiers", "Automatically sort new files"),
+                    tr("Selon la règle de tri de chaque enclos (clic droit sur l'enclos).", "Using each pen's sorting rule (right-click a pen)."),
+                    c.enclos_tri_auto,
+                    Act::Set(Box::new(|c| c.enclos_tri_auto = !c.enclos_tri_auto)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Déplier les enclos repliés au survol", "Unroll rolled-up pens on hover"),
+                    tr("Double-clic sur le titre d'un enclos pour le replier.", "Double-click a pen title to roll it up."),
+                    c.enclos_survol,
+                    Act::Set(Box::new(|c| c.enclos_survol = !c.enclos_survol)),
+                );
+                let ic = match c.enclos_icones {
+                    TailleIcones::Petite => 0,
+                    TailleIcones::Moyenne => 1,
+                    TailleIcones::Grande => 2,
+                };
+                self.segmented(p, x, &mut y, w, tr("Taille des icônes", "Icon size"), &[tr("Petite", "Small"), tr("Moyenne", "Medium"), tr("Grande", "Large")], ic, |i| {
+                    Box::new(move |c: &mut Config| c.enclos_icones = [TailleIcones::Petite, TailleIcones::Moyenne, TailleIcones::Grande][i])
+                });
+                let ef = match c.enclos_effet {
+                    Effet::VerreDepoli => 0,
+                    Effet::Flou => 1,
+                    Effet::Teinte => 2,
+                };
+                self.segmented(p, x, &mut y, w, tr("Effet", "Effect"), &[tr("Verre dépoli", "Frosted glass"), tr("Mica (fond d'écran)", "Mica (wallpaper)"), tr("Opaque", "Solid")], ef, |i| {
+                    Box::new(move |c: &mut Config| c.enclos_effet = [Effet::VerreDepoli, Effet::Flou, Effet::Teinte][i])
+                });
+                self.slider(p, x, &mut y, w, tr("Opacité de la teinte", "Tint opacity"), c.enclos_opacite, 0, 90, "%", |c, v| c.enclos_opacite = v);
+            }
+            3 => {
+                self.title(p, x, &mut y, tr("Îlot", "Island"));
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Afficher l'îlot", "Show the island"),
+                    tr("En haut de l'écran : heure, musique, batterie. Clic pour l'ouvrir.", "At the top of the screen: time, music, battery. Click to open it."),
+                    c.ilot,
+                    Act::Set(Box::new(|c| c.ilot = !c.ilot)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Un îlot sur chaque écran", "An island on every screen"),
+                    tr("Sinon, seulement sur l'écran principal.", "Otherwise, only on the main screen."),
+                    c.ilot_tous_ecrans,
+                    Act::Set(Box::new(|c| c.ilot_tous_ecrans = !c.ilot_tous_ecrans)),
+                );
+                let st = match c.ilot_style {
+                    IlotStyle::Pilule => 0,
+                    IlotStyle::Encoche => 1,
+                    IlotStyle::Barre => 2,
+                };
+                self.segmented(p, x, &mut y, w, tr("Forme", "Shape"), &[tr("Pilule", "Pill"), tr("Encoche", "Notch"), tr("Barre", "Bar")], st, |i| {
+                    Box::new(move |c: &mut Config| c.ilot_style = [IlotStyle::Pilule, IlotStyle::Encoche, IlotStyle::Barre][i])
+                });
+                let col = match c.ilot_couleur {
+                    IlotCouleur::Noir => 0,
+                    IlotCouleur::Graphite => 1,
+                    IlotCouleur::Clair => 2,
+                    IlotCouleur::Accent => 3,
+                    IlotCouleur::Translucide => 4,
+                };
+                self.segmented(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Couleur", "Color"),
+                    &[tr("Noir", "Black"), "Graphite", tr("Clair", "Light"), tr("Accent", "Accent"), tr("Translucide", "Translucent")],
+                    col,
+                    |i| Box::new(move |c: &mut Config| c.ilot_couleur = [IlotCouleur::Noir, IlotCouleur::Graphite, IlotCouleur::Clair, IlotCouleur::Accent, IlotCouleur::Translucide][i]),
+                );
+                let pos = match c.ilot_position {
+                    IlotPosition::Gauche => 0,
+                    IlotPosition::Centre => 1,
+                    IlotPosition::Droite => 2,
+                };
+                self.segmented(p, x, &mut y, w, tr("Position", "Position"), &[tr("Gauche", "Left"), tr("Centre", "Center"), tr("Droite", "Right")], pos, |i| {
+                    Box::new(move |c: &mut Config| c.ilot_position = [IlotPosition::Gauche, IlotPosition::Centre, IlotPosition::Droite][i])
+                });
+                self.slider(p, x, &mut y, w, tr("Taille", "Size"), c.ilot_taille, 70, 160, "%", |c, v| c.ilot_taille = v);
+                self.slider(p, x, &mut y, w, tr("Opacité du fond", "Background opacity"), c.ilot_opacite, 30, 100, "%", |c, v| c.ilot_opacite = v);
+                let toggles: [(&str, &str, bool, fn(&mut Config)); 7] = [
+                    (tr("Morceau en cours", "Now playing"), tr("Titre et pochette ; clic pour lecture, pause, suivant.", "Title and cover; click for play, pause, next."), c.ilot_media, |c| c.ilot_media = !c.ilot_media),
+                    (tr("Date", "Date"), tr("À côté de l'heure.", "Next to the time."), c.ilot_date, |c| c.ilot_date = !c.ilot_date),
+                    (tr("Secondes", "Seconds"), tr("L'heure avec les secondes.", "The time with seconds."), c.ilot_secondes, |c| c.ilot_secondes = !c.ilot_secondes),
+                    (tr("Batterie", "Battery"), tr("Sur les portables seulement.", "Laptops only."), c.ilot_batterie, |c| c.ilot_batterie = !c.ilot_batterie),
+                    (
+                        tr("Molette = volume", "Wheel = volume"),
+                        tr("Molette sur l'îlot pour le volume, clic molette pour couper le son.", "Scroll on the island for volume, middle-click to mute."),
+                        c.ilot_molette,
+                        |c| c.ilot_molette = !c.ilot_molette,
+                    ),
+                    (
+                        tr("Réduire en fine ligne", "Shrink to a thin line"),
+                        tr("L'îlot devient une ligne et revient quand la souris approche.", "The island becomes a line and returns when the mouse comes near."),
+                        c.ilot_ligne,
+                        |c| c.ilot_ligne = !c.ilot_ligne,
+                    ),
+                    (
+                        tr("Se cacher en plein écran", "Hide in full screen"),
+                        tr("Pendant les jeux, vidéos et présentations.", "During games, videos and presentations."),
+                        c.ilot_plein_ecran,
+                        |c| c.ilot_plein_ecran = !c.ilot_plein_ecran,
+                    ),
+                ];
+                for (label, desc, on, f) in toggles {
+                    self.toggle(p, x, &mut y, w, label, desc, on, Act::Set(Box::new(f)));
+                }
+                // Extras du panneau
+                self.label(x, y + 6.0 * self.scale, tr("Panneau de l'îlot", "Island panel"), 16.0, p.text);
+                y += 36.0 * self.scale;
+                let extras: [(&str, &str, bool, fn(&mut Config)); 4] = [
+                    (
+                        tr("Étagère de fichiers", "File shelf"),
+                        tr("Dépose des fichiers sur l'îlot pour les garder sous la main.", "Drop files on the island to keep them at hand."),
+                        c.ilot_etagere,
+                        |c| c.ilot_etagere = !c.ilot_etagere,
+                    ),
+                    (
+                        tr("Historique du presse-papiers", "Clipboard history"),
+                        tr("Les 12 derniers textes copiés, en mémoire seulement.", "The last 12 copied texts, kept in memory only."),
+                        c.ilot_presse,
+                        |c| c.ilot_presse = !c.ilot_presse,
+                    ),
+                    (tr("Bulle « Copié »", "\"Copied\" bubble"), tr("Un petit signe dans l'îlot à chaque copie.", "A small sign in the island on every copy."), c.ilot_bulle_copie, |c| {
+                        c.ilot_bulle_copie = !c.ilot_bulle_copie
+                    }),
+                    (tr("Son du minuteur", "Timer sound"), tr("À la fin du minuteur et de chaque phase du Pomodoro.", "When a timer or Pomodoro phase ends."), c.ilot_son, |c| {
+                        c.ilot_son = !c.ilot_son
+                    }),
+                ];
+                for (label, desc, on, f) in extras {
+                    self.toggle(p, x, &mut y, w, label, desc, on, Act::Set(Box::new(f)));
+                }
+                self.slider(p, x, &mut y, w, tr("Pomodoro : concentration", "Pomodoro: focus"), c.pomodoro_travail, 5, 90, "min", |c, v| c.pomodoro_travail = v);
+                self.slider(p, x, &mut y, w, tr("Pomodoro : pause", "Pomodoro: break"), c.pomodoro_pause, 1, 30, "min", |c, v| c.pomodoro_pause = v);
+                // Météo et performances
+                self.label(x, y + 6.0 * self.scale, tr("Météo et performances", "Weather and performance"), 16.0, p.text);
+                y += 36.0 * self.scale;
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Processeur et mémoire dans la pilule", "CPU and memory in the pill"),
+                    tr("Le détail (GPU, mémoire vidéo, graphiques) est dans l'onglet Système de l'îlot.", "Details (GPU, video memory, graphs) are in the island's System tab."),
+                    c.ilot_perf,
+                    Act::Set(Box::new(|c| c.ilot_perf = !c.ilot_perf)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Météo", "Weather"),
+                    tr("Va en ligne : la position de ta ville est envoyée à open-meteo.com.", "Goes online: your city's location is sent to open-meteo.com."),
+                    c.ilot_meteo,
+                    Act::Set(Box::new(|c| c.ilot_meteo = !c.ilot_meteo)),
+                );
+                if c.ilot_meteo {
+                    let ville = c.meteo_ville.clone();
+                    self.field(p, x, &mut y, w, tr("Ville", "City"), &ville, tr("Clique pour choisir ta ville", "Click to choose your city"), Act::City);
+                    let st = crate::sysinfo::meteo_status().lock().map(|s| s.clone()).unwrap_or_default();
+                    if !st.is_empty() {
+                        self.label(x, y, &st, 12.0, p.sub);
+                        y += 24.0 * self.scale;
+                    }
+                }
+                // Mode discret
+                self.label(x, y + 6.0 * self.scale, tr("Mode discret", "Quiet mode"), 16.0, p.text);
+                y += 34.0 * self.scale;
+                self.label(
+                    x,
+                    y,
+                    tr("L'îlot se cache quand ces applis sont au premier plan.", "The island hides while these apps are in front."),
+                    12.0,
+                    p.sub,
+                );
+                y += 20.0 * self.scale;
+                self.label(
+                    x,
+                    y,
+                    tr("Pour en ajouter : clic droit sur l'îlot pendant que l'appli est devant.", "To add one: right-click the island while the app is in front."),
+                    12.0,
+                    p.sub,
+                );
+                y += 28.0 * self.scale;
+                let list = c.ilot_discret.clone();
+                if list.is_empty() {
+                    self.label(x, y, tr("Aucune appli pour l'instant.", "No app yet."), 12.5, p.text);
+                    y += 26.0 * self.scale;
+                }
+                for app in list {
+                    let a = app.clone();
+                    let label = format!("{app}   ×");
+                    self.button(p, x, &mut y, &label, Act::Set(Box::new(move |c| c.ilot_discret.retain(|x| *x != a))));
+                }
+            }
+            4 => {
+                self.title(p, x, &mut y, "Widgets");
+                self.button_row(
+                    p,
+                    x,
+                    &mut y,
+                    &[
+                        (tr("+ Horloge", "+ Clock"), Act::Widget(0)),
+                        (tr("+ Calendrier", "+ Calendar"), Act::Widget(1)),
+                        (tr("+ Mémo", "+ Memo"), Act::Widget(2)),
+                    ],
+                );
+                self.label(
+                    x,
+                    y,
+                    tr("Tire un widget pour le déplacer, ses bords pour le redimensionner. Clic droit : options.", "Drag a widget to move it, its edges to resize it. Right-click: options."),
+                    12.0,
+                    p.sub,
+                );
+                y += 30.0 * self.scale;
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Secondes sur l'horloge", "Seconds on the clock"),
+                    tr("Double-clic sur l'horloge : numérique ou analogique.", "Double-click the clock: digital or analog."),
+                    c.widget_secondes,
+                    Act::Set(Box::new(|c| c.widget_secondes = !c.widget_secondes)),
+                );
+                // Agenda
+                self.label(x, y + 6.0 * self.scale, tr("Agenda du calendrier", "Calendar source"), 16.0, p.text);
+                y += 34.0 * self.scale;
+                let src = if c.agenda_source.is_empty() { tr("Aucun agenda.", "No calendar.").to_string() } else { c.agenda_source.clone() };
+                let shown: String = if src.chars().count() > 70 { format!("{}…", src.chars().take(70).collect::<String>()) } else { src };
+                self.label(x, y, &shown, 12.5, p.text);
+                y += 22.0 * self.scale;
+                let st = crate::agenda::status().lock().map(|s| s.clone()).unwrap_or_default();
+                if !st.is_empty() {
+                    self.label(x, y, &st, 12.0, p.sub);
+                    y += 22.0 * self.scale;
+                }
+                self.label(
+                    x,
+                    y,
+                    tr(
+                        "Pour l'ajouter : copie le lien .ics (Google Agenda : « adresse secrète au format iCal »), puis clic droit sur le calendrier.",
+                        "To add one: copy the .ics link (Google Calendar: \"secret address in iCal format\"), then right-click the calendar.",
+                    ),
+                    12.0,
+                    p.sub,
+                );
+                y += 22.0 * self.scale;
+                self.label(x, y, tr("Le lien n'est envoyé nulle part : Ferrisdesk le lit lui-même toutes les 30 minutes.", "The link is sent nowhere: Ferrisdesk reads it itself every 30 minutes."), 12.0, p.sub);
+            }
+            5 => {
+                self.title(p, x, &mut y, "Dock");
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Afficher le dock", "Show the dock"),
+                    tr("En bas de l'écran : tes applis, et celles qui sont ouvertes.", "At the bottom of the screen: your apps, and the open ones."),
+                    c.dock,
+                    Act::Set(Box::new(|c| c.dock = !c.dock)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Remplacer la barre des tâches de Windows", "Replace the Windows taskbar"),
+                    tr(
+                        "La barre de Windows est cachée tant que Ferrisdesk tourne. Décoche pour la remettre telle quelle.",
+                        "The Windows taskbar is hidden while Ferrisdesk runs. Uncheck to bring it back as it was.",
+                    ),
+                    c.dock_barre,
+                    Act::Set(Box::new(|c| c.dock_barre = !c.dock_barre)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Un dock sur chaque écran", "A dock on every screen"),
+                    tr("Sinon, seulement sur l'écran principal.", "Otherwise, only on the main screen."),
+                    c.dock_tous_ecrans,
+                    Act::Set(Box::new(|c| c.dock_tous_ecrans = !c.dock_tous_ecrans)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Seulement les fenêtres de l'écran", "Only this screen's windows"),
+                    tr("Chaque dock montre ce qui est ouvert sur son écran.", "Each dock shows what is open on its own screen."),
+                    c.dock_fenetres_ecran,
+                    Act::Set(Box::new(|c| c.dock_fenetres_ecran = !c.dock_fenetres_ecran)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Épingles propres à chaque écran", "Separate pins per screen"),
+                    tr("Garde ou retire une appli sur un écran sans toucher aux autres.", "Keep or remove an app on one screen without touching the others."),
+                    c.dock_par_ecran,
+                    Act::Set(Box::new(|c| c.dock_par_ecran = !c.dock_par_ecran)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Aperçus au survol", "Previews on hover"),
+                    tr("Les fenêtres de l'appli en miniature au-dessus de son icône.", "The app's windows as thumbnails above its icon."),
+                    c.dock_apercus,
+                    Act::Set(Box::new(|c| c.dock_apercus = !c.dock_apercus)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Pastilles", "Badges"),
+                    tr("Corbeille, messages non lus, fenêtres qui réclament l'attention.", "Recycle Bin, unread messages, windows asking for attention."),
+                    c.dock_pastilles,
+                    Act::Set(Box::new(|c| c.dock_pastilles = !c.dock_pastilles)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Heure dans le dock", "Clock in the dock"),
+                    tr(
+                        "Quand le dock remplace la barre des tâches. Sinon, elle reste dans l'îlot.",
+                        "When the dock replaces the taskbar. Otherwise it stays in the island.",
+                    ),
+                    c.dock_heure,
+                    Act::Set(Box::new(|c| c.dock_heure = !c.dock_heure)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Zone de notification dans le dock", "Notification area in the dock"),
+                    tr(
+                        "Icônes des applis, réseau, volume. Sinon, dans un onglet de l'îlot (si la barre est remplacée).",
+                        "App icons, network, volume. Otherwise in an island tab (if the taskbar is replaced).",
+                    ),
+                    c.dock_zone,
+                    Act::Set(Box::new(|c| c.dock_zone = !c.dock_zone)),
+                );
+                self.slider(p, x, &mut y, w, tr("Taille des icônes", "Icon size"), c.dock_taille, 28, 96, "px", |c, v| c.dock_taille = v);
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Effet loupe", "Magnification"),
+                    tr("Les icônes grossissent sous la souris.", "Icons grow under the mouse."),
+                    c.dock_loupe,
+                    Act::Set(Box::new(|c| c.dock_loupe = !c.dock_loupe)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Fenêtres réduites à part", "Separate minimized windows"),
+                    tr("Comme macOS : chaque fenêtre réduite a aussi sa vignette à droite.", "Like macOS: each minimized window also gets a tile on the right."),
+                    c.dock_reduites,
+                    Act::Set(Box::new(|c| c.dock_reduites = !c.dock_reduites)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Masquer automatiquement", "Hide automatically"),
+                    tr("Le dock revient quand la souris touche le bas de l'écran.", "The dock comes back when the mouse touches the bottom of the screen."),
+                    c.dock_auto,
+                    Act::Set(Box::new(|c| c.dock_auto = !c.dock_auto)),
+                );
+                self.label(
+                    x,
+                    y,
+                    tr(
+                        "Pour garder une appli : clic droit sur son icône → Garder dans le dock, ou dépose son .exe / raccourci sur le dock.",
+                        "To keep an app: right-click its icon → Keep in dock, or drop its .exe / shortcut on the dock.",
+                    ),
+                    12.0,
+                    p.sub,
+                );
+            }
+            6 => {
+                self.title(p, x, &mut y, tr("Apparence", "Appearance"));
+                let th = match c.theme {
+                    Theme::Systeme => 0,
+                    Theme::Sombre => 1,
+                    Theme::Clair => 2,
+                };
+                self.segmented(p, x, &mut y, w, tr("Thème des réglages", "Settings theme"), &[tr("Système", "System"), tr("Sombre", "Dark"), tr("Clair", "Light")], th, |i| {
+                    Box::new(move |c: &mut Config| c.theme = [Theme::Systeme, Theme::Sombre, Theme::Clair][i])
+                });
+                let res = match c.couleur_reserve {
+                    CouleurReserve::Sombre => 0,
+                    CouleurReserve::Graphite => 1,
+                    CouleurReserve::BleuNuit => 2,
+                    CouleurReserve::Accent => 3,
+                };
+                self.segmented(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Couleur de la réserve", "Stash color"),
+                    &[tr("Sombre", "Dark"), "Graphite", tr("Bleu nuit", "Midnight"), tr("Accent Windows", "Windows accent")],
+                    res,
+                    |i| Box::new(move |c: &mut Config| c.couleur_reserve = [CouleurReserve::Sombre, CouleurReserve::Graphite, CouleurReserve::BleuNuit, CouleurReserve::Accent][i]),
+                );
+                let dos = if c.dos_rabat == DosRabat::FondEcran { 0 } else { 1 };
+                self.segmented(p, x, &mut y, w, tr("Dos du rabat", "Back of the flap"), &[tr("Fond d'écran en direct", "Live wallpaper"), tr("Papier", "Paper")], dos, |i| {
+                    Box::new(move |c: &mut Config| c.dos_rabat = [DosRabat::FondEcran, DosRabat::Papier][i])
+                });
+            }
+            _ => {
+                self.title(p, x, &mut y, tr("À propos", "About"));
+                let lines = [
+                    format!("Ferrisdesk {}", env!("CARGO_PKG_VERSION")),
+                    tr("Replie un coin du bureau pour y ranger des fichiers.", "Fold a corner of your desktop to tuck files away.").to_string(),
+                    tr("Compatible Wallpaper Engine. Rien ne quitte ton PC.", "Works with Wallpaper Engine. Nothing leaves your PC.").to_string(),
+                ];
+                for (i, l) in lines.iter().enumerate() {
+                    let (px, col) = if i == 0 { (16.0, p.text) } else { (13.0, p.sub) };
+                    self.label(x, y, l, px, col);
+                    y += 26.0 * s;
+                }
+                y += 12.0 * s;
+                self.button(p, x, &mut y, tr("Remettre les réglages par défaut", "Reset all settings"), Act::Reset);
+            }
+        }
+        self.content_h = y - y_start + 24.0 * s;
+        // Petite barre de défilement quand le contenu dépasse.
+        let view = self.canvas.h as f32;
+        if self.content_h > view {
+            let bar = (view * view / self.content_h).max(30.0 * s);
+            let max = self.content_h - view + 24.0 * s;
+            let by = (view - bar) * (self.scroll / max).min(1.0);
+            let (c, a) = p.track;
+            self.canvas.fill_round_rect(self.canvas.w as f32 - 8.0 * s, by + 4.0 * s, 4.0 * s, bar - 8.0 * s, 2.0 * s, c, a + 0.15);
+        }
+    }
+
+    fn title(&mut self, p: &Pal, x: f32, y: &mut f32, t: &str) {
+        self.label(x, *y, t, 26.0, p.text);
+        *y += 58.0 * self.scale;
+    }
+
+    fn card(&mut self, p: &Pal, r: (f32, f32, f32, f32), hot: bool) {
+        let (c, a) = if hot { p.card_hot } else { p.card };
+        self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 8.0 * self.scale, c, a);
+    }
+
+    fn segmented(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, label: &str, opts: &[&str], sel: usize, make: impl Fn(usize) -> Box<dyn Fn(&mut Config)>) {
+        let s = self.scale;
+        self.label(x, *y, label, 14.0, p.text);
+        *y += 26.0 * s;
+        let n = opts.len() as f32;
+        let gap = 6.0 * s;
+        let bw = (w - gap * (n - 1.0)) / n;
+        let bh = 38.0 * s;
+        for (i, o) in opts.iter().enumerate() {
+            let r = (x + i as f32 * (bw + gap), *y, bw, bh);
+            if i == sel {
+                self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 8.0 * s, p.accent, 0.95);
+            } else {
+                let hot = self.hot(r);
+                self.card(p, r, hot);
+            }
+            let col = if i == sel { [255, 255, 255] } else { p.text };
+            let fs = 13.0 * s;
+            let tw = self.text.measure(o, fs);
+            let all = |_: i32, _: i32| true;
+            self.text.draw(&mut self.canvas, r.0 + (r.2 - tw) / 2.0, r.1 + (bh - fs * 1.3) / 2.0, o, fs, col, 1.0, &all);
+            self.hits.push(Hit { r, act: Act::Set(make(i)) });
+        }
+        *y += bh + 24.0 * s;
+    }
+
+    fn toggle(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, label: &str, desc: &str, on: bool, act: Act) {
+        let s = self.scale;
+        let r = (x, *y, w, 58.0 * s);
+        let hot = self.hot(r);
+        self.card(p, r, hot);
+        self.label(x + 16.0 * s, *y + 12.0 * s, label, 14.0, p.text);
+        self.label(x + 16.0 * s, *y + 32.0 * s, desc, 12.0, p.sub);
+        // Interrupteur
+        let (sw, sh) = (44.0 * s, 22.0 * s);
+        let sx = x + w - sw - 16.0 * s;
+        let sy = *y + (r.3 - sh) / 2.0;
+        if on {
+            self.canvas.fill_round_rect(sx, sy, sw, sh, sh / 2.0, p.accent, 1.0);
+        } else {
+            let (c, a) = p.track;
+            self.canvas.fill_round_rect(sx, sy, sw, sh, sh / 2.0, c, a + 0.1);
+        }
+        let k = sh - 8.0 * s;
+        let kx = if on { sx + sw - k - 4.0 * s } else { sx + 4.0 * s };
+        let knob = if on || p.dark { [255, 255, 255] } else { [70, 70, 78] };
+        self.canvas.fill_round_rect(kx, sy + 4.0 * s, k, k, k / 2.0, knob, 1.0);
+        self.hits.push(Hit { r, act });
+        *y += r.3 + 10.0 * s;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn slider(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, label: &str, v: u32, min: u32, max: u32, unit: &str, set: fn(&mut Config, u32)) {
+        let s = self.scale;
+        let r = (x, *y, w, 74.0 * s);
+        let hot = self.hot(r) || self.drag.is_some_and(|d| self.hits.len() == d);
+        self.card(p, r, hot);
+        self.label(x + 16.0 * s, *y + 12.0 * s, label, 14.0, p.text);
+        let val = if unit == "%" { format!("{v} %") } else { format!("{v} {unit}") };
+        let fs = 13.0 * s;
+        let tw = self.text.measure(&val, fs);
+        let all = |_: i32, _: i32| true;
+        self.text.draw(&mut self.canvas, x + w - 16.0 * s - tw, *y + 13.0 * s, &val, fs, p.sub, 1.0, &all);
+        // Piste et poignée
+        let tx = x + 16.0 * s;
+        let tw = w - 32.0 * s;
+        let ty = *y + 50.0 * s;
+        let t = (v - min) as f32 / (max - min) as f32;
+        let (c, a) = p.track;
+        self.canvas.fill_round_rect(tx, ty - 2.0 * s, tw, 4.0 * s, 2.0 * s, c, a);
+        self.canvas.fill_round_rect(tx, ty - 2.0 * s, tw * t, 4.0 * s, 2.0 * s, p.accent, 1.0);
+        let kr = 9.0 * s;
+        self.canvas.fill_round_rect(tx + tw * t - kr, ty - kr, kr * 2.0, kr * 2.0, kr, [255, 255, 255], 1.0);
+        self.canvas.fill_round_rect(tx + tw * t - kr * 0.5, ty - kr * 0.5, kr, kr, kr * 0.5, p.accent, 1.0);
+        // La zone cliquable est la piste (élargie), pour que la valeur suive la souris.
+        self.hits.push(Hit { r: (tx, *y, tw, r.3), act: Act::Slider { min, max, set } });
+        *y += r.3 + 10.0 * s;
+    }
+
+    /// Plusieurs boutons côte à côte.
+    fn button_row(&mut self, p: &Pal, x: f32, y: &mut f32, list: &[(&str, Act)]) {
+        let s = self.scale;
+        let mut bx = x;
+        let y0 = *y;
+        for (label, act) in list {
+            let act = match act {
+                Act::Enclos(c) => Act::Enclos(*c),
+                Act::Widget(c) => Act::Widget(*c),
+                _ => continue,
+            };
+            let mut yy = y0;
+            let fs = 13.0 * s;
+            let tw = self.text.measure(label, fs);
+            self.button(p, bx, &mut yy, label, act);
+            bx += tw + 36.0 * s + 8.0 * s;
+        }
+        *y = y0 + 36.0 * s + 18.0 * s;
+    }
+
+    /// Champ de texte (cliquer ouvre une vraie zone de saisie par-dessus).
+    fn field(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, label: &str, value: &str, placeholder: &str, act: Act) {
+        let s = self.scale;
+        self.label(x, *y, label, 14.0, p.text);
+        *y += 26.0 * s;
+        let r = (x, *y, w, 36.0 * s);
+        let hot = self.hot(r);
+        self.card(p, r, hot);
+        let (txt, col) = if value.is_empty() { (placeholder, p.sub) } else { (value, p.text) };
+        let all = |_: i32, _: i32| true;
+        self.text.draw(&mut self.canvas, x + 12.0 * s, *y + 9.0 * s, txt, 13.0 * s, col, 1.0, &all);
+        self.hits.push(Hit { r, act });
+        *y += r.3 + 12.0 * s;
+    }
+
+    fn open_city_edit(&mut self, r: (f32, f32, f32, f32)) {
+        if !self.edit.is_invalid() {
+            return;
+        }
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let style = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | 0x0080 /* ES_AUTOHSCROLL */);
+            let pad = (8.0 * self.scale) as i32;
+            let Ok(e) = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!(""),
+                style,
+                r.0 as i32 + pad,
+                r.1 as i32 + pad,
+                r.2 as i32 - pad * 2,
+                r.3 as i32 - pad * 2,
+                self.hwnd,
+                HMENU::default(),
+                hinst,
+                None,
+            ) else {
+                return;
+            };
+            let font = CreateFontW((-14.0 * self.scale) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, 0, 0, CLEARTYPE_QUALITY.0 as u32, 0, w!("Segoe UI"));
+            SendMessageW(e, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            let cue: Vec<u16> = tr("Ville, puis Entrée (ex. Montréal)", "City, then Enter (e.g. Montreal)").encode_utf16().chain(std::iter::once(0)).collect();
+            SendMessageW(e, 0x1501 /* EM_SETCUEBANNER */, WPARAM(1), LPARAM(cue.as_ptr() as isize));
+            let _ = windows::Win32::UI::Shell::SetWindowSubclass(e, Some(city_proc), 1, 0);
+            let _ = SetFocus(e);
+            self.edit = e;
+        }
+    }
+
+    fn button(&mut self, p: &Pal, x: f32, y: &mut f32, label: &str, act: Act) {
+        let s = self.scale;
+        let fs = 13.0 * s;
+        let tw = self.text.measure(label, fs);
+        let r = (x, *y, tw + 36.0 * s, 36.0 * s);
+        let hot = self.hot(r);
+        self.card(p, r, hot);
+        let all = |_: i32, _: i32| true;
+        self.text.draw(&mut self.canvas, x + 18.0 * s, *y + (r.3 - fs * 1.3) / 2.0, label, fs, p.text, 1.0, &all);
+        self.hits.push(Hit { r, act });
+        *y += r.3 + 14.0 * s;
+    }
+
+    // --- souris -------------------------------------------------------------
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.hits.iter().position(|h| x >= h.r.0 && x < h.r.0 + h.r.2 && y >= h.r.1 && y < h.r.1 + h.r.3)
+    }
+
+    /// Applique l'action `i`. Renvoie vrai si un réglage a changé.
+    fn activate(&mut self, i: usize, mx: f32) -> bool {
+        let Some(h) = self.hits.get(i) else { return false };
+        match &h.act {
+            Act::Tab(t) => {
+                self.tab = *t;
+                self.scroll = 0.0;
+                false
+            }
+            Act::Set(f) => {
+                config::update(|c| f(c));
+                true
+            }
+            Act::Slider { min, max, set } => {
+                let t = ((mx - h.r.0) / h.r.2).clamp(0.0, 1.0);
+                // Pas de 1 pour les petites plages (minutes, %), de 2 pour les pixels.
+                let step = if *max - *min <= 100 { 1.0 } else { 2.0 };
+                let v = *min + (((*max - *min) as f32 * t / step).round() * step) as u32;
+                let set = *set;
+                config::update(|c| set(c, v));
+                true
+            }
+            Act::Autostart(on) => {
+                stash::set_autostart(*on);
+                false
+            }
+            Act::OpenStash => {
+                stash::open(&stash::stash_dir());
+                false
+            }
+            Act::Reset => {
+                config::reset();
+                true
+            }
+            Act::City => {
+                let r = h.r;
+                self.open_city_edit(r);
+                false
+            }
+            Act::Widget(kind) => {
+                let h = HWND(MAIN.load(Ordering::Relaxed) as *mut c_void);
+                unsafe {
+                    let _ = PostMessageW(h, crate::widgets::WM_WIDGET_CMD, WPARAM(*kind), LPARAM(0));
+                }
+                false
+            }
+            Act::Enclos(cmd) => {
+                // Exécutée hors de cette fenêtre (une boîte de dialogue peut s'ouvrir).
+                let h = HWND(MAIN.load(Ordering::Relaxed) as *mut c_void);
+                unsafe {
+                    let _ = PostMessageW(h, enclos::WM_ENCLOS_CMD, WPARAM(*cmd), LPARAM(0));
+                }
+                false
+            }
+        }
+    }
+}
+
+fn changed(hwnd: HWND) {
+    notify_main();
+    unsafe {
+        // Le thème et la langue changent aussi la fenêtre elle-même.
+        with_ui(|u| u.glass = apply_backdrop(hwnd));
+        let t = wide(&title());
+        let _ = SetWindowTextW(hwnd, PCWSTR(t.as_ptr()));
+    }
+}
+
+fn mouse(lp: LPARAM) -> (f32, f32) {
+    ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
+}
+
+extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_CITY_DONE => {
+                let text = with_ui(|u| {
+                    let e = std::mem::take(&mut u.edit);
+                    if e.is_invalid() {
+                        return None;
+                    }
+                    let mut buf = [0u16; 128];
+                    let n = GetWindowTextW(e, &mut buf);
+                    let _ = windows::Win32::UI::Shell::RemoveWindowSubclass(e, Some(city_proc), 1);
+                    let _ = DestroyWindow(e);
+                    Some(String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string())
+                })
+                .flatten();
+                if let (Some(t), true) = (text, wp.0 == 1) {
+                    if !t.is_empty() {
+                        let main = HWND(MAIN.load(Ordering::Relaxed) as *mut c_void);
+                        crate::sysinfo::set_city(t, main, crate::widgets::WM_AGENDA);
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_CTLCOLOREDIT => {
+                let hdc = HDC(wp.0 as *mut c_void);
+                let dark = is_dark();
+                let (fg, bg) = if dark { (0x00F0_F0F0, 0x002C_2C2C) } else { (0x0018_1818, 0x00FF_FFFF) };
+                SetTextColor(hdc, COLORREF(fg));
+                SetBkColor(hdc, COLORREF(bg));
+                LRESULT(CreateSolidBrush(COLORREF(bg)).0 as isize)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                BeginPaint(hwnd, &mut ps);
+                with_ui(|u| u.paint());
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let r = &*(lp.0 as *const RECT);
+                fit_to_dpi(hwnd, (wp.0 & 0xFFFF) as u32, Some(r));
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                // Mode clair/sombre ou couleur d'accent de Windows changés.
+                with_ui(|u| u.glass = apply_backdrop(hwnd));
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = mouse(lp);
+                let redraw = with_ui(|u| {
+                    if let Some(d) = u.drag {
+                        return u.activate(d, x);
+                    }
+                    let h = u.hit_at(x, y);
+                    if h != u.hover {
+                        u.hover = h;
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    false
+                });
+                if redraw == Some(true) {
+                    notify_main();
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE_ => {
+                with_ui(|u| u.hover = None);
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = mouse(lp);
+                let r = with_ui(|u| {
+                    let i = u.hit_at(x, y)?;
+                    if matches!(u.hits[i].act, Act::Slider { .. }) {
+                        u.drag = Some(i);
+                        SetCapture(hwnd);
+                    }
+                    Some(u.activate(i, x))
+                })
+                .flatten();
+                if r == Some(true) {
+                    changed(hwnd);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+                with_ui(|u| {
+                    let max = (u.content_h - u.canvas.h as f32 + 24.0 * u.scale).max(0.0);
+                    u.scroll = (u.scroll - delta / 120.0 * 60.0 * u.scale).clamp(0.0, max);
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                with_ui(|u| u.drag = None);
+                let _ = ReleaseCapture();
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                UI.with(|u| {
+                    if let Ok(mut g) = u.try_borrow_mut() {
+                        *g = None;
+                    }
+                });
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+const WM_MOUSELEAVE_: u32 = 0x02A3;

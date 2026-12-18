@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Ferrisdesk">
+<rect x="0" y="0" width="256" height="256" rx="58" fill="#1c1c24"/>
+<rect x="26" y="214" width="204" height="26" rx="9" fill="#5b5b78"/>
+<rect x="26" y="214" width="204" height="8" rx="4" fill="#74749a"/>
+<line x1="70" y1="164" x2="36" y2="186" stroke="#bf3f16" stroke-width="11" stroke-linecap="round"/>
+<line x1="80" y1="178" x2="52" y2="206" stroke="#bf3f16" stroke-width="11" stroke-linecap="round"/>
+<line x1="96" y1="188" x2="80" y2="212" stroke="#bf3f16" stroke-width="11" stroke-linecap="round"/>
+<line x1="186" y1="164" x2="220" y2="186" stroke="#bf3f16" stroke-width="11" stroke-linecap="round"/>
+<line x1="176" y1="178" x2="204" y2="206" stroke="#bf3f16" stroke-width="11" stroke-linecap="round"/>
+<line x1="160" y1="188" x2="176" y2="212" stroke="#bf3f16" stroke-width="11" stroke-linecap="round"/>
+<line x1="62" y1="138" x2="44" y2="104" stroke="#bf3f16" stroke-width="15" stroke-linecap="round"/>
+<line x1="194" y1="138" x2="212" y2="104" stroke="#bf3f16" stroke-width="15" stroke-linecap="round"/>
+<ellipse cx="40" cy="82" rx="25" ry="25" fill="#e6501f"/>
+<polygon points="40,84 22,46 58,46" fill="#1c1c24"/>
+<ellipse cx="216" cy="82" rx="25" ry="25" fill="#e6501f"/>
+<polygon points="216,84 198,46 234,46" fill="#1c1c24"/>
+<line x1="102" y1="112" x2="98" y2="78" stroke="#bf3f16" stroke-width="11" stroke-linecap="round"/>
+<line x1="154" y1="112" x2="158" y2="78" stroke="#bf3f16" stroke-width="11" stroke-linecap="round"/>
+<ellipse cx="128" cy="146" rx="80" ry="52" fill="#e6501f"/>
+<ellipse cx="106" cy="124" rx="34" ry="13" fill="#f47a45"/>
+<ellipse cx="97" cy="70" rx="17" ry="17" fill="#ffffff"/>
+<ellipse cx="159" cy="70" rx="17" ry="17" fill="#ffffff"/>
+<ellipse cx="99" cy="71" rx="7" ry="8" fill="#1c1c24"/>
+<ellipse cx="157" cy="71" rx="7" ry="8" fill="#1c1c24"/>
+</svg>

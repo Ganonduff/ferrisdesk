@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferrisdesk — your Windows desktop, in Rust</title>
+<meta name="description" content="A folding corner, glass pens for your icons, a dynamic pill, a dock and widgets — in one small native Windows app written in Rust. Wallpaper Engine compatible.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta property="og:title" content="Ferrisdesk — your Windows desktop, in Rust">
+<meta property="og:description" content="A folding corner, glass pens, a pill, a dock and widgets. Native, small, Wallpaper Engine compatible.">
+<meta property="og:image" content="icon-192.png">
+<meta name="theme-color" content="#1c1c24">
+<style>
+  :root{
+    --bg:#14141a; --panel:#1c1c24; --panel2:#24242f; --line:#2f2f3d;
+    --text:#ececf3; --dim:#a3a3b8; --rust:#e6501f; --rust2:#f47a45;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;background:var(--bg);color:var(--text);font:16px/1.6 system-ui,"Segoe UI",Roboto,sans-serif}
+  a{color:var(--rust2);text-decoration:none} a:hover{text-decoration:underline}
+  .wrap{max-width:1040px;margin:0 auto;padding:0 24px}
+  header{display:flex;align-items:center;justify-content:space-between;padding:20px 0}
+  .brand{display:flex;align-items:center;gap:12px;font-weight:700;font-size:20px;color:var(--text)}
+  .brand img{width:36px;height:36px}
+  nav{display:flex;align-items:center;gap:20px;font-size:15px}
+  .lang{background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:4px 10px;font:inherit;font-size:14px;cursor:pointer}
+  .lang:hover{border-color:var(--rust)}
+  .hero{display:grid;grid-template-columns:1.2fr 1fr;gap:40px;align-items:center;padding:56px 0 40px}
+  .hero h1{font-size:clamp(34px,5vw,54px);line-height:1.1;margin:0 0 16px;letter-spacing:-.02em}
+  .hero h1 em{font-style:normal;color:var(--rust)}
+  .hero p{color:var(--dim);font-size:18px;margin:0 0 28px;max-width:34em}
+  .hero .art{display:flex;justify-content:center}
+  .hero .art img{width:min(100%,300px);filter:drop-shadow(0 24px 40px rgba(230,80,31,.25))}
+  .btns{display:flex;flex-wrap:wrap;gap:12px}
+  .btn{display:inline-block;padding:12px 20px;border-radius:10px;font-weight:600;border:1px solid var(--line);color:var(--text);background:var(--panel)}
+  .btn:hover{text-decoration:none;border-color:var(--rust)}
+  .btn.main{background:var(--rust);border-color:var(--rust);color:#fff}
+  .btn.main:hover{background:var(--rust2);border-color:var(--rust2)}
+  .note{font-size:14px;color:var(--dim);margin-top:14px}
+  h2{font-size:28px;margin:64px 0 8px;letter-spacing:-.01em}
+  .sub{color:var(--dim);margin:0 0 28px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:16px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px}
+  .card h3{margin:0 0 8px;font-size:19px}
+  .card h3 small{font-weight:500;color:var(--dim);font-size:14px;margin-left:6px}
+  .card p{margin:0;color:var(--dim);font-size:15px}
+  .card img{width:100%;border-radius:10px;margin-bottom:14px;display:block;border:1px solid var(--line)}
+  pre{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px;overflow:auto;font:14px/1.5 ui-monospace,Consolas,monospace;color:#f3d9cf}
+  ol{padding-left:22px;color:var(--dim)} ol li{margin:8px 0} ol b{color:var(--text)}
+  code{background:var(--panel2);padding:1px 6px;border-radius:5px;font:14px ui-monospace,Consolas,monospace;color:#f3d9cf}
+  footer{border-top:1px solid var(--line);margin-top:72px;padding:28px 0 48px;color:var(--dim);font-size:14px}
+  [data-l]{display:none} html[lang=en] [data-l=en], html[lang=fr] [data-l=fr]{display:revert}
+  @media (max-width:800px){.hero{grid-template-columns:1fr;text-align:left}.hero .art{order:-1}.hero .art img{width:180px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a class="brand" href="#"><img src="favicon.svg" alt="">Ferrisdesk</a>
+    <nav>
+      <a href="#features"><span data-l="en">Features</span><span data-l="fr">Fonctions</span></a>
+      <a href="#build"><span data-l="en">Build</span><span data-l="fr">Compiler</span></a>
+      <a href="https://github.com/Ganonduff/ferrisdesk">GitHub</a>
+      <button class="lang" id="lang" type="button" aria-label="Language">FR</button>
+    </nav>
+  </header>
+
+  <section class="hero">
+    <div>
+      <h1>
+        <span data-l="en">Your Windows desktop, <em>in Rust.</em></span>
+        <span data-l="fr">Ton bureau Windows, <em>en Rust.</em></span>
+      </h1>
+      <p>
+        <span data-l="en">A folding corner, glass pens for your icons, a dynamic pill, a dock and widgets — in one small native app. Compatible with Wallpaper Engine.</span>
+        <span data-l="fr">Un coin qui se replie, des enclos de verre pour tes icônes, un îlot, un dock et des widgets — dans une petite appli native. Compatible Wallpaper Engine.</span>
+      </p>
+      <div class="btns">
+        <a class="btn main" href="https://github.com/Ganonduff/ferrisdesk/releases/latest"><span data-l="en">Download for Windows</span><span data-l="fr">Télécharger pour Windows</span></a>
+        <a class="btn" href="https://github.com/Ganonduff/ferrisdesk"><span data-l="en">View source</span><span data-l="fr">Voir le code</span></a>
+      </div>
+      <div class="note">
+        <span data-l="en">Windows 10 (2004+) or 11 · early version 0.1 · source code on GitHub</span>
+        <span data-l="fr">Windows 10 (2004+) ou 11 · version de départ 0.1 · code source sur GitHub</span>
+      </div>
+    </div>
+    <div class="art"><img src="icon-192.png" alt="Ferrisdesk — a little orange crab on a desk"></div>
+  </section>
+
+  <section id="features">
+    <h2><span data-l="en">What's inside</span><span data-l="fr">Ce qu'il y a dedans</span></h2>
+    <p class="sub"><span data-l="en">Six small pieces that share one look and one settings window.</span><span data-l="fr">Six petits morceaux qui partagent le même style et la même fenêtre de réglages.</span></p>
+    <div class="grid">
+      <div class="card">
+        <img src="img/flap.png" alt="The flap: a folded desktop corner showing the live wallpaper on its back">
+        <h3><span data-l="en">Flap</span><span data-l="fr">Rabat</span><small>rabat</small></h3>
+        <p><span data-l="en">Fold back a corner of the desktop and keep files under it. The back of the flap shows your wallpaper live — Wallpaper Engine included.</span><span data-l="fr">Replie un coin du bureau et range des fichiers dessous. Le dos du rabat montre ton fond d'écran en direct — Wallpaper Engine compris.</span></p>
+      </div>
+      <div class="card">
+        <h3><span data-l="en">Pens</span><span data-l="fr">Enclos</span></h3>
+        <p><span data-l="en">Frosted-glass boxes that group your desktop icons. Group pens keep their files; folder pens show a folder. Roll up, sort by rules, draw a rectangle to create one.</span><span data-l="fr">Des cadres en verre dépoli qui regroupent tes icônes. Les enclos « groupe » gardent leurs fichiers, les enclos « dossier » montrent un dossier. Replie, trie par règles, dessine un rectangle pour en créer un.</span></p>
+      </div>
+      <div class="card">
+        <h3><span data-l="en">Island</span><span data-l="fr">Îlot</span></h3>
+        <p><span data-l="en">A pill, notch or bar at the top of the screen: clock, now playing, battery, timer. Opens into tabs — Pomodoro, a shelf for files, clipboard history, quick controls.</span><span data-l="fr">Une pilule, une encoche ou une barre en haut de l'écran : heure, morceau en cours, batterie, minuteur. S'ouvre en onglets — Pomodoro, étagère à fichiers, presse-papiers, contrôles rapides.</span></p>
+      </div>
+      <div class="card">
+        <h3>Dock</h3>
+        <p><span data-l="en">A macOS-style dock with magnification, window previews and badges, one per screen. It can replace the Windows taskbar and host the notification area itself.</span><span data-l="fr">Un dock à la macOS avec effet loupe, aperçus de fenêtres et pastilles, un par écran. Il peut remplacer la barre des tâches de Windows et héberger lui-même la zone de notification.</span></p>
+      </div>
+      <div class="card">
+        <h3>Widgets</h3>
+        <p><span data-l="en">Analog or digital clock, a calendar fed by an .ics file or link, and a checklist memo — frosted glass on your desktop.</span><span data-l="fr">Horloge analogique ou numérique, calendrier alimenté par un fichier ou lien .ics, et mémo à cocher — en verre dépoli sur ton bureau.</span></p>
+      </div>
+      <div class="card">
+        <h3><span data-l="en">Small and native</span><span data-l="fr">Petite et native</span></h3>
+        <p><span data-l="en">Written in Rust on the raw Win32 API. No UI framework, no runtime, a single executable of about 1.4 MB. English and French.</span><span data-l="fr">Écrite en Rust sur l'API Win32 brute. Pas de bibliothèque d'interface, pas de runtime, un seul exécutable d'environ 1,4 Mo. En français et en anglais.</span></p>
+      </div>
+    </div>
+  </section>
+
+  <section id="build">
+    <h2><span data-l="en">Build it</span><span data-l="fr">Compile-la</span></h2>
+    <p class="sub"><span data-l="en">You need Rust (MSVC toolchain) and the Visual Studio C++ Build Tools.</span><span data-l="fr">Il te faut Rust (chaîne MSVC) et les Build Tools C++ de Visual Studio.</span></p>
+    <ol>
+      <li><span data-l="en"><b>Install Rust</b> from <a href="https://rustup.rs">rustup.rs</a>, with the <i>Desktop development with C++</i> workload.</span><span data-l="fr"><b>Installe Rust</b> depuis <a href="https://rustup.rs">rustup.rs</a>, avec la charge de travail <i>Développement Desktop en C++</i>.</span></li>
+      <li><span data-l="en"><b>Clone and build:</b></span><span data-l="fr"><b>Clone et compile :</b></span></li>
+    </ol>
+<pre>git clone https://github.com/Ganonduff/ferrisdesk
+cd ferrisdesk
+cargo build --release</pre>
+    <ol start="3">
+      <li><span data-l="en"><b>Run</b> <code>target\release\ferrisdesk.exe</code> — an icon appears in the notification area.</span><span data-l="fr"><b>Lance</b> <code>target\release\ferrisdesk.exe</code> — une icône apparaît dans la zone de notification.</span></li>
+    </ol>
+  </section>
+
+  <footer>
+    <div>
+      <span data-l="en">Ferrisdesk is an independent hobby project, not affiliated with the Rust Project or the Rust Foundation. <em>Ferris</em> is the Rust community's unofficial mascot. Wallpaper Engine belongs to its owners.</span>
+      <span data-l="fr">Ferrisdesk est un projet personnel indépendant, sans lien avec le projet Rust ni la Rust Foundation. <em>Ferris</em> est la mascotte non officielle de la communauté Rust. Wallpaper Engine appartient à ses propriétaires.</span>
+    </div>
+  </footer>
+</div>
+<script>
+  (function(){
+    var saved = null;
+    try { saved = localStorage.getItem('ferrisdesk-lang'); } catch(e) {}
+    var lang = saved || ((navigator.language || 'en').toLowerCase().indexOf('fr') === 0 ? 'fr' : 'en');
+    var btn = document.getElementById('lang');
+    function apply(l){
+      document.documentElement.lang = l;
+      btn.textContent = l === 'fr' ? 'EN' : 'FR';
+      try { localStorage.setItem('ferrisdesk-lang', l); } catch(e) {}
+    }
+    btn.addEventListener('click', function(){ apply(document.documentElement.lang === 'fr' ? 'en' : 'fr'); });
+    apply(lang);
+  })();
+</script>
+</body>
+</html>

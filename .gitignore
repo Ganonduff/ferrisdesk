@@ -1,0 +1,15 @@
+# Build
+/target
+
+# Logs and local files
+*.log
+*.bak
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# Old preview, duplicated in docs/img/flap.png
+/apercu.png

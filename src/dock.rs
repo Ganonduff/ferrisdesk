@@ -1,0 +1,1471 @@
+//! Le dock : une rangée d'icônes en bas de l'écran, comme sur macOS, qui peut
+//! remplacer la barre des tâches de Windows.
+//!
+//! - Démarrer, les applis gardées, puis celles qui sont ouvertes (un point dessous) ;
+//! - les fenêtres réduites, à droite (comme sur macOS) ;
+//! - la Corbeille, puis la zone de notification (réseau, volume, heure, icônes
+//!   cachées) et un coin « afficher le bureau » quand le dock remplace la barre ;
+//! - les icônes grossissent sous la souris (effet loupe) ;
+//! - clic : ouvrir, ramener devant, réduire ; plusieurs fenêtres : liste au choix ;
+//! - clic droit : garder / retirer du dock, nouvelle fenêtre, fermer.
+//!
+//! Un dock par écran : chacun peut avoir ses propres applis gardées et ne montrer
+//! que les fenêtres ouvertes sur son écran. Au survol, un aperçu des fenêtres
+//! (apercu.rs) ; les boutons de droite ouvrent un panneau (panneau.rs).
+//!
+//! En mode « remplacer la barre des tâches », la barre de Windows est cachée
+//! (et remise telle quelle quand on décoche l'option ou qu'on quitte Ferrisdesk), et
+//! le dock réserve sa place en bas de l'écran : les fenêtres agrandies s'arrêtent
+//! au-dessus, comme avec la vraie barre.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use windows::core::{w, Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::config;
+use crate::i18n::tr;
+use crate::render::{Canvas, Image, Text};
+use crate::panneau::{self, Genre};
+use crate::pastilles::{self, Pastille};
+use crate::{apercu, appid, ecrans, extras, media, reglages, stash, trayhost, Surface};
+
+const ANIM: usize = 1;
+const REFRESH: usize = 2;
+/// Attente avant de montrer l'aperçu des fenêtres.
+const APERCU: usize = 3;
+const WM_APPBAR: u32 = WM_APP + 60;
+/// La liste des icônes de notification a changé.
+const WM_TRAY_CHANGED: u32 = WM_APP + 61;
+
+// Touches
+const VK_WIN: u16 = 0x5B;
+
+#[derive(Clone)]
+enum Kind {
+    Start,
+    /// `wins` : fenêtres montrées par ce dock ; `ailleurs` : celles des autres écrans.
+    App { key: String, path: PathBuf, pinned: bool, wins: Vec<HWND>, ailleurs: Vec<HWND> },
+    /// Fenêtre réduite (section de droite, comme sur macOS).
+    Minimized(HWND),
+    Trash,
+    /// Zone de notification (quand le dock remplace la barre des tâches).
+    TrayChevron,
+    TrayNet,
+    TrayVol,
+    TrayClock,
+    ShowDesktop,
+}
+
+impl Kind {
+    /// Largeur relative (1 = une icône).
+    fn width(&self) -> f32 {
+        match self {
+            Kind::TrayChevron | Kind::TrayNet | Kind::TrayVol => 0.55,
+            Kind::TrayClock => 1.45,
+            Kind::ShowDesktop => 0.22,
+            _ => 1.0,
+        }
+    }
+
+    /// Les icônes d'applis grossissent sous la souris ; pas la zone de notification.
+    fn magnifies(&self) -> bool {
+        matches!(self, Kind::Start | Kind::App { .. } | Kind::Minimized(_) | Kind::Trash)
+    }
+}
+
+#[derive(Clone)]
+struct Item {
+    kind: Kind,
+    name: String,
+    icon: Option<Arc<Image>>,
+    badge: Option<Pastille>,
+}
+
+impl Item {
+    fn new(kind: Kind, name: impl Into<String>, icon: Option<Arc<Image>>) -> Self {
+        Self { kind, name: name.into(), icon, badge: None }
+    }
+}
+
+struct Dock {
+    hwnd: HWND,
+    /// Y a-t-il un dock sur plusieurs écrans ?
+    plusieurs: bool,
+    /// L'écran de ce dock (voir ecrans.rs).
+    ecran: String,
+    hmon: HMONITOR,
+    s: f32,
+    mon: RECT,
+    work: RECT,
+    win: (i32, i32, i32, i32),
+    canvas: Canvas,
+    surface: Surface,
+    text: Text,
+    regular: Text,
+    icons_font: Text,
+    items: Vec<Item>,
+    icon_cache: HashMap<String, Option<Arc<Image>>>,
+    mouse: Option<f32>,
+    hover_t: f32,
+    hide_t: f32,
+    hidden_fs: bool,
+    rects: Vec<(f32, f32, f32, f32)>,
+    left_at: Option<Instant>,
+    timer_on: bool,
+    appbar: bool,
+    /// Place réservée en bas de l'écran (pour ne pas la redemander sans raison).
+    reserve: RECT,
+    clock: String,
+    /// Élément sous la souris, pour l'aperçu.
+    vise: Option<usize>,
+}
+
+thread_local! {
+    static D: RefCell<Vec<Dock>> = const { RefCell::new(Vec::new()) };
+    /// Le dock dont on traite un message en ce moment.
+    static COURANT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// Fenêtres déjà invitées à poser leur petite icône d'état.
+    static INVITEES: RefCell<std::collections::HashSet<isize>> = RefCell::new(std::collections::HashSet::new());
+}
+
+/// Désigne le dock visé par `with`, le temps de vivre de cette valeur.
+struct Pour(isize);
+
+fn pour(h: HWND) -> Pour {
+    Pour(COURANT.with(|c| c.replace(h.0 as isize)))
+}
+
+impl Drop for Pour {
+    fn drop(&mut self) {
+        COURANT.with(|c| c.set(self.0));
+    }
+}
+
+fn with<R>(f: impl FnOnce(&mut Dock) -> R) -> Option<R> {
+    let h = COURANT.with(|c| c.get());
+    D.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.iter_mut().find(|d| d.hwnd.0 as isize == h).map(f)))
+}
+
+fn docks() -> Vec<HWND> {
+    D.with(|s| s.try_borrow().map(|g| g.iter().map(|d| d.hwnd).collect()).unwrap_or_default())
+}
+
+/// Applique `f` à chaque dock.
+fn chacun(mut f: impl FnMut(&mut Dock)) {
+    for h in docks() {
+        let _p = pour(h);
+        with(&mut f);
+    }
+}
+
+fn recomposer() {
+    chacun(|d| {
+        d.refresh();
+        d.start_anim();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Applis gardées (communes à tous les écrans, ou propres à chacun)
+
+fn epingles(ecran: &str) -> Vec<String> {
+    let c = config::get();
+    match c.dock_apps_ecran.get(ecran) {
+        Some(v) if c.dock_par_ecran => v.clone(),
+        _ => c.dock_apps,
+    }
+}
+
+/// Change les applis gardées du dock de cet écran. La première fois, un écran
+/// part d'une copie de la liste commune.
+fn changer_epingles(ecran: &str, f: impl FnOnce(&mut Vec<String>)) {
+    config::update(|c| {
+        if c.dock_par_ecran {
+            let commun = c.dock_apps.clone();
+            f(c.dock_apps_ecran.entry(ecran.to_string()).or_insert(commun));
+        } else {
+            f(&mut c.dock_apps);
+        }
+    });
+}
+
+/// L'heure et la zone de notification : dans le dock, sauf si l'îlot s'en charge.
+fn heure_ici() -> bool {
+    let c = config::get();
+    c.dock_heure || !c.ilot
+}
+
+/// La zone de notification est dans le dock : dès que l'option est cochée (même
+/// si la barre de Windows reste affichée), ou quand le dock remplace la barre et
+/// qu'il n'y a pas d'îlot pour l'accueillir.
+fn zone_ici() -> bool {
+    let c = config::get();
+    c.dock && (c.dock_zone || (c.dock_barre && !c.ilot))
+}
+
+/// L'hôte des icônes de notification doit tourner : la zone est affichée par
+/// le dock, ou par l'îlot quand le dock remplace la barre.
+fn hote_icones() -> bool {
+    replacing() || zone_ici()
+}
+
+// ---------------------------------------------------------------------------
+// Barre des tâches de Windows
+
+fn taskbars() -> Vec<HWND> {
+    let mut out = Vec::new();
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        let out = &mut *(lp.0 as *mut Vec<HWND>);
+        let mut cls = [0u16; 40];
+        let n = GetClassNameW(h, &mut cls);
+        let c = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
+        // (Pas notre propre « Shell_TrayWnd », celle de l'hôte des icônes.)
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if (c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") && pid != std::process::id() {
+            out.push(h);
+        }
+        TRUE
+    }
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize));
+    }
+    out
+}
+
+/// Cache (ou remet) la barre des tâches de Windows. Son état d'origine
+/// (masquage automatique ou non) est retenu pour être remis à l'identique.
+pub fn set_taskbar_hidden(hide: bool) {
+    let bars = taskbars();
+    let Some(main) = bars.first().copied() else { return };
+    unsafe {
+        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: main, ..Default::default() };
+        if hide {
+            let cfg = config::get();
+            if cfg.barre_etat_origine == 0 {
+                let st = SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32;
+                config::update(|c| c.barre_etat_origine = st | 0x100);
+            }
+            // Masquage automatique : Windows ne réserve plus sa place.
+            abd.lParam = LPARAM(ABS_AUTOHIDE as isize);
+            SHAppBarMessage(ABM_SETSTATE, &mut abd);
+            for b in &bars {
+                let _ = ShowWindow(*b, SW_HIDE);
+            }
+        } else {
+            let orig = config::get().barre_etat_origine;
+            let st = if orig & 0x100 != 0 { orig & 0xFF } else { ABS_ALWAYSONTOP };
+            abd.lParam = LPARAM(st as isize);
+            SHAppBarMessage(ABM_SETSTATE, &mut abd);
+            for b in &bars {
+                let _ = ShowWindow(*b, SW_SHOWNA);
+            }
+            config::update(|c| c.barre_etat_origine = 0);
+        }
+    }
+}
+
+fn replacing() -> bool {
+    let c = config::get();
+    c.dock && c.dock_barre
+}
+
+// ---------------------------------------------------------------------------
+// Démarrage
+
+pub fn config_changed() {
+    let cfg = config::get();
+    let voulus = if cfg.dock { ecrans::choisis(cfg.dock_tous_ecrans) } else { Vec::new() };
+    let presents: Vec<(HWND, String)> = D.with(|s| s.borrow().iter().map(|d| (d.hwnd, d.ecran.clone())).collect());
+    for (h, cle) in &presents {
+        if !voulus.iter().any(|e| e.cle == *cle) {
+            destroy(*h);
+        }
+    }
+    for e in &voulus {
+        if !presents.iter().any(|p| p.1 == e.cle) {
+            create(&e.cle);
+        }
+    }
+    chacun(|d| {
+        d.update_appbar();
+        d.relayout();
+        d.refresh();
+        d.start_anim();
+    });
+    if !cfg.dock_apercus || !cfg.dock {
+        apercu::fermer();
+    }
+    if cfg.dock_pastilles && cfg.dock {
+        pastilles::suivre_corbeille();
+    }
+    // La barre de Windows : cachée seulement si le dock la remplace.
+    let hidden_now = taskbars().first().is_some_and(|b| unsafe { !IsWindowVisible(*b).as_bool() });
+    if replacing() {
+        set_taskbar_hidden(true);
+        watch_taskbar(true);
+    } else {
+        watch_taskbar(false);
+        if hidden_now || config::get().barre_etat_origine != 0 {
+            set_taskbar_hidden(false);
+        }
+    }
+    // Les icônes de notification : reçues par Ferrisdesk dès que la zone est affichée
+    // quelque part (dock ou îlot), barre de Windows cachée ou non.
+    match docks().first().copied() {
+        Some(h) if hote_icones() => {
+            trayhost::start(h, WM_TRAY_CHANGED);
+            trayhost::prevenir(h);
+        }
+        _ => {
+            trayhost::stop();
+            INVITEES.with(|v| v.borrow_mut().clear());
+            panneau::fermer();
+        }
+    }
+}
+
+thread_local! {
+    static SHOW_HOOK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// Surveille la barre de Windows : si elle se remontre (touche Windows, menu
+/// Démarrer...), elle est recachée aussitôt, sans attendre.
+fn watch_taskbar(on: bool) {
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+    unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _event: u32, h: HWND, id_object: i32, _: i32, _: u32, _: u32) {
+        if id_object != 0 || !replacing() {
+            return;
+        }
+        let mut cls = [0u16; 40];
+        let n = GetClassNameW(h, &mut cls);
+        let c = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
+        if (c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") && GetWindowThreadProcessId(h, None) != windows::Win32::System::Threading::GetCurrentThreadId() {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+    let cur = SHOW_HOOK.with(|c| c.get());
+    unsafe {
+        if on && cur == 0 {
+            const EVENT_OBJECT_SHOW: u32 = 0x8002;
+            let h = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, 0x0000 | 0x0002 /* OUTOFCONTEXT | SKIPOWNPROCESS */);
+            SHOW_HOOK.with(|c| c.set(h.0 as isize));
+        } else if !on && cur != 0 {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(cur as *mut c_void));
+            SHOW_HOOK.with(|c| c.set(0));
+        }
+    }
+}
+
+/// Explorer a redémarré : la barre des tâches est revenue, on la recache.
+pub fn explorer_restarted() {
+    // La nouvelle barre de l'Explorateur passe devant l'hôte des icônes : on
+    // reprend la première place, sinon les applis n'écrivent plus qu'à elle.
+    trayhost::keep_on_top();
+    if replacing() {
+        set_taskbar_hidden(true);
+        chacun(|d| {
+            d.appbar = false;
+            d.reserve = RECT::default();
+            d.update_appbar();
+        });
+    }
+}
+
+pub fn shutdown() {
+    trayhost::stop();
+    panneau::fermer();
+    apercu::fermer();
+    watch_taskbar(false);
+    for h in docks() {
+        destroy(h);
+    }
+    if config::get().barre_etat_origine != 0 {
+        set_taskbar_hidden(false);
+    }
+}
+
+fn destroy(h: HWND) {
+    let retire = D.with(|s| {
+        let mut s = s.borrow_mut();
+        s.iter().position(|d| d.hwnd == h).map(|i| s.remove(i))
+    });
+    if let Some(d) = retire {
+        unsafe {
+            let _ = DeregisterShellHookWindow(h);
+            if d.appbar {
+                let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: h, ..Default::default() };
+                SHAppBarMessage(ABM_REMOVE, &mut abd);
+            }
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+fn create(ecran: &str) {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc_),
+            hInstance: hinst,
+            hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
+            lpszClassName: w!("FerrisdeskDock"),
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_ACCEPTFILES;
+        let Ok(hwnd) = CreateWindowExW(ex, w!("FerrisdeskDock"), w!("Ferrisdesk Dock"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None) else {
+            return;
+        };
+        let d = Dock::nouveau(hwnd, ecran);
+        D.with(|s| s.borrow_mut().push(d));
+        let _p = pour(hwnd);
+        with(|d| {
+            d.update_appbar();
+            d.relayout();
+            d.refresh();
+            d.draw();
+        });
+        // Windows prévient quand une fenêtre réclame l'attention.
+        let _ = RegisterShellHookWindow(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(hwnd, REFRESH, 1000, None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fenêtres ouvertes
+
+fn exe_of(h: HWND) -> Option<String> {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == std::process::id() {
+            return None;
+        }
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+        let _ = CloseHandle(proc);
+        ok.then(|| String::from_utf16_lossy(&buf[..n as usize]))
+    }
+}
+
+/// Les fenêtres « d'applis » visibles, comme dans la barre des tâches.
+fn app_windows() -> Vec<HWND> {
+    let mut out: Vec<HWND> = Vec::new();
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        let out = &mut *(lp.0 as *mut Vec<HWND>);
+        if !IsWindowVisible(h).as_bool() || GetWindowTextLengthW(h) == 0 {
+            return TRUE;
+        }
+        if GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
+            return TRUE;
+        }
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0 {
+            return TRUE;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4);
+        if cloaked != 0 {
+            return TRUE;
+        }
+        out.push(h);
+        TRUE
+    }
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize));
+    }
+    out
+}
+
+fn lnk_target(p: &std::path::Path) -> Option<String> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        let w: Vec<u16> = p.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        file.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
+        let mut buf = [0u16; 512];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
+    }
+}
+
+fn window_icon(h: HWND) -> Option<Image> {
+    unsafe {
+        let mut r = 0usize;
+        let _ = SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 100, Some(&mut r));
+        let hi = if r != 0 { r } else { GetClassLongPtrW(h, GCLP_HICON) };
+        (hi != 0).then(|| stash::icon_to_image(HICON(hi as *mut c_void))).flatten()
+    }
+}
+
+pub(crate) fn win_title(h: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn clock_text() -> String {
+    let t = unsafe { GetLocalTime() };
+    format!("{:02}:{:02}|{:02}/{:02}/{}", t.wHour, t.wMinute, t.wDay, t.wMonth, t.wYear)
+}
+
+impl Dock {
+    fn nouveau(hwnd: HWND, ecran: &str) -> Self {
+        Self {
+            hwnd,
+            plusieurs: false,
+            ecran: ecran.to_string(),
+            hmon: HMONITOR::default(),
+            s: 1.0,
+            mon: RECT::default(),
+            work: RECT::default(),
+            win: (0, 0, 1, 1),
+            canvas: Canvas::new(1, 1),
+            surface: unsafe { Surface::new(1, 1) },
+            text: Text::with_fonts(&["seguisb.ttf", "segoeui.ttf"]),
+            regular: Text::new(),
+            icons_font: Text::with_fonts(&["SegoeIcons.ttf", "segmdl2.ttf"]),
+            items: Vec::new(),
+            icon_cache: HashMap::new(),
+            mouse: None,
+            hover_t: 0.0,
+            hide_t: 0.0,
+            hidden_fs: false,
+            rects: Vec::new(),
+            left_at: None,
+            timer_on: false,
+            appbar: false,
+            reserve: RECT::default(),
+            clock: String::new(),
+            vise: None,
+        }
+    }
+
+    fn icon_for(&mut self, key: &str, path: &std::path::Path, win: Option<HWND>) -> Option<Arc<Image>> {
+        if let Some(i) = self.icon_cache.get(key) {
+            return i.clone();
+        }
+        let img = if key.starts_with("uwp:") { win.and_then(window_icon) } else { stash::load_item(path.to_path_buf()).icon };
+        let img = img.map(Arc::new);
+        self.icon_cache.insert(key.to_string(), img.clone());
+        img
+    }
+
+    fn refresh(&mut self) {
+        let cfg = config::get();
+        let mut running: Vec<(String, PathBuf, String, HWND)> = Vec::new();
+        for h in app_windows() {
+            let Some(exe) = exe_of(h) else { continue };
+            let lower = exe.to_lowercase();
+            if lower.ends_with("\\applicationframehost.exe") {
+                let t = win_title(h);
+                running.push((format!("uwp:{t}"), PathBuf::from(&exe), t, h));
+            } else {
+                let name = PathBuf::from(&exe).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                running.push((appid::identity(&exe), PathBuf::from(&exe), name, h));
+            }
+        }
+        if replacing() {
+            // Nouvelle fenêtre : son appli peut (re)poser sa petite icône d'état.
+            INVITEES.with(|v| {
+                let mut v = v.borrow_mut();
+                for r in &running {
+                    if v.insert(r.3 .0 as isize) {
+                        trayhost::bouton_cree(r.3);
+                    }
+                }
+            });
+        }
+        // Chaque dock ne montre que les fenêtres de son écran (s'il y en a plusieurs).
+        let trier = cfg.dock_fenetres_ecran && self.plusieurs;
+        let hmon = self.hmon;
+        let ici = |h: &HWND| !trier || ecrans::de_fenetre(*h) == hmon;
+        let mut items = vec![Item::new(Kind::Start, tr("Démarrer", "Start"), None)];
+        let mut used = vec![false; running.len()];
+        // Applis gardées : (chemin, identité du programme visé).
+        let mut pins: Vec<(String, String)> = Vec::new();
+        for p in &epingles(&self.ecran) {
+            let mut p = p.clone();
+            // L'appli a changé de dossier en se mettant à jour : on corrige l'épingle.
+            if !std::path::Path::new(&p).exists() {
+                if let Some(new) = appid::resolve(&p) {
+                    let new = new.display().to_string();
+                    config::update(|c| {
+                        let listes = std::iter::once(&mut c.dock_apps).chain(c.dock_apps_ecran.values_mut());
+                        for a in listes.flatten().filter(|a| **a == p) {
+                            *a = new.clone();
+                        }
+                    });
+                    p = new;
+                }
+            }
+            let target = if p.to_lowercase().ends_with(".lnk") { lnk_target(std::path::Path::new(&p)).unwrap_or_default() } else { p.clone() };
+            let id = appid::identity(&target);
+            // Une même appli gardée deux fois (raccourci et .exe) n'a qu'une icône.
+            if id.is_empty() || !pins.iter().any(|x| x.1 == id) {
+                pins.push((p, id));
+            }
+        }
+        // D'abord les correspondances exactes, puis les applis ouvertes par un lanceur.
+        let mut pin_wins: Vec<Vec<HWND>> = vec![Vec::new(); pins.len()];
+        for (i, r) in running.iter().enumerate() {
+            let hit = pins.iter().position(|p| p.1 == r.0).or_else(|| pins.iter().position(|p| appid::launched_by(&r.0, &p.1)));
+            if let Some(n) = hit {
+                pin_wins[n].push(r.3);
+                used[i] = true;
+            }
+        }
+        for ((p, _), wins) in pins.into_iter().zip(pin_wins) {
+            let path = PathBuf::from(&p);
+            let key = p.to_lowercase();
+            let icon = self.icon_for(&key, &path, None);
+            let (wins, ailleurs) = wins.into_iter().partition(&ici);
+            let name = appid::display_name(&path);
+            items.push(Item::new(Kind::App { key, path, pinned: true, wins, ailleurs }, name, icon));
+        }
+        let mut groups: Vec<(String, PathBuf, String, Vec<HWND>)> = Vec::new();
+        for (i, r) in running.iter().enumerate() {
+            if used[i] || !ici(&r.3) {
+                continue;
+            }
+            if let Some(g) = groups.iter_mut().find(|g| g.0 == r.0) {
+                g.3.push(r.3);
+            } else {
+                groups.push((r.0.clone(), r.1.clone(), r.2.clone(), vec![r.3]));
+            }
+        }
+        let mut minimized = Vec::new();
+        for (key, path, name, wins) in groups {
+            let icon = self.icon_for(&key, &path, wins.first().copied());
+            items.push(Item::new(Kind::App { key, path, pinned: false, wins, ailleurs: Vec::new() }, name, icon));
+        }
+        // Fenêtres réduites : déjà sur l'icône de leur appli ; une vignette de
+        // plus, à droite, seulement si l'option est cochée.
+        for r in running.iter().filter(|r| cfg.dock_reduites && ici(&r.3)) {
+            if unsafe { IsIconic(r.3).as_bool() } {
+                let icon = self.icon_for(&r.0, &r.1, Some(r.3));
+                minimized.push(Item::new(Kind::Minimized(r.3), win_title(r.3), icon));
+            }
+        }
+        items.extend(minimized);
+        items.push(Item::new(Kind::Trash, tr("Corbeille", "Recycle Bin"), None));
+        if zone_ici() {
+            items.push(Item::new(Kind::TrayChevron, tr("Icônes cachées", "Hidden icons"), None));
+            items.push(Item::new(Kind::TrayNet, tr("Réseau", "Network"), None));
+            let vol = media::volume().map(|(v, m)| if m { tr("Son coupé", "Muted").to_string() } else { format!("Volume {:.0} %", v * 100.0) }).unwrap_or_default();
+            items.push(Item::new(Kind::TrayVol, vol, None));
+        }
+        if replacing() {
+            if heure_ici() {
+                items.push(Item::new(Kind::TrayClock, tr("Agenda et notifications", "Calendar and notifications"), None));
+            }
+            items.push(Item::new(Kind::ShowDesktop, tr("Afficher le bureau", "Show desktop"), None));
+        }
+        if cfg.dock_pastilles {
+            for it in &mut items {
+                it.badge = match &it.kind {
+                    Kind::App { wins, .. } => pastilles::appli(wins, win_title),
+                    Kind::Trash => pastilles::corbeille(),
+                    _ => None,
+                };
+            }
+        }
+        self.items = items;
+        self.clock = clock_text();
+    }
+
+    fn bar_height(&self) -> f32 {
+        let b = config::get().dock_taille as f32 * self.s;
+        b + b * 0.32 + 8.0 * self.s
+    }
+
+    /// En mode « barre des tâches », le dock réserve sa place en bas de l'écran.
+    fn update_appbar(&mut self) {
+        let want = replacing() && !config::get().dock_auto;
+        unsafe {
+            let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uCallbackMessage: WM_APPBAR, uEdge: ABE_BOTTOM, ..Default::default() };
+            if want {
+                if !self.appbar {
+                    SHAppBarMessage(ABM_NEW, &mut abd);
+                    self.appbar = true;
+                }
+                let Some(e) = ecrans::par_cle(&self.ecran) else { return };
+                self.s = e.echelle;
+                let h = self.bar_height() as i32;
+                let m = e.rect;
+                let voulu = RECT { left: m.left, right: m.right, top: m.bottom - h, bottom: m.bottom };
+                if voulu == self.reserve {
+                    return;
+                }
+                self.reserve = voulu;
+                abd.rc = voulu;
+                SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+                abd.rc.top = abd.rc.bottom - h;
+                SHAppBarMessage(ABM_SETPOS, &mut abd);
+            } else if self.appbar {
+                SHAppBarMessage(ABM_REMOVE, &mut abd);
+                self.appbar = false;
+                self.reserve = RECT::default();
+            }
+        }
+    }
+
+    fn relayout(&mut self) {
+        let Some(e) = ecrans::par_cle(&self.ecran) else { return };
+        self.s = e.echelle;
+        self.hmon = e.hmon;
+        self.mon = e.rect;
+        self.work = e.travail;
+        self.plusieurs = config::get().dock_tous_ecrans && ecrans::tous().len() > 1;
+        let b = config::get().dock_taille as f32 * self.s;
+        let w = self.mon.right - self.mon.left;
+        let h = (b * 1.75 + 46.0 * self.s) as i32;
+        // Remplaçant de la barre : collé au bas de l'écran (sa place est réservée).
+        let bottom = if replacing() { self.mon.bottom } else { self.work.bottom };
+        self.win = (self.mon.left, bottom - h, w, h);
+        if self.canvas.w != w || self.canvas.h != h {
+            self.canvas = Canvas::new(w, h);
+            self.surface = unsafe { Surface::new(w, h) };
+        }
+    }
+
+    fn start_anim(&mut self) {
+        if !self.timer_on {
+            unsafe { SetTimer(self.hwnd, ANIM, 15, None) };
+            self.timer_on = true;
+        }
+    }
+
+    fn tick(&mut self) {
+        let cfg = config::get();
+        let target_hover = if self.mouse.is_some() { 1.0 } else { 0.0 };
+        self.hover_t += (target_hover - self.hover_t) * 0.25;
+        let hide = cfg.dock_auto && self.mouse.is_none() && self.left_at.is_none_or(|t| t.elapsed().as_millis() > 700);
+        let target_hide = if hide { 1.0 } else { 0.0 };
+        self.hide_t += (target_hide - self.hide_t) * 0.2;
+        self.draw();
+        let settled = (target_hover - self.hover_t).abs() < 0.01 && (target_hide - self.hide_t).abs() < 0.01;
+        let waiting = cfg.dock_auto && self.mouse.is_none() && self.left_at.is_some_and(|t| t.elapsed().as_millis() <= 700);
+        if settled && !waiting {
+            self.hover_t = target_hover;
+            self.hide_t = target_hide;
+            self.draw();
+            unsafe {
+                let _ = KillTimer(self.hwnd, ANIM);
+            }
+            self.timer_on = false;
+        }
+    }
+
+    /// Taille d'une icône, réduite si tout ne tient pas sur l'écran.
+    fn taille(&self) -> f32 {
+        let unites: f32 = self.items.iter().map(|i| i.kind.width()).sum::<f32>() + (self.items.len() as f32 + 1.0) * 0.2;
+        (config::get().dock_taille as f32 * self.s).min((self.canvas.w as f32 - 16.0 * self.s) / unites.max(1.0))
+    }
+
+    /// Largeur de chaque élément (avec l'effet loupe) et largeur totale.
+    fn layout(&self) -> (Vec<f32>, f32, f32) {
+        let cfg = config::get();
+        let b = self.taille();
+        let gap = b * 0.2;
+        let base: Vec<f32> = self.items.iter().map(|it| b * it.kind.width()).collect();
+        let base_total: f32 = base.iter().sum::<f32>() + (base.len() as f32 + 1.0) * gap;
+        let cw = self.canvas.w as f32;
+        let mut x = (cw - base_total) / 2.0 + gap;
+        let mut sizes = base.clone();
+        for (i, it) in self.items.iter().enumerate() {
+            if cfg.dock_loupe && it.kind.magnifies() {
+                if let Some(mx) = self.mouse {
+                    let c = x + base[i] / 2.0;
+                    let d = (mx - c) / (b * 1.7);
+                    sizes[i] = b * (1.0 + 0.62 * (-d * d).exp() * self.hover_t);
+                }
+            }
+            x += base[i] + gap;
+        }
+        let total: f32 = sizes.iter().sum::<f32>() + (sizes.len() as f32 + 1.0) * gap;
+        (sizes, total, gap)
+    }
+
+    fn glyph(&mut self, ch: char, cx: f32, cy: f32, px: f32, rgb: [u8; 3], op: f32) {
+        let g = ch.to_string();
+        let gw = self.icons_font.measure(&g, px);
+        let asc = self.icons_font.ascent(px);
+        let all = |_: i32, _: i32| true;
+        self.icons_font.draw(&mut self.canvas, cx - gw / 2.0, cy - asc + px / 2.0, &g, px, rgb, op, &all);
+    }
+
+    fn draw(&mut self) {
+        let cfg = config::get();
+        let s = self.s;
+        let b = self.taille();
+        let (cw, ch) = (self.canvas.w as f32, self.canvas.h as f32);
+        self.canvas.px.fill(0);
+        self.rects.clear();
+        let (sizes, total, gap) = self.layout();
+        let pad = b * 0.16;
+        let slide = self.hide_t * (b + pad * 2.0 + 14.0 * s);
+        let bg_h = b + pad * 2.0;
+        let bg_y = ch - bg_h - 8.0 * s + slide;
+        let bg_x = (cw - total) / 2.0;
+        if cfg.dock_auto {
+            self.canvas.fill_round_rect(bg_x, ch - 4.0 * s, total, 4.0 * s, 0.0, [0, 0, 0], 1.5 / 255.0);
+        }
+        if self.hide_t > 0.98 {
+            self.present();
+            return;
+        }
+        self.canvas.fill_round_rect(bg_x - 1.0, bg_y - 1.0, total + 2.0, bg_h + 2.0, bg_h * 0.32 + 1.0, [255, 255, 255], 0.16);
+        self.canvas.fill_round_rect(bg_x, bg_y, total, bg_h, bg_h * 0.32, [22, 22, 28], 0.62);
+        let mut x = bg_x + gap;
+        let base_y = bg_y + pad + b;
+        let mid_y = bg_y + bg_h / 2.0;
+        let accent = reglages::accent();
+        let white = [240, 240, 245];
+        let all = |_: i32, _: i32| true;
+        let hover_i = self.mouse.and_then(|mx| {
+            let mut xx = bg_x + gap;
+            sizes.iter().position(|sz| {
+                let hit = mx >= xx - gap / 2.0 && mx < xx + sz + gap / 2.0;
+                xx += sz + gap;
+                hit
+            })
+        });
+        let fg_win = unsafe { GetForegroundWindow() };
+        let apercu_ouvert = apercu::ouvert();
+        let items = self.items.clone();
+        let mut prev_section = 0;
+        for (i, it) in items.iter().enumerate() {
+            let sz = sizes[i];
+            let y = base_y - sz;
+            // Séparateurs entre les sections (applis | réduites/corbeille | notification).
+            let section = match it.kind {
+                Kind::Start | Kind::App { .. } => 0,
+                Kind::Minimized(_) | Kind::Trash => 1,
+                _ => 2,
+            };
+            if section != prev_section {
+                self.canvas.fill_round_rect(x - gap / 2.0 - 0.6 * s, bg_y + pad, 1.2 * s, b, 0.0, [255, 255, 255], 0.22);
+                prev_section = section;
+            }
+            if hover_i == Some(i) && !it.kind.magnifies() {
+                self.canvas.fill_round_rect(x - 3.0 * s, bg_y + pad * 0.6, sz + 6.0 * s, bg_h - pad * 1.2, 8.0 * s, [255, 255, 255], 0.12);
+            }
+            match &it.kind {
+                Kind::Start => {
+                    let q = sz * 0.36;
+                    let g = sz * 0.06;
+                    let (ox, oy) = (x + (sz - 2.0 * q - g) / 2.0, y + (sz - 2.0 * q - g) / 2.0);
+                    self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, [36, 36, 44], 0.9);
+                    for (a, c) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                        self.canvas.fill_round_rect(ox + a * (q + g), oy + c * (q + g), q, q, q * 0.12, accent, 1.0);
+                    }
+                }
+                Kind::Trash => {
+                    self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, [58, 58, 66], 0.9);
+                    self.glyph('\u{E74D}', x + sz / 2.0, y + sz / 2.0, sz * 0.46, white, 1.0);
+                }
+                Kind::App { wins, .. } => {
+                    self.app_icon(it, x, y, sz);
+                    if !wins.is_empty() {
+                        // Point sous l'appli ouverte ; plus large si elle est devant,
+                        // pâle si toutes ses fenêtres sont réduites.
+                        let active = wins.contains(&fg_win);
+                        let reduced = wins.iter().all(|h| unsafe { IsIconic(*h).as_bool() });
+                        let r = 2.4 * s;
+                        let dw = if active { 10.0 * s } else { 4.8 * s };
+                        let op = if reduced { 0.35 } else if active { 1.0 } else { 0.75 };
+                        self.canvas.fill_round_rect(x + sz / 2.0 - dw / 2.0, bg_y + bg_h - pad * 0.55 - r, dw, r * 2.0, r, [255, 255, 255], op);
+                    }
+                }
+                Kind::Minimized(_) => {
+                    // Icône un peu plus petite, sur une vignette, avec un trait « réduite ».
+                    self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.2, [255, 255, 255], 0.10);
+                    let isz = sz * 0.72;
+                    self.app_icon(it, x + (sz - isz) / 2.0, y + (sz - isz) / 2.0, isz);
+                    self.canvas.fill_round_rect(x + sz * 0.3, y + sz - 5.0 * s, sz * 0.4, 2.4 * s, 1.2 * s, [255, 255, 255], 0.8);
+                }
+                Kind::TrayChevron => self.glyph('\u{E70E}', x + sz / 2.0, mid_y, b * 0.26, white, 0.9),
+                Kind::TrayNet => self.glyph('\u{E701}', x + sz / 2.0, mid_y, b * 0.3, white, 0.95),
+                Kind::TrayVol => {
+                    let mute = media::volume().is_some_and(|v| v.1);
+                    self.glyph(if mute { '\u{E74F}' } else { '\u{E767}' }, x + sz / 2.0, mid_y, b * 0.3, white, 0.95);
+                }
+                Kind::TrayClock => {
+                    let (time, date) = self.clock.split_once('|').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
+                    let fs = b * 0.27;
+                    let tw = self.text.measure(&time, fs);
+                    self.text.draw(&mut self.canvas, x + (sz - tw) / 2.0, mid_y - fs * 1.12, &time, fs, white, 1.0, &all);
+                    let ds = b * 0.21;
+                    let dw = self.regular.measure(&date, ds);
+                    self.regular.draw(&mut self.canvas, x + (sz - dw) / 2.0, mid_y + 1.0 * s, &date, ds, white, 0.75, &all);
+                }
+                Kind::ShowDesktop => {
+                    self.canvas.fill_round_rect(x + sz / 2.0 - 0.6 * s, bg_y + pad, 1.2 * s, b, 0.0, [255, 255, 255], 0.3);
+                }
+            }
+            if let Some(p) = &it.badge {
+                self.pastille(p, x, y, sz, matches!(it.kind, Kind::Trash));
+            }
+            let hit_rect = if it.kind.magnifies() { (x, y, sz, sz) } else { (x, bg_y, sz, bg_h) };
+            self.rects.push(hit_rect);
+            // Nom au-dessus de l'élément survolé.
+            if hover_i == Some(i) && self.hover_t > 0.5 && !it.name.is_empty() && !apercu_ouvert {
+                let fs = 12.0 * s;
+                let name = if it.name.chars().count() > 60 { format!("{}…", it.name.chars().take(60).collect::<String>()) } else { it.name.clone() };
+                let tw = self.text.measure(&name, fs);
+                let lx = (x + sz / 2.0 - tw / 2.0 - 9.0 * s).clamp(4.0, (cw - tw - 22.0 * s).max(4.0));
+                let ly = y.min(bg_y) - 30.0 * s;
+                self.canvas.fill_round_rect(lx, ly, tw + 18.0 * s, 22.0 * s, 7.0 * s, [28, 28, 34], 0.92);
+                self.text.draw(&mut self.canvas, lx + 9.0 * s, ly + 3.5 * s, &name, fs, [245, 245, 248], 1.0, &all);
+            }
+            x += sz + gap;
+        }
+        self.present();
+    }
+
+    /// Pastille en haut à droite de l'icône (grise pour la Corbeille : rien d'urgent).
+    fn pastille(&mut self, p: &Pastille, x: f32, y: f32, sz: f32, calme: bool) {
+        let s = self.s;
+        let all = |_: i32, _: i32| true;
+        let coul = if calme { [110, 110, 122] } else { [232, 52, 52] };
+        match p {
+            Pastille::Nombre(n) => {
+                let t = if *n > 999 { "999+".to_string() } else { n.to_string() };
+                let h = (sz * 0.36).max(13.0 * s);
+                let fs = h * 0.72;
+                let tw = self.text.measure(&t, fs);
+                let w = (tw + h * 0.6).max(h);
+                let (px, py) = (x + sz - w + 4.0 * s, y - 4.0 * s);
+                self.canvas.fill_round_rect(px - 1.5 * s, py - 1.5 * s, w + 3.0 * s, h + 3.0 * s, h / 2.0 + 1.5 * s, [22, 22, 28], 0.9);
+                self.canvas.fill_round_rect(px, py, w, h, h / 2.0, coul, 1.0);
+                let asc = self.text.ascent(fs);
+                self.text.draw(&mut self.canvas, px + (w - tw) / 2.0, py + h / 2.0 - asc * 0.65, &t, fs, [255, 255, 255], 1.0, &all);
+            }
+            Pastille::Icone(img) => {
+                let d = sz * 0.42;
+                self.canvas.draw_image(img, (x + sz - d + 3.0 * s) as i32, (y + sz - d + 3.0 * s) as i32, d as i32, 1.0, &all);
+            }
+            Pastille::Point => {
+                let d = (sz * 0.24).max(9.0 * s);
+                self.canvas.fill_round_rect(x + sz - d + 1.0 * s, y - 2.0 * s, d + 3.0 * s, d + 3.0 * s, (d + 3.0 * s) / 2.0, [22, 22, 28], 0.9);
+                self.canvas.fill_round_rect(x + sz - d + 2.5 * s, y - 0.5 * s, d, d, d / 2.0, [255, 149, 0], 1.0);
+            }
+        }
+    }
+
+    /// Point de l'écran juste au-dessus d'un élément : là où s'ouvrent aperçus et panneaux.
+    fn ancre(&self, i: usize) -> Option<(i32, i32)> {
+        let r = self.rects.get(i)?;
+        let b = self.taille();
+        let haut = self.canvas.h as f32 - (b * 1.32) - 8.0 * self.s;
+        Some((self.win.0 + (r.0 + r.2 / 2.0) as i32, self.win.1 + r.1.min(haut) as i32))
+    }
+
+    fn app_icon(&mut self, it: &Item, x: f32, y: f32, sz: f32) {
+        let all = |_: i32, _: i32| true;
+        match &it.icon {
+            Some(img) => self.canvas.draw_image(img, x as i32, y as i32, sz as i32, 1.0, &all),
+            None => {
+                self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, [70, 70, 80], 0.9);
+                let l = it.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+                let fs = sz * 0.45;
+                let lw = self.text.measure(&l, fs);
+                self.text.draw(&mut self.canvas, x + (sz - lw) / 2.0, y + sz * 0.22, &l, fs, [255, 255, 255], 1.0, &all);
+            }
+        }
+    }
+
+    fn present(&mut self) {
+        let (w, h) = (self.canvas.w, self.canvas.h);
+        unsafe {
+            if self.surface.bits.is_null() || self.canvas.px.len() != (w * h) as usize {
+                return;
+            }
+            std::ptr::copy_nonoverlapping(self.canvas.px.as_ptr(), self.surface.bits, (w * h) as usize);
+            let screen = GetDC(HWND::default());
+            let dst = POINT { x: self.win.0, y: self.win.1 };
+            let src = POINT { x: 0, y: 0 };
+            let sz = SIZE { cx: w, cy: h };
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let _ = UpdateLayeredWindow(self.hwnd, screen, Some(&dst), Some(&sz), self.surface.dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+            ReleaseDC(HWND::default(), screen);
+        }
+    }
+
+    fn item_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.rects.iter().position(|r| x >= r.0 - 4.0 && x < r.0 + r.2 + 4.0 && y >= r.1 - 6.0 && y < r.1 + r.3 + 14.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+
+/// Met une fenêtre devant (petite astuce de la touche Alt : Windows refuse
+/// sinon, car le dock lui-même n'est jamais au premier plan).
+pub(crate) fn activate(h: HWND) {
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        let alt = |up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
+        };
+        SendInput(&[alt(false)], std::mem::size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(h);
+        SendInput(&[alt(true)], std::mem::size_of::<INPUT>() as i32);
+        // Refusé quand même (fenêtre d'une autre appli au premier plan, jeu...) :
+        // on se branche un instant sur le fil de la fenêtre de devant.
+        let fg = GetForegroundWindow();
+        if fg != h {
+            use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+            let lui = GetWindowThreadProcessId(fg, None);
+            let moi = GetCurrentThreadId();
+            let lie = lui != 0 && lui != moi && AttachThreadInput(moi, lui, true).as_bool();
+            let _ = BringWindowToTop(h);
+            let _ = SetForegroundWindow(h);
+            if lie {
+                let _ = AttachThreadInput(moi, lui, false);
+            }
+        }
+    }
+}
+
+fn click(hwnd: HWND, i: usize) {
+    let Some(it) = with(|d| d.items.get(i).cloned()).flatten() else { return };
+    apercu::fermer();
+    match it.kind {
+        Kind::Start => extras::keys(&[VK_WIN]),
+        Kind::Trash => {
+            extras::run("shell:RecycleBinFolder");
+        }
+        Kind::Minimized(h) => activate(h),
+        Kind::TrayChevron | Kind::TrayNet | Kind::TrayVol | Kind::TrayClock => {
+            let genre = match it.kind {
+                Kind::TrayChevron => Genre::Icones,
+                Kind::TrayNet => Genre::Reseau,
+                Kind::TrayVol => Genre::Volume,
+                _ => Genre::Agenda,
+            };
+            if let Some((ax, ay)) = with(|d| d.ancre(i)).flatten() {
+                panneau::basculer(genre, ax, ay);
+            }
+        }
+        Kind::ShowDesktop => extras::keys(&[VK_WIN, b'D' as u16]),
+        Kind::App { path, wins, ailleurs, .. } => {
+            if let (true, Some(h)) = (wins.is_empty(), ailleurs.first()) {
+                // Déjà ouverte sur un autre écran : on y va, sans la lancer deux fois.
+                activate(*h);
+            } else if wins.is_empty() {
+                stash::open(&path);
+            } else if wins.len() == 1 {
+                unsafe {
+                    let fg = GetForegroundWindow();
+                    if fg == wins[0] && !IsIconic(fg).as_bool() {
+                        let _ = ShowWindow(fg, SW_MINIMIZE);
+                    } else {
+                        activate(wins[0]);
+                    }
+                }
+            } else {
+                // Plusieurs fenêtres : on choisit laquelle (comme les aperçus de la barre).
+                let fg = unsafe { GetForegroundWindow() };
+                let mut e: Vec<(u32, String, bool)> = wins.iter().enumerate().map(|(n, h)| (100 + n as u32, win_title(*h), *h == fg)).collect();
+                e.push((0, String::new(), false));
+                e.push((1, tr("Tout réduire", "Minimize all").into(), false));
+                e.push((2, tr("Tout ramener", "Restore all").into(), false));
+                match show_checked(hwnd, &e) {
+                    1 => {
+                        for h in &wins {
+                            unsafe {
+                                let _ = ShowWindow(*h, SW_MINIMIZE);
+                            }
+                        }
+                    }
+                    2 => {
+                        for h in wins.iter().rev() {
+                            activate(*h);
+                        }
+                    }
+                    n @ 100.. => {
+                        if let Some(h) = wins.get((n - 100) as usize) {
+                            activate(*h);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    recomposer();
+}
+
+fn menu(hwnd: HWND, i: usize) {
+    let Some((it, ecran)) = with(|d| d.items.get(i).cloned().map(|it| (it, d.ecran.clone()))).flatten() else { return };
+    apercu::fermer();
+    let settings = (9, tr("Réglages du dock…", "Dock settings…").to_string(), false);
+    let mut e: Vec<(u32, String, bool)> = Vec::new();
+    match &it.kind {
+        Kind::App { path, pinned, wins, key, .. } => {
+            e.push((1, tr("Nouvelle fenêtre", "New window").into(), false));
+            if !key.starts_with("uwp:") {
+                e.push((2, if *pinned { tr("Retirer du dock", "Remove from dock") } else { tr("Garder dans le dock", "Keep in dock") }.into(), false));
+            }
+            if !wins.is_empty() {
+                e.push((3, if wins.len() > 1 { tr("Fermer toutes les fenêtres", "Close all windows") } else { tr("Fermer", "Close") }.into(), false));
+            }
+            e.push((0, String::new(), false));
+            e.push(settings);
+            let (path, pinned, wins) = (path.clone(), *pinned, wins.clone());
+            match show_checked(hwnd, &e) {
+                1 => stash::open(&path),
+                2 => {
+                    let p = path.display().to_string();
+                    changer_epingles(&ecran, |v| {
+                        if pinned {
+                            v.retain(|x| !x.eq_ignore_ascii_case(&p));
+                        } else if !v.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                            v.push(p.clone());
+                        }
+                    });
+                }
+                3 => {
+                    for h in wins {
+                        unsafe {
+                            let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+                9 => reglages::open_tab(5),
+                _ => {}
+            }
+        }
+        Kind::Minimized(h) => {
+            let h = *h;
+            e.push((1, tr("Ramener", "Restore").into(), false));
+            e.push((3, tr("Fermer", "Close").into(), false));
+            match show_checked(hwnd, &e) {
+                1 => activate(h),
+                3 => unsafe {
+                    let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+                },
+                _ => {}
+            }
+        }
+        Kind::TrayClock => {
+            e.push((4, tr("Régler la date et l'heure", "Adjust date and time").into(), false));
+            e.push((0, String::new(), false));
+            e.push(settings);
+            match show_checked(hwnd, &e) {
+                4 => extras::open_uri(w!("ms-settings:dateandtime")),
+                9 => reglages::open_tab(5),
+                _ => {}
+            }
+        }
+        _ => {
+            e.push((5, tr("Gestionnaire des tâches", "Task Manager").into(), false));
+            if replacing() {
+                e.push((6, tr("Remettre la barre des tâches de Windows", "Bring back the Windows taskbar").into(), false));
+            }
+            e.push((0, String::new(), false));
+            e.push(settings);
+            match show_checked(hwnd, &e) {
+                5 => {
+                    extras::run("taskmgr.exe");
+                }
+                6 => {
+                    config::update(|c| c.dock_barre = false);
+                    config_changed();
+                }
+                9 => reglages::open_tab(5),
+                _ => {}
+            }
+        }
+    }
+    recomposer();
+}
+
+fn show_checked(hwnd: HWND, entries: &[(u32, String, bool)]) -> u32 {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return 0 };
+        for (id, label, checked) in entries {
+            if *id == 0 {
+                let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            } else {
+                let wl: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                let flags = if *checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+                let _ = AppendMenuW(m, flags, *id as usize, PCWSTR(wl.as_ptr()));
+            }
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None).0 as u32;
+        let _ = DestroyMenu(m);
+        cmd
+    }
+}
+
+fn pt(lp: LPARAM) -> (f32, f32) {
+    ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
+}
+
+/// La souris change d'élément : l'aperçu suit (après une petite attente).
+fn viser(hwnd: HWND, i: Option<usize>) {
+    if with(|d| std::mem::replace(&mut d.vise, i) == i) != Some(false) {
+        return;
+    }
+    unsafe {
+        let _ = KillTimer(hwnd, APERCU);
+        let a_montrer = i.is_some_and(|i| with(|d| d.items.get(i).is_some_and(|it| matches!(&it.kind, Kind::App { wins, .. } if !wins.is_empty()) || matches!(it.kind, Kind::Minimized(_)))) == Some(true));
+        if a_montrer && config::get().dock_apercus {
+            SetTimer(hwnd, APERCU, if apercu::ouvert() { 90 } else { 420 }, None);
+        } else {
+            apercu::fermer_bientot();
+        }
+    }
+}
+
+fn montrer_apercu() {
+    let cible = with(|d| {
+        let i = d.vise?;
+        let wins = match &d.items.get(i)?.kind {
+            Kind::App { wins, .. } => wins.clone(),
+            Kind::Minimized(h) => vec![*h],
+            _ => return None,
+        };
+        d.ancre(i).map(|a| (wins, a))
+    })
+    .flatten();
+    if let Some((wins, (x, y))) = cible {
+        apercu::montrer(&wins, x, y);
+        with(|d| d.draw());
+    }
+}
+
+extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _p = pour(hwnd);
+    unsafe {
+        static SHELLHOOK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        if msg == *SHELLHOOK.get_or_init(|| RegisterWindowMessageW(w!("SHELLHOOK"))) {
+            // 0x8006 : une fenêtre clignote ; 4 et 0x8004 : une fenêtre passe devant.
+            let h = HWND(lp.0 as *mut c_void);
+            match wp.0 {
+                0x8006 if h != GetForegroundWindow() => pastilles::clignote(h, true),
+                4 | 0x8004 => pastilles::clignote(h, false),
+                _ => {}
+            }
+            return LRESULT(0);
+        }
+        match msg {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_TIMER => {
+                if wp.0 == ANIM {
+                    with(|d| d.tick());
+                } else if wp.0 == APERCU {
+                    let _ = KillTimer(hwnd, APERCU);
+                    montrer_apercu();
+                } else {
+                    with(|d| {
+                        let hide = crate::ilot::fullscreen_app(&d.mon);
+                        if hide != d.hidden_fs {
+                            d.hidden_fs = hide;
+                            let _ = ShowWindow(d.hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                        }
+                        if !hide {
+                            let _ = SetWindowPos(d.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        }
+                        // La vraie barre réapparaît parfois (touche Windows...) : on la recache.
+                        trayhost::keep_on_top();
+                        if replacing() {
+                            for b in taskbars() {
+                                if IsWindowVisible(b).as_bool() {
+                                    let _ = ShowWindow(b, SW_HIDE);
+                                }
+                            }
+                        }
+                        let before = (d.items.len(), d.clock.clone());
+                        d.refresh();
+                        if (d.items.len(), d.clock.clone()) != before || d.mouse.is_none() {
+                            d.draw();
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = pt(lp);
+                let i = with(|d| d.item_at(x, y)).flatten();
+                viser(hwnd, i);
+                with(|d| {
+                    if d.mouse.is_none() {
+                        let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    d.mouse = Some(x);
+                    d.left_at = None;
+                    d.start_anim();
+                });
+                LRESULT(0)
+            }
+            0x02A3 /* WM_MOUSELEAVE */ => {
+                viser(hwnd, None);
+                with(|d| {
+                    d.mouse = None;
+                    d.left_at = Some(Instant::now());
+                    d.start_anim();
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = pt(lp);
+                if let Some(i) = with(|d| d.item_at(x, y)).flatten() {
+                    click(hwnd, i);
+                }
+                LRESULT(0)
+            }
+            WM_MBUTTONUP => {
+                let (x, y) = pt(lp);
+                if let Some(Kind::App { path, .. }) = with(|d| d.item_at(x, y).and_then(|i| d.items.get(i).map(|it| it.kind.clone()))).flatten() {
+                    stash::open(&path);
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = pt(lp);
+                let i = with(|d| d.item_at(x, y)).flatten();
+                match i {
+                    Some(i) => menu(hwnd, i),
+                    None => {
+                        let e = vec![(9, tr("Réglages du dock…", "Dock settings…").to_string(), false)];
+                        if show_checked(hwnd, &e) == 9 {
+                            reglages::open_tab(5);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                // Molette sur le haut-parleur : le volume.
+                let mut p = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+                let _ = ScreenToClient(hwnd, &mut p);
+                let on_vol = with(|d| d.item_at(p.x as f32, p.y as f32).and_then(|i| d.items.get(i)).is_some_and(|it| matches!(it.kind, Kind::TrayVol))).unwrap_or(false);
+                if on_vol {
+                    let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                    let (v, _) = media::volume().unwrap_or((0.5, false));
+                    media::set_volume(v + delta * 0.02);
+                    with(|d| {
+                        d.refresh();
+                        d.draw();
+                    });
+                }
+                LRESULT(0)
+            }
+            WM_DROPFILES => {
+                let hdrop = HDROP(wp.0 as *mut c_void);
+                let n = DragQueryFileW(hdrop, u32::MAX, None);
+                let mut paths = Vec::new();
+                for i in 0..n {
+                    let len = DragQueryFileW(hdrop, i, None) as usize;
+                    let mut buf = vec![0u16; len + 1];
+                    DragQueryFileW(hdrop, i, Some(&mut buf));
+                    paths.push(String::from_utf16_lossy(&buf[..len]));
+                }
+                DragFinish(hdrop);
+                let ecran = with(|d| d.ecran.clone()).unwrap_or_default();
+                changer_epingles(&ecran, |v| {
+                    for p in paths {
+                        if !v.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                            v.push(p);
+                        }
+                    }
+                });
+                recomposer();
+                LRESULT(0)
+            }
+            WM_TRAY_CHANGED => {
+                panneau::actualiser();
+                crate::ilot::icones_changees();
+                LRESULT(0)
+            }
+            WM_APPBAR => {
+                // Une appli passe en plein écran : le dock s'efface.
+                if wp.0 as u32 == ABN_FULLSCREENAPP {
+                    with(|d| {
+                        // (Seulement si c'est bien sur l'écran de ce dock.)
+                        let full = lp.0 != 0 && crate::ilot::fullscreen_app(&d.mon);
+                        d.hidden_fs = full;
+                        let _ = ShowWindow(d.hwnd, if full { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                    });
+                } else if wp.0 as u32 == ABN_POSCHANGED {
+                    with(|d| {
+                        d.update_appbar();
+                        d.relayout();
+                    });
+                }
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+                with(|d| {
+                    d.update_appbar();
+                    d.relayout();
+                    d.start_anim();
+                });
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dessine le dock de chaque écran hors écran :
+    /// `FERRISDESK_RENDU=dossier cargo test rendu -- --ignored`
+    #[test]
+    #[ignore]
+    fn rendu_dock() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        pastilles::suivre_corbeille();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        for (n, e) in ecrans::tous().iter().enumerate() {
+            let mut d = Dock::nouveau(HWND::default(), &e.cle);
+            d.relayout();
+            d.refresh();
+            println!("ecran {n} : {}", d.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" | "));
+            // Quelques pastilles d'exemple, pour juger de leur allure.
+            let exemples = [Pastille::Nombre(3), Pastille::Nombre(128), Pastille::Point];
+            for (it, p) in d.items.iter_mut().filter(|i| matches!(i.kind, Kind::App { .. })).zip(exemples) {
+                it.badge = Some(p);
+            }
+            d.draw();
+            crate::render::enregistrer(&d.canvas, &format!("dock{n}"));
+        }
+    }
+}

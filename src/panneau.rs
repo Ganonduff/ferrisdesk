@@ -1,0 +1,626 @@
+//! Panneaux du dock, ouverts juste au-dessus du bouton cliqué :
+//! icônes de notification, volume (avec un mélangeur par appli), réseau, agenda.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::apercu::raccourcir;
+use crate::extras::{self, Controls};
+use crate::i18n::tr;
+use crate::render::{Canvas, Image, Text};
+use crate::trayhost::{self, TrayIcon};
+use crate::{appid, ecrans, media, reglages, stash, widgets, Surface};
+
+type R4 = (f32, f32, f32, f32);
+
+const WM_CONTROLES: u32 = WM_APP + 1;
+const COLS: usize = 6;
+const LUMIERE: usize = 1000;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Genre {
+    Icones,
+    Volume,
+    Reseau,
+    Agenda,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Act {
+    Icone(usize),
+    /// Couper / remettre le son : 0 = général, n = appli n-1.
+    Muet(usize),
+    Wifi,
+    Bluetooth,
+    Sombre,
+    Mois(i32),
+    Lien(u8),
+}
+
+struct Panneau {
+    hwnd: HWND,
+    genre: Genre,
+    s: f32,
+    canvas: Canvas,
+    surface: Surface,
+    text: Text,
+    bold: Text,
+    glyphes: Text,
+    ancre: (i32, i32),
+    pos: (i32, i32),
+    zones: Vec<(R4, Act)>,
+    /// Curseurs : (numéro, piste). 0 = général, n = appli n-1, LUMIERE = luminosité.
+    pistes: Vec<(usize, R4)>,
+    tire: Option<usize>,
+    survol: Option<Act>,
+    icones: Vec<TrayIcon>,
+    general: (f32, bool),
+    applis: Vec<(media::Appli, String, Option<Arc<Image>>)>,
+    controles: Controls,
+    reseau: String,
+    mois: i32,
+}
+
+thread_local! {
+    static P: RefCell<Option<Panneau>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Panneau) -> R) -> Option<R> {
+    P.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+/// Ouvre le panneau au-dessus du point (`ax`, `ay`), ou le ferme s'il est déjà là.
+pub fn basculer(genre: Genre, ax: i32, ay: i32) {
+    let avant = with(|p| (p.genre, p.ancre));
+    fermer();
+    if avant.is_some_and(|(g, a)| g == genre && (a.0 - ax).abs() < 60 && a.1 == ay) {
+        return;
+    }
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(proc_),
+            hInstance: hinst,
+            hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
+            lpszClassName: w!("FerrisdeskPanneau"),
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let Ok(hwnd) = CreateWindowExW(ex, w!("FerrisdeskPanneau"), w!(""), WS_POPUP, ax, ay, 1, 1, HWND::default(), HMENU::default(), hinst, None) else {
+            return;
+        };
+        let hmon = MonitorFromPoint(POINT { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST);
+        let s = ecrans::tous().into_iter().find(|e| e.hmon == hmon).map(|e| e.echelle).unwrap_or(1.0);
+        P.with(|p| *p.borrow_mut() = Some(Panneau::nouveau(hwnd, genre, s, (ax, ay))));
+        if genre == Genre::Reseau {
+            extras::controls_refresh(hwnd, WM_CONTROLES);
+        }
+        actualiser();
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        crate::dock::activate(hwnd);
+        SetTimer(hwnd, 1, 1000, None);
+    }
+}
+
+pub fn fermer() {
+    if let Some(h) = P.with(|p| p.try_borrow_mut().ok().and_then(|mut p| p.take().map(|p| p.hwnd))) {
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+/// Relit ce que montre le panneau ouvert, et le redessine.
+pub fn actualiser() {
+    with(|p| {
+        match p.genre {
+            Genre::Icones => p.icones = trayhost::icons(),
+            Genre::Volume => p.lire_sons(),
+            Genre::Reseau => p.reseau = nom_du_reseau(),
+            Genre::Agenda => {}
+        }
+        p.dessiner();
+    });
+}
+
+/// Nom de la connexion Internet utilisée (Wi-Fi ou câble), vide si hors ligne.
+fn nom_du_reseau() -> String {
+    use windows::Networking::Connectivity::NetworkInformation;
+    NetworkInformation::GetInternetConnectionProfile().and_then(|p| p.ProfileName()).map(|n| n.to_string()).unwrap_or_default()
+}
+
+impl Panneau {
+    fn nouveau(hwnd: HWND, genre: Genre, s: f32, ancre: (i32, i32)) -> Self {
+        Self {
+            hwnd,
+            genre,
+            s,
+            canvas: Canvas::new(1, 1),
+            surface: unsafe { Surface::new(1, 1) },
+            text: Text::new(),
+            bold: Text::with_fonts(&["seguisb.ttf", "segoeui.ttf"]),
+            glyphes: Text::with_fonts(&["SegoeIcons.ttf", "segmdl2.ttf"]),
+            ancre,
+            pos: ancre,
+            zones: Vec::new(),
+            pistes: Vec::new(),
+            tire: None,
+            survol: None,
+            icones: Vec::new(),
+            general: (0.0, false),
+            applis: Vec::new(),
+            controles: extras::controls(),
+            reseau: String::new(),
+            mois: 0,
+        }
+    }
+
+    fn lire_sons(&mut self) {
+        self.general = media::volume().unwrap_or((0.0, false));
+        let avant = std::mem::take(&mut self.applis);
+        self.applis = media::applis()
+            .into_iter()
+            .take(8)
+            .map(|a| match avant.iter().find(|x| x.0.exe == a.exe) {
+                Some(x) => (a, x.1.clone(), x.2.clone()),
+                None if a.exe.is_empty() => (a, tr("Sons du système", "System sounds").into(), None),
+                None => {
+                    let path = PathBuf::from(&a.exe);
+                    let icone = stash::load_item(path.clone()).icon.map(Arc::new);
+                    (a, appid::display_name(&path), icone)
+                }
+            })
+            .collect();
+    }
+
+    fn texte(&mut self, gras: bool, x: f32, y: f32, t: &str, px: f32, op: f32) {
+        let all = |_: i32, _: i32| true;
+        let f = if gras { &mut self.bold } else { &mut self.text };
+        f.draw(&mut self.canvas, x, y, t, px, [240, 240, 245], op, &all);
+    }
+
+    fn glyphe(&mut self, ch: char, cx: f32, cy: f32, px: f32, op: f32) {
+        let g = ch.to_string();
+        let w = self.glyphes.measure(&g, px);
+        let asc = self.glyphes.ascent(px);
+        let all = |_: i32, _: i32| true;
+        self.glyphes.draw(&mut self.canvas, cx - w / 2.0, cy - asc + px / 2.0, &g, px, [240, 240, 245], op, &all);
+    }
+
+    fn curseur(&mut self, n: usize, x: f32, cy: f32, w: f32, v: f32, pale: bool) {
+        let s = self.s;
+        let v = v.clamp(0.0, 1.0);
+        let coul = if pale { [150, 150, 158] } else { reglages::accent() };
+        self.canvas.fill_round_rect(x, cy - 2.5 * s, w, 5.0 * s, 2.5 * s, [255, 255, 255], 0.2);
+        self.canvas.fill_round_rect(x, cy - 2.5 * s, w * v, 5.0 * s, 2.5 * s, coul, 1.0);
+        let r = 7.0 * s;
+        self.canvas.fill_round_rect(x + w * v - r, cy - r, r * 2.0, r * 2.0, r, [255, 255, 255], 1.0);
+        self.pistes.push((n, (x, cy - 14.0 * s, w, 28.0 * s)));
+    }
+
+    /// Ligne cliquable (lien) en bas d'un panneau.
+    fn lien(&mut self, n: u8, y: f32, w: f32, t: &str) {
+        let s = self.s;
+        let r = (10.0 * s, y, w - 20.0 * s, 30.0 * s);
+        let op = if self.survol == Some(Act::Lien(n)) { 0.16 } else { 0.07 };
+        self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 8.0 * s, [255, 255, 255], op);
+        let tw = self.text.measure(t, 12.0 * s);
+        self.texte(false, r.0 + (r.2 - tw) / 2.0, y + 7.0 * s, t, 12.0 * s, 0.92);
+        self.zones.push((r, Act::Lien(n)));
+    }
+
+    fn dessiner(&mut self) {
+        let s = self.s;
+        let (w, h) = match self.genre {
+            Genre::Icones => {
+                let n = self.icones.len();
+                let (c, l) = (n.clamp(1, COLS) as f32, n.div_ceil(COLS).max(1) as f32);
+                ((c * 40.0 + 20.0).max(190.0), l * 40.0 + 46.0)
+            }
+            Genre::Volume => (330.0, 124.0 + if self.applis.is_empty() { 0.0 } else { 34.0 + self.applis.len() as f32 * 44.0 }),
+            Genre::Reseau => (330.0, if self.controles.brightness.is_some() { 212.0 } else { 172.0 }),
+            Genre::Agenda => (320.0, 452.0),
+        };
+        let (w, h) = ((w * s) as i32, (h * s) as i32);
+        if self.canvas.w != w || self.canvas.h != h {
+            self.canvas = Canvas::new(w, h);
+            self.surface = unsafe { Surface::new(w, h) };
+        }
+        let (wf, hf) = (w as f32, h as f32);
+        self.canvas.px.fill(0);
+        self.canvas.fill_round_rect(0.0, 0.0, wf, hf, 13.0 * s, [255, 255, 255], 0.16);
+        self.canvas.fill_round_rect(1.0, 1.0, wf - 2.0, hf - 2.0, 12.0 * s, [26, 26, 32], 0.97);
+        self.zones.clear();
+        self.pistes.clear();
+        match self.genre {
+            Genre::Icones => self.page_icones(wf, hf),
+            Genre::Volume => self.page_volume(wf, hf),
+            Genre::Reseau => self.page_reseau(wf, hf),
+            Genre::Agenda => self.page_agenda(wf, hf),
+        }
+        // Au-dessus du bouton, sans dépasser de son écran.
+        unsafe {
+            let hmon = MonitorFromPoint(POINT { x: self.ancre.0, y: self.ancre.1 }, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(hmon, &mut mi);
+            let m = mi.rcMonitor;
+            self.pos = ((self.ancre.0 - w / 2).min(m.right - w - 8).max(m.left + 8), (self.ancre.1 - h - (10.0 * s) as i32).max(m.top + 8));
+        }
+        self.presenter();
+    }
+
+    fn page_icones(&mut self, wf: f32, hf: f32) {
+        let s = self.s;
+        let cell = 40.0 * s;
+        let n = self.icones.len();
+        let gx = (wf - n.clamp(1, COLS) as f32 * cell) / 2.0;
+        let all = |_: i32, _: i32| true;
+        for i in 0..n {
+            let (x, y) = (gx + (i % COLS) as f32 * cell, 10.0 * s + (i / COLS) as f32 * cell);
+            if self.survol == Some(Act::Icone(i)) {
+                self.canvas.fill_round_rect(x + 2.0 * s, y + 2.0 * s, cell - 4.0 * s, cell - 4.0 * s, 7.0 * s, [255, 255, 255], 0.14);
+            }
+            if let Some(img) = &self.icones[i].icon {
+                let t = 22.0 * s;
+                self.canvas.draw_image(img, (x + (cell - t) / 2.0) as i32, (y + (cell - t) / 2.0) as i32, t as i32, 1.0, &all);
+            }
+            self.zones.push(((x, y, cell, cell), Act::Icone(i)));
+        }
+        let ligne = match self.survol {
+            Some(Act::Icone(i)) if i < n => self.icones[i].tip.lines().next().unwrap_or("").to_string(),
+            _ if n == 0 => tr("Aucune icône pour l'instant.", "No icons yet.").into(),
+            _ => tr("Clic : ouvrir · clic droit : menu", "Click: open · right-click: menu").into(),
+        };
+        let fs = 11.5 * s;
+        let l = raccourcir(&mut self.text, &ligne, fs, wf - 20.0 * s);
+        let tw = self.text.measure(&l, fs);
+        self.texte(false, (wf - tw) / 2.0, hf - 25.0 * s, &l, fs, 0.8);
+    }
+
+    /// Une ligne du mélangeur : bouton muet, curseur, pourcentage.
+    fn ligne_son(&mut self, n: usize, cy: f32, wf: f32, v: f32, muet: bool) {
+        let s = self.s;
+        let r = (10.0 * s, cy - 15.0 * s, 30.0 * s, 30.0 * s);
+        if self.survol == Some(Act::Muet(n)) {
+            self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 7.0 * s, [255, 255, 255], 0.14);
+        }
+        self.zones.push((r, Act::Muet(n)));
+        self.curseur(n, 52.0 * s, cy, wf - 112.0 * s, v, muet);
+        let t = format!("{:.0}", v * 100.0);
+        let tw = self.text.measure(&t, 12.0 * s);
+        self.texte(false, wf - 16.0 * s - tw, cy - 8.0 * s, &t, 12.0 * s, 0.85);
+    }
+
+    fn page_volume(&mut self, wf: f32, hf: f32) {
+        let s = self.s;
+        let (v, muet) = self.general;
+        self.texte(true, 16.0 * s, 12.0 * s, "Volume", 13.0 * s, 1.0);
+        let cy = 52.0 * s;
+        self.ligne_son(0, cy, wf, v, muet);
+        self.glyphe(if muet { '\u{E74F}' } else { '\u{E767}' }, 25.0 * s, cy, 16.0 * s, 1.0);
+        let mut y = 78.0 * s;
+        if !self.applis.is_empty() {
+            self.canvas.fill_round_rect(14.0 * s, y, wf - 28.0 * s, 1.0, 0.0, [255, 255, 255], 0.14);
+            self.texte(false, 16.0 * s, y + 8.0 * s, tr("Par appli", "Per app"), 11.5 * s, 0.6);
+            y += 30.0 * s;
+        }
+        let all = |_: i32, _: i32| true;
+        for (i, (a, nom, icone)) in self.applis.clone().iter().enumerate() {
+            let cy = y + 29.0 * s;
+            let n = raccourcir(&mut self.text, nom, 11.5 * s, wf - 112.0 * s);
+            self.texte(false, 52.0 * s, y, &n, 11.5 * s, 0.75);
+            self.ligne_son(i + 1, cy, wf, a.volume, a.muet);
+            let op = if a.muet { 0.4 } else { 1.0 };
+            match icone {
+                Some(img) => self.canvas.draw_image(img, (14.0 * s) as i32, (cy - 11.0 * s) as i32, (22.0 * s) as i32, op, &all),
+                None => self.glyphe('\u{E770}', 25.0 * s, cy, 16.0 * s, op),
+            }
+            y += 44.0 * s;
+        }
+        self.lien(1, hf - 38.0 * s, wf, tr("Paramètres du son", "Sound settings"));
+    }
+
+    fn page_reseau(&mut self, wf: f32, hf: f32) {
+        let s = self.s;
+        let en_ligne = !self.reseau.is_empty();
+        let titre = if en_ligne { self.reseau.clone() } else { tr("Hors ligne", "Offline").to_string() };
+        let t = raccourcir(&mut self.bold, &titre, 13.0 * s, wf - 32.0 * s);
+        self.texte(true, 16.0 * s, 12.0 * s, &t, 13.0 * s, 1.0);
+        let sous = if en_ligne { tr("Connecté à Internet", "Connected to the Internet") } else { tr("Pas d'accès à Internet", "No Internet access") };
+        self.texte(false, 16.0 * s, 31.0 * s, sous, 11.5 * s, 0.6);
+        let c = self.controles;
+        let tuiles = [
+            (Act::Wifi, '\u{E701}', "Wi-Fi", c.wifi),
+            (Act::Bluetooth, '\u{E702}', "Bluetooth", c.bluetooth),
+            (Act::Sombre, '\u{E708}', tr("Sombre", "Dark"), Some(extras::dark_mode())),
+        ];
+        let tw = (wf - 36.0 * s) / 3.0;
+        for (i, (act, ic, nom, etat)) in tuiles.into_iter().enumerate() {
+            let r = (10.0 * s + i as f32 * (tw + 8.0 * s), 56.0 * s, tw, 62.0 * s);
+            // Absent de ce PC (pas de Wi-Fi...) : pâle, et non cliquable.
+            let op = if etat.is_none() { 0.35 } else { 1.0 };
+            if etat == Some(true) {
+                self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 10.0 * s, reglages::accent(), 0.95);
+            } else {
+                self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 10.0 * s, [255, 255, 255], if self.survol == Some(act) { 0.18 } else { 0.09 });
+            }
+            self.glyphe(ic, r.0 + tw / 2.0, r.1 + 22.0 * s, 18.0 * s, op);
+            let lw = self.text.measure(nom, 11.5 * s);
+            self.texte(false, r.0 + (tw - lw) / 2.0, r.1 + 38.0 * s, nom, 11.5 * s, op);
+            if etat.is_some() {
+                self.zones.push((r, act));
+            }
+        }
+        if let Some(b) = c.brightness {
+            let cy = 146.0 * s;
+            self.glyphe('\u{E706}', 25.0 * s, cy, 16.0 * s, 0.95);
+            self.curseur(LUMIERE, 52.0 * s, cy, wf - 72.0 * s, b as f32 / 100.0, false);
+        }
+        self.lien(2, hf - 38.0 * s, wf, tr("Réseau et Internet", "Network and Internet"));
+    }
+
+    fn page_agenda(&mut self, wf: f32, hf: f32) {
+        let s = self.s;
+        let t = unsafe { GetLocalTime() };
+        self.texte(true, 14.0 * s, 8.0 * s, &format!("{:02}:{:02}", t.wHour, t.wMinute), 30.0 * s, 1.0);
+        let haut = 52.0 * s;
+        let mut c = Canvas::new(wf as i32, (hf - haut - 44.0 * s) as i32);
+        let survol = match self.survol {
+            Some(Act::Mois(m)) => Some(m),
+            _ => None,
+        };
+        let zones = widgets::dessiner_calendrier(&mut c, &mut self.text, &mut self.bold, &mut self.glyphes, s, self.mois, survol);
+        for y in 0..c.h {
+            for x in 0..c.w {
+                self.canvas.blend_premul(x, y + haut as i32, c.px[(y * c.w + x) as usize], 1.0);
+            }
+        }
+        self.zones.extend(zones.into_iter().map(|(r, m)| ((r.0, r.1 + haut, r.2, r.3), Act::Mois(m))));
+        self.lien(3, hf - 38.0 * s, wf, tr("Notifications de Windows", "Windows notifications"));
+    }
+
+    fn presenter(&mut self) {
+        let (w, h) = (self.canvas.w, self.canvas.h);
+        unsafe {
+            if self.surface.bits.is_null() {
+                return;
+            }
+            std::ptr::copy_nonoverlapping(self.canvas.px.as_ptr(), self.surface.bits, (w * h) as usize);
+            let screen = GetDC(HWND::default());
+            let dst = POINT { x: self.pos.0, y: self.pos.1 };
+            let src = POINT { x: 0, y: 0 };
+            let sz = SIZE { cx: w, cy: h };
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let _ = UpdateLayeredWindow(self.hwnd, screen, Some(&dst), Some(&sz), self.surface.dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+            ReleaseDC(HWND::default(), screen);
+        }
+    }
+
+    fn sous(&self, x: f32, y: f32) -> Option<(Act, R4)> {
+        self.zones.iter().find(|(r, _)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3).map(|(r, a)| (*a, *r))
+    }
+
+    fn piste_sous(&self, x: f32, y: f32) -> Option<usize> {
+        let m = 9.0 * self.s;
+        self.pistes.iter().find(|(_, r)| x >= r.0 - m && x < r.0 + r.2 + m && y >= r.1 && y < r.1 + r.3).map(|p| p.0)
+    }
+
+    fn valeur(&self, n: usize) -> f32 {
+        match n {
+            0 => self.general.0,
+            LUMIERE => self.controles.brightness.unwrap_or(0) as f32 / 100.0,
+            n => self.applis.get(n - 1).map(|a| a.0.volume).unwrap_or(0.0),
+        }
+    }
+
+    fn regler(&mut self, n: usize, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        match n {
+            0 => {
+                media::set_volume(v);
+                self.general = (v, false);
+            }
+            LUMIERE => {
+                let b = (v * 100.0).round() as u32;
+                self.controles.brightness = Some(b);
+                extras::brightness_set(b);
+            }
+            n => {
+                if let Some(a) = self.applis.get_mut(n - 1) {
+                    media::regler_appli(&a.0.exe, Some(v), false);
+                    (a.0.volume, a.0.muet) = (v, false);
+                }
+            }
+        }
+        self.dessiner();
+    }
+
+    fn tirer(&mut self, n: usize, x: f32) {
+        if let Some(r) = self.pistes.iter().find(|p| p.0 == n).map(|p| p.1) {
+            self.regler(n, (x - r.0) / r.2);
+        }
+    }
+}
+
+fn agir(a: Act) {
+    match a {
+        Act::Icone(_) => {}
+        Act::Muet(n) => {
+            with(|p| {
+                if n == 0 {
+                    media::toggle_mute();
+                } else if let Some(a) = p.applis.get(n - 1) {
+                    media::regler_appli(&a.0.exe, None, !a.0.muet);
+                }
+            });
+            actualiser();
+        }
+        Act::Wifi | Act::Bluetooth => {
+            if let Some(h) = with(|p| p.hwnd) {
+                extras::toggle_radio(a == Act::Wifi, h, WM_CONTROLES);
+            }
+        }
+        Act::Sombre => {
+            extras::toggle_dark_mode();
+            actualiser();
+        }
+        Act::Mois(m) => {
+            with(|p| {
+                p.mois = if m == 0 { 0 } else { p.mois + m };
+                p.dessiner();
+            });
+        }
+        Act::Lien(n) => {
+            fermer();
+            match n {
+                1 => extras::open_uri(w!("ms-settings:sound")),
+                2 => extras::open_uri(w!("ms-settings:network")),
+                _ => extras::keys(&[0x5B, b'N' as u16]), // Win + N
+            }
+        }
+    }
+}
+
+fn point(lp: LPARAM) -> (f32, f32) {
+    ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
+}
+
+extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+                // Clic ailleurs : le panneau se ferme (après le message en cours).
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                if with(|p| p.hwnd) == Some(hwnd) {
+                    fermer();
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if with(|p| p.tire.is_none()) == Some(true) {
+                    actualiser();
+                }
+                LRESULT(0)
+            }
+            WM_CONTROLES => {
+                with(|p| {
+                    p.controles = extras::controls();
+                    p.dessiner();
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = point(lp);
+                with(|p| {
+                    if let Some(n) = p.tire {
+                        p.tirer(n, x);
+                        return;
+                    }
+                    let v = p.sous(x, y).map(|z| z.0);
+                    if v != p.survol {
+                        p.survol = v;
+                        p.dessiner();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if with(|p| p.piste_sous(point(lp).0, point(lp).1).is_some()) == Some(true) => {
+                let (x, y) = point(lp);
+                SetCapture(hwnd);
+                with(|p| {
+                    p.tire = p.piste_sous(x, y);
+                    if let Some(n) = p.tire {
+                        p.tirer(n, x);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_LBUTTONDBLCLK => {
+                if with(|p| p.tire.take().is_some()) == Some(true) {
+                    let _ = ReleaseCapture();
+                    return LRESULT(0);
+                }
+                let (x, y) = point(lp);
+                match with(|p| p.sous(x, y)).flatten() {
+                    Some((Act::Icone(i), r)) => {
+                        let cible = with(|p| p.icones.get(i).cloned().map(|ic| (ic, p.pos.0 + (r.0 + r.2 / 2.0) as i32, p.pos.1 + (r.1 + r.3 / 2.0) as i32))).flatten();
+                        if let Some((ic, sx, sy)) = cible {
+                            let droit = msg == WM_RBUTTONUP;
+                            trayhost::click(&ic, droit, msg == WM_LBUTTONDBLCLK, sx, sy);
+                            if !droit {
+                                fermer();
+                            }
+                        }
+                    }
+                    Some((a, _)) if msg == WM_LBUTTONUP => agir(a),
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let mut p = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+                let _ = ScreenToClient(hwnd, &mut p);
+                let cran = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                with(|q| match q.genre {
+                    Genre::Agenda => {
+                        q.mois -= cran.signum() as i32;
+                        q.dessiner();
+                    }
+                    Genre::Volume | Genre::Reseau => {
+                        // Sur un curseur : celui-là ; ailleurs dans le panneau du volume : le général.
+                        let n = q.piste_sous(p.x as f32, p.y as f32).or((q.genre == Genre::Volume).then_some(0));
+                        if let Some(n) = n {
+                            let v = q.valeur(n) + cran * 0.02;
+                            q.regler(n, v);
+                        }
+                    }
+                    Genre::Icones => {}
+                });
+                LRESULT(0)
+            }
+            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+                fermer();
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dessine chaque panneau hors écran (voir dock.rs, `rendu_dock`).
+    #[test]
+    #[ignore]
+    fn rendu_panneaux() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        extras::controls_refresh(HWND::default(), 0);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        for (nom, genre) in [("volume", Genre::Volume), ("reseau", Genre::Reseau), ("agenda", Genre::Agenda)] {
+            let mut p = Panneau::nouveau(HWND::default(), genre, 1.0, (400, 900));
+            p.lire_sons();
+            p.reseau = nom_du_reseau();
+            p.dessiner();
+            crate::render::enregistrer(&p.canvas, nom);
+        }
+    }
+}

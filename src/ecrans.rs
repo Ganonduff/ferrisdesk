@@ -1,0 +1,90 @@
+//! Les écrans branchés, avec un identifiant qui ne change pas quand on les
+//! débranche et rebranche (pour retrouver les réglages propres à chacun).
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, IsIconic, WINDOWPLACEMENT};
+
+#[derive(Clone)]
+pub struct Ecran {
+    pub cle: String,
+    pub hmon: HMONITOR,
+    pub principal: bool,
+    pub rect: RECT,
+    pub travail: RECT,
+    pub echelle: f32,
+}
+
+fn lire(hmon: HMONITOR) -> Option<Ecran> {
+    unsafe {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(hmon, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+            return None;
+        }
+        // Identifiant matériel de l'écran ; à défaut, le nom de la sortie (\\.\DISPLAY1).
+        let mut dd = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
+        let texte = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]);
+        let mut cle = String::new();
+        if EnumDisplayDevicesW(PCWSTR(mi.szDevice.as_ptr()), 0, &mut dd, EDD_GET_DEVICE_INTERFACE_NAME).as_bool() {
+            cle = texte(&dd.DeviceID);
+        }
+        if cle.is_empty() {
+            cle = texte(&mi.szDevice);
+        }
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        Some(Ecran {
+            cle,
+            hmon,
+            principal: mi.monitorInfo.dwFlags & 1 != 0,
+            rect: mi.monitorInfo.rcMonitor,
+            travail: mi.monitorInfo.rcWork,
+            echelle: dx as f32 / 96.0,
+        })
+    }
+}
+
+/// Tous les écrans, le principal en premier.
+pub fn tous() -> Vec<Ecran> {
+    unsafe extern "system" fn each(h: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        (*(lp.0 as *mut Vec<HMONITOR>)).push(h);
+        TRUE
+    }
+    let mut mons: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(HDC::default(), None, Some(each), LPARAM(&mut mons as *mut _ as isize));
+    }
+    let mut v: Vec<Ecran> = mons.into_iter().filter_map(lire).collect();
+    v.sort_by_key(|e| !e.principal);
+    v
+}
+
+/// Tous les écrans, ou seulement le principal.
+pub fn choisis(tout: bool) -> Vec<Ecran> {
+    let mut v = tous();
+    if !tout {
+        v.truncate(1);
+    }
+    v
+}
+
+pub fn par_cle(cle: &str) -> Option<Ecran> {
+    tous().into_iter().find(|e| e.cle == cle)
+}
+
+/// L'écran d'une fenêtre (pour une fenêtre réduite : celui où elle reviendra).
+pub fn de_fenetre(h: HWND) -> HMONITOR {
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(h, &mut wp).is_ok() {
+                return MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+            }
+        }
+        MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+    }
+}

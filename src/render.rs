@@ -1,0 +1,367 @@
+//! Rendu logiciel dans un tampon BGRA prémultiplié, envoyé ensuite à
+//! UpdateLayeredWindow. Les pixels à alpha 0 laissent passer les clics.
+
+use std::collections::HashMap;
+use std::f32::consts::FRAC_1_SQRT_2;
+
+pub struct Canvas {
+    pub w: i32,
+    pub h: i32,
+    pub px: Vec<u32>,
+}
+
+/// Image BGRA prémultipliée (icônes de fichiers).
+pub struct Image {
+    pub w: i32,
+    pub h: i32,
+    pub px: Vec<u32>,
+}
+
+#[inline]
+fn pack(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let c = |v: f32| v.clamp(0.0, 255.0) as u32;
+    (c(a * 255.0) << 24) | (c(r) << 16) | (c(g) << 8) | c(b)
+}
+
+impl Canvas {
+    pub fn new(w: i32, h: i32) -> Self {
+        Self { w, h, px: vec![0; (w * h) as usize] }
+    }
+
+    /// Mélange (source over) d'une couleur non prémultipliée avec une opacité.
+    #[inline]
+    pub fn blend(&mut self, x: i32, y: i32, rgb: [u8; 3], a: f32) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h || a <= 0.0 {
+            return;
+        }
+        let a = a.min(1.0);
+        let i = (y * self.w + x) as usize;
+        let d = self.px[i];
+        let inv = 1.0 - a;
+        let da = ((d >> 24) & 255) as f32;
+        let dr = ((d >> 16) & 255) as f32;
+        let dg = ((d >> 8) & 255) as f32;
+        let db = (d & 255) as f32;
+        self.px[i] = pack(
+            rgb[0] as f32 * a + dr * inv,
+            rgb[1] as f32 * a + dg * inv,
+            rgb[2] as f32 * a + db * inv,
+            a + da / 255.0 * inv,
+        );
+    }
+
+    /// Mélange d'un pixel déjà prémultiplié, avec une opacité globale.
+    #[inline]
+    pub fn blend_premul(&mut self, x: i32, y: i32, s: u32, op: f32) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let sa = ((s >> 24) & 255) as f32 * op;
+        if sa <= 0.0 {
+            return;
+        }
+        let i = (y * self.w + x) as usize;
+        let d = self.px[i];
+        let inv = 1.0 - sa / 255.0;
+        let ch = |sh: u32| ((s >> sh) & 255) as f32 * op + ((d >> sh) & 255) as f32 * inv;
+        let a = sa + ((d >> 24) & 255) as f32 * inv;
+        self.px[i] = (a.clamp(0.0, 255.0) as u32) << 24
+            | (ch(16).clamp(0.0, 255.0) as u32) << 16
+            | (ch(8).clamp(0.0, 255.0) as u32) << 8
+            | ch(0).clamp(0.0, 255.0) as u32;
+    }
+
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: [u8; 3], a: f32, clip: &dyn Fn(i32, i32) -> bool) {
+        for yy in y.max(0)..(y + h).min(self.h) {
+            for xx in x.max(0)..(x + w).min(self.w) {
+                if clip(xx, yy) {
+                    self.blend(xx, yy, rgb, a);
+                }
+            }
+        }
+    }
+
+    /// Rectangle aux coins arrondis, antialiasé.
+    pub fn fill_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, rgb: [u8; 3], a: f32) {
+        let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+        for yy in (y.floor() as i32).max(0)..((y + h).ceil() as i32).min(self.h) {
+            for xx in (x.floor() as i32).max(0)..((x + w).ceil() as i32).min(self.w) {
+                let (px, py) = (xx as f32 + 0.5, yy as f32 + 0.5);
+                let cov_x = (px - x + 0.5).min(x + w - px + 0.5).clamp(0.0, 1.0);
+                let cov_y = (py - y + 0.5).min(y + h - py + 0.5).clamp(0.0, 1.0);
+                let mut cov = cov_x.min(cov_y);
+                if r >= 0.5 {
+                    let cx = px.max(x + r).min(x + w - r); // (pas clamp : bornes parfois inversées d'un cheveu)
+                    let cy = py.max(y + r).min(y + h - r);
+                    let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+                    cov = cov.min((r - dist + 0.5).clamp(0.0, 1.0));
+                }
+                if cov > 0.0 {
+                    self.blend(xx, yy, rgb, a * cov);
+                }
+            }
+        }
+    }
+
+    /// Trait antialiasé d'épaisseur `w`, aux bouts arrondis.
+    pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, rgb: [u8; 3], a: f32) {
+        let r = w / 2.0;
+        let (minx, maxx) = (x0.min(x1) - r - 1.0, x0.max(x1) + r + 1.0);
+        let (miny, maxy) = (y0.min(y1) - r - 1.0, y0.max(y1) + r + 1.0);
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len2 = (dx * dx + dy * dy).max(1e-6);
+        for yy in (miny.floor() as i32).max(0)..(maxy.ceil() as i32).min(self.h) {
+            for xx in (minx.floor() as i32).max(0)..(maxx.ceil() as i32).min(self.w) {
+                let (px, py) = (xx as f32 + 0.5, yy as f32 + 0.5);
+                let t = (((px - x0) * dx + (py - y0) * dy) / len2).clamp(0.0, 1.0);
+                let (qx, qy) = (x0 + t * dx, y0 + t * dy);
+                let d = ((px - qx).powi(2) + (py - qy).powi(2)).sqrt();
+                let cov = (r - d + 0.5).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend(xx, yy, rgb, a * cov);
+                }
+            }
+        }
+    }
+
+    /// Dessine une image en la redimensionnant (bilinéaire) vers `size` × `size`.
+    pub fn draw_image(&mut self, img: &Image, x: i32, y: i32, size: i32, op: f32, clip: &dyn Fn(i32, i32) -> bool) {
+        if img.w == 0 || img.h == 0 || size <= 0 {
+            return;
+        }
+        let sx = img.w as f32 / size as f32;
+        let sy = img.h as f32 / size as f32;
+        for j in 0..size {
+            for i in 0..size {
+                let (px, py) = (x + i, y + j);
+                if !clip(px, py) {
+                    continue;
+                }
+                let fx = ((i as f32 + 0.5) * sx - 0.5).max(0.0);
+                let fy = ((j as f32 + 0.5) * sy - 0.5).max(0.0);
+                let x0 = (fx as i32).min(img.w - 1);
+                let y0 = (fy as i32).min(img.h - 1);
+                let x1 = (x0 + 1).min(img.w - 1);
+                let y1 = (y0 + 1).min(img.h - 1);
+                let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+                let p = |xx: i32, yy: i32| img.px[(yy * img.w + xx) as usize];
+                let mix = |sh: u32| {
+                    let c = |v: u32| ((v >> sh) & 255) as f32;
+                    let top = c(p(x0, y0)) * (1.0 - tx) + c(p(x1, y0)) * tx;
+                    let bot = c(p(x0, y1)) * (1.0 - tx) + c(p(x1, y1)) * tx;
+                    (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u32
+                };
+                let s = mix(24) << 24 | mix(16) << 16 | mix(8) << 8 | mix(0);
+                self.blend_premul(px, py, s, op);
+            }
+        }
+    }
+}
+
+/// Paramètres du pli. Coordonnées « coin » : u = distance au bord droit,
+/// v = distance au bord haut. La ligne de pli est u + v = d.
+/// - u + v < d          → zone révélée (la réserve, sombre)
+/// - u ≤ d, v ≤ d, sinon → le rabat (dos de la page)
+/// - au-delà             → ombre portée puis transparent
+///
+/// Le calcul se fait toujours pour le coin haut-droit ; `flip_x` / `flip_y`
+/// retournent ensuite le résultat pour les autres coins.
+pub fn draw_fold(c: &mut Canvas, d: f32, scale: f32, capture: Option<&[u8]>, flip_x: bool, flip_y: bool, reserve: [f32; 3]) {
+    c.px.fill(0);
+    let w = c.w;
+    let h = c.h;
+    let fx = |x: i32| if flip_x { w - 1 - x } else { x };
+    let fy = |y: i32| if flip_y { h - 1 - y } else { y };
+    let shadow = 16.0 * scale;
+    let lim = (d + shadow * 2.0).ceil() as i32;
+    let paper = [236.0f32, 232.0, 224.0];
+
+    for y in 0..lim.min(c.h) {
+        let v = y as f32 + 0.5;
+        for x in (w - lim).max(0)..w {
+            let u = (w - 1 - x) as f32 + 0.5;
+            let s = u + v;
+            let i = (fy(y) * w + fx(x)) as usize;
+
+            if s < d {
+                // Réserve : fond sombre avec ombre intérieure le long du pli.
+                let depth = (d - s) * FRAC_1_SQRT_2;
+                let shade = 1.0 - 0.6 * (-depth / (12.0 * scale)).exp();
+                let glow = 1.0 + 0.10 * (1.0 - (u + v) / d.max(1.0));
+                let k = shade * glow;
+                c.px[i] = pack(reserve[0] * k, reserve[1] * k, reserve[2] * k, 1.0);
+            } else if u <= d + 0.5 && v <= d + 0.5 {
+                // Rabat : on lit le pixel symétrique par rapport au pli.
+                let cov = (d - u + 0.5).clamp(0.0, 1.0) * (d - v + 0.5).clamp(0.0, 1.0);
+                let su = d - v;
+                let sv = d - u;
+                let t = ((s - d) / d.max(1.0)).clamp(0.0, 1.0); // 0 au pli, 1 à la pointe
+
+                let base = match capture {
+                    Some(px) => {
+                        let sx = (w - 1 - su as i32).clamp(0, w - 1);
+                        let sy = (sv as i32).clamp(0, c.h - 1);
+                        let k = ((fy(sy) * w + fx(sx)) * 4) as usize;
+                        [px[k + 2] as f32, px[k + 1] as f32, px[k] as f32]
+                    }
+                    None => paper,
+                };
+
+                // Éclat près du pli + léger assombrissement vers la pointe :
+                // donne l'impression d'une feuille qui se courbe.
+                let sheen = 0.32 * (-((s - d) / (0.16 * d.max(1.0))).powi(2)).exp();
+                let dark = if capture.is_some() { 0.78 + 0.22 * (1.0 - t) } else { 0.90 + 0.10 * (1.0 - t) };
+                let mut col = [0.0f32; 3];
+                for k in 0..3 {
+                    col[k] = base[k] * dark * (1.0 - sheen) + 255.0 * sheen;
+                }
+                // Liseré sur les bords extérieurs pour bien détacher le rabat.
+                let edge = (d - u).min(d - v);
+                if edge < 1.5 * scale {
+                    for k in &mut col {
+                        *k *= 0.82;
+                    }
+                }
+
+                // Ombre sous le rabat aux bords antialiasés.
+                let ex = (u - d).max(0.0);
+                let ey = (v - d).max(0.0);
+                let sh = 0.34 * (-(ex * ex + ey * ey).sqrt() / (5.0 * scale)).exp() * (1.0 - cov);
+                c.px[i] = pack(col[0] * cov, col[1] * cov, col[2] * cov, cov + sh);
+            } else {
+                // Ombre portée par le rabat sur le bureau.
+                let ex = (u - d).max(0.0);
+                let ey = (v - d).max(0.0);
+                let dist = (ex * ex + ey * ey).sqrt();
+                let a = 0.34 * (-dist / (5.0 * scale)).exp();
+                if a * 255.0 >= 1.0 {
+                    c.px[i] = pack(0.0, 0.0, 0.0, a);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Texte (police système chargée avec fontdue)
+
+pub struct Text {
+    font: Option<fontdue::Font>,
+    cache: HashMap<(char, u32), (fontdue::Metrics, Vec<u8>)>,
+}
+
+impl Text {
+    pub fn new() -> Self {
+        Self::with_fonts(&["segoeui.ttf", "arial.ttf"])
+    }
+
+    /// Police système au choix (la première trouvée), ex. Segoe UI Semibold.
+    pub fn with_fonts(files: &[&str]) -> Self {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        let font = files.iter().find_map(|f| {
+            let bytes = std::fs::read(format!("{windir}\\Fonts\\{f}")).ok()?;
+            fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()
+        });
+        Self { font, cache: HashMap::new() }
+    }
+
+    fn glyph(&mut self, ch: char, px: f32) -> Option<&(fontdue::Metrics, Vec<u8>)> {
+        let font = self.font.as_ref()?;
+        let key = (ch, (px * 10.0) as u32);
+        Some(self.cache.entry(key).or_insert_with(|| font.rasterize(ch, px)))
+    }
+
+    /// Hauteur au-dessus de la ligne de base, pour cette taille.
+    pub fn ascent(&self, px: f32) -> f32 {
+        self.font.as_ref().and_then(|f| f.horizontal_line_metrics(px)).map(|m| m.ascent).unwrap_or(px * 0.8)
+    }
+
+    pub fn measure(&mut self, s: &str, px: f32) -> f32 {
+        s.chars().filter_map(|ch| self.glyph(ch, px).map(|g| g.0.advance_width)).sum()
+    }
+
+    /// Dessine `s` avec le haut du texte en `y`.
+    pub fn draw(&mut self, c: &mut Canvas, x: f32, y: f32, s: &str, px: f32, rgb: [u8; 3], op: f32, clip: &dyn Fn(i32, i32) -> bool) {
+        let ascent = self
+            .font
+            .as_ref()
+            .and_then(|f| f.horizontal_line_metrics(px))
+            .map(|m| m.ascent)
+            .unwrap_or(px * 0.8);
+        let baseline = y + ascent;
+        let mut pen = x;
+        for ch in s.chars() {
+            let Some((m, bmp)) = self.glyph(ch, px) else { continue };
+            let gx = (pen + m.xmin as f32).round() as i32;
+            let gy = (baseline - m.height as f32 - m.ymin as f32).round() as i32;
+            for j in 0..m.height {
+                for i in 0..m.width {
+                    let cov = bmp[j * m.width + i] as f32 / 255.0;
+                    let (px_, py_) = (gx + i as i32, gy + j as i32);
+                    if cov > 0.0 && clip(px_, py_) {
+                        c.blend(px_, py_, rgb, cov * op);
+                    }
+                }
+            }
+            pen += m.advance_width;
+        }
+    }
+
+    /// Coupe un nom sur deux lignes au maximum, avec « … » si ça déborde.
+    pub fn wrap2(&mut self, s: &str, px: f32, max_w: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut rest: Vec<char> = s.chars().collect();
+        for line_no in 0..2 {
+            if rest.is_empty() {
+                break;
+            }
+            let mut n = 0;
+            let mut wsum = 0.0;
+            while n < rest.len() {
+                let cw = self.measure(&rest[n].to_string(), px);
+                if wsum + cw > max_w && n > 0 {
+                    break;
+                }
+                wsum += cw;
+                n += 1;
+            }
+            // Couper de préférence après une espace ou un séparateur.
+            if n < rest.len() && line_no == 0 {
+                if let Some(p) = rest[..n].iter().rposition(|c| matches!(c, ' ' | '-' | '_' | '.')) {
+                    if p > 0 {
+                        n = p + 1;
+                    }
+                }
+            }
+            let mut line: String = rest[..n].iter().collect();
+            rest.drain(..n);
+            if line_no == 1 && !rest.is_empty() {
+                while !line.is_empty() && self.measure(&format!("{line}…"), px) > max_w {
+                    line.pop();
+                }
+                line.push('…');
+            }
+            lines.push(line.trim().to_string());
+        }
+        lines
+    }
+}
+
+/// Enregistre une toile en image brute (largeur, hauteur, pixels), sur fond bleu
+/// nuit : sert aux tests de rendu, quand on ne peut pas regarder l'écran.
+#[cfg(test)]
+pub fn enregistrer(c: &Canvas, nom: &str) {
+    let dossier = std::env::var("FERRISDESK_RENDU").unwrap_or_else(|_| std::env::temp_dir().display().to_string());
+    let mut fond = Canvas::new(c.w, c.h);
+    fond.px.fill(0xFF24_3A5E);
+    for y in 0..c.h {
+        for x in 0..c.w {
+            fond.blend_premul(x, y, c.px[(y * c.w + x) as usize], 1.0);
+        }
+    }
+    let mut v: Vec<u8> = Vec::new();
+    v.extend(c.w.to_le_bytes());
+    v.extend(c.h.to_le_bytes());
+    v.extend(fond.px.iter().flat_map(|p| p.to_le_bytes()));
+    std::fs::write(format!("{dossier}/{nom}.raw"), v).unwrap();
+}
