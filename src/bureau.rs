@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use windows::core::{Interface, PCWSTR, VARIANT};
+use windows::core::{Interface, BSTR, PCWSTR, VARIANT};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::*;
@@ -72,6 +72,20 @@ unsafe fn vue() -> windows::core::Result<(IFolderView2, HWND)> {
     let v = browser.QueryActiveShellView()?;
     let h = enclos::desktop_listview().unwrap_or(v.GetWindow()?);
     Ok((v.cast()?, h))
+}
+
+/// Fait lancer `exe` par l'Explorateur : le programme n'a alors aucun lien avec celui-ci.
+pub fn lancer_par_explorateur(exe: &Path, args: &str) -> windows::core::Result<()> {
+    unsafe {
+        let sw: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
+        let mut h = 0i32;
+        let disp = sw.FindWindowSW(&VARIANT::from(0i32 /* CSIDL_DESKTOP */), &VARIANT::default(), SWC_DESKTOP, &mut h, SWFO_NEEDDISPATCH)?;
+        let browser: IShellBrowser = disp.cast::<IServiceProvider>()?.QueryService(&SID_STopLevelBrowser)?;
+        let fond: IDispatch = browser.QueryActiveShellView()?.GetItemObject(SVGIO_BACKGROUND)?;
+        let shell: IShellDispatch2 = fond.cast::<IShellFolderViewDual>()?.Application()?.cast()?;
+        let dossier = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        shell.ShellExecute(&BSTR::from(exe.to_string_lossy().as_ref()), &VARIANT::from(BSTR::from(args)), &VARIANT::from(BSTR::from(dossier.as_str())), &VARIANT::from(BSTR::from("open")), &VARIANT::from(1i32))
+    }
 }
 
 unsafe fn placer(fichier: &Path, x: i32, y: i32) -> windows::core::Result<()> {

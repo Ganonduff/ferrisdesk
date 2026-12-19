@@ -283,13 +283,70 @@ pub fn refresh(force: bool, notify: HWND, msg: u32) {
     });
 }
 
+/// (https ?, serveur, port, chemin avec ses paramètres).
+fn decouper(url: &str) -> Option<(bool, &str, u16, String)> {
+    let url = url.trim().split('#').next()?;
+    let (protocole, reste) = url.split_once("://")?;
+    let https = protocole.eq_ignore_ascii_case("https");
+    if !https && !protocole.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let (serveur, chemin) = reste.split_at(reste.find(['/', '?']).unwrap_or(reste.len()));
+    let (hote, port) = match serveur.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse().ok()?),
+        None => (serveur, if https { 443 } else { 80 }),
+    };
+    let chemin = if chemin.starts_with('/') { chemin.to_string() } else { format!("/{chemin}") };
+    (!hote.is_empty()).then_some((https, hote, port, chemin))
+}
+
+/// Lit une page de texte (http ou https). Par WinHTTP : le `HttpClient` de WinRT refuse
+/// certains serveurs au certificat pourtant valide (api.open-meteo.com, erreur 0x80072F8F).
 pub fn download(url: &str) -> Option<String> {
-    use windows::core::HSTRING;
-    use windows::Foundation::Uri;
-    use windows::Web::Http::HttpClient;
-    let uri = Uri::CreateUri(&HSTRING::from(url)).ok()?;
-    let client = HttpClient::new().ok()?;
-    client.GetStringAsync(&uri).ok()?.get().ok().map(|s| s.to_string())
+    use std::ffi::c_void;
+    use windows::core::{w, HSTRING};
+    use windows::Win32::Networking::WinHttp::*;
+
+    /// Poignée refermée toute seule.
+    struct H(*mut c_void);
+    impl Drop for H {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+    let ouvrir = |h: *mut c_void| (!h.is_null()).then_some(H(h));
+
+    let (https, hote, port, chemin) = decouper(url)?;
+    unsafe {
+        let s = ouvrir(WinHttpOpen(w!("Ferrisdesk"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
+        WinHttpSetTimeouts(s.0, 10_000, 10_000, 15_000, 15_000).ok()?;
+        let c = ouvrir(WinHttpConnect(s.0, &HSTRING::from(hote), port, 0))?;
+        let drapeaux = if https { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let r = ouvrir(WinHttpOpenRequest(c.0, w!("GET"), &HSTRING::from(chemin), None, None, std::ptr::null(), drapeaux))?;
+        WinHttpSendRequest(r.0, None, None, 0, 0, 0).ok()?;
+        WinHttpReceiveResponse(r.0, std::ptr::null_mut()).ok()?;
+        let (mut code, mut n) = (0u32, 4u32);
+        WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, None, Some(&mut code as *mut u32 as *mut c_void), &mut n, std::ptr::null_mut()).ok()?;
+        if !(200..300).contains(&code) {
+            return None;
+        }
+        let mut corps = Vec::new();
+        let mut bloc = [0u8; 16 * 1024];
+        loop {
+            let mut lu = 0u32;
+            WinHttpReadData(r.0, bloc.as_mut_ptr() as *mut c_void, bloc.len() as u32, &mut lu).ok()?;
+            if lu == 0 {
+                break;
+            }
+            corps.extend_from_slice(&bloc[..lu as usize]);
+            if corps.len() > 30_000_000 {
+                return None;
+            }
+        }
+        Some(String::from_utf8_lossy(&corps).into_owned())
+    }
 }
 
 /// Oublie l'agenda (source retirée).
@@ -300,5 +357,18 @@ pub fn clear() {
     let _ = std::fs::remove_file(cache_path());
     if let Ok(mut s) = status().lock() {
         s.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn adresses() {
+        use super::decouper;
+        assert_eq!(decouper("https://a.fr/b?c=d#e"), Some((true, "a.fr", 443, "/b?c=d".into())));
+        assert_eq!(decouper("http://a.fr:8080"), Some((false, "a.fr", 8080, "/".into())));
+        assert_eq!(decouper("https://a.fr?x=1"), Some((true, "a.fr", 443, "/?x=1".into())));
+        assert_eq!(decouper("ftp://a.fr/"), None);
+        assert_eq!(decouper("https:///x"), None);
     }
 }

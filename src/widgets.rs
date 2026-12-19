@@ -464,7 +464,7 @@ impl Widget {
                 Kind::Horloge => clock_digital(&mut pen, wf, hf, s, fg),
                 Kind::Calendrier => {
                     let astuce = tr("Clic droit : ajouter un agenda .ics", "Right-click: add an .ics calendar");
-                    calendar(&mut pen, wf, hf, s, fg, accent, month, hover, &mut buttons, astuce)
+                    calendar(&mut pen, wf, hf, s, fg, accent, month, hover, &mut buttons, Some(astuce))
                 },
                 Kind::Perf => {
                     let mesures = crate::sysinfo::perf();
@@ -556,7 +556,7 @@ fn clock_analog(p: &mut Pen, w: f32, h: f32, s: f32, fg: [u8; 3], accent: [u8; 3
 }
 
 #[allow(clippy::too_many_arguments)]
-fn calendar(p: &mut Pen, w: f32, h: f32, s: f32, fg: [u8; 3], accent: [u8; 3], month: i32, hover: Option<WAct>, buttons: &mut Vec<(R4, WAct)>, astuce: &str) {
+fn calendar(p: &mut Pen, w: f32, h: f32, s: f32, fg: [u8; 3], accent: [u8; 3], month: i32, hover: Option<WAct>, buttons: &mut Vec<(R4, WAct)>, astuce: Option<&str>) {
     let pad = 14.0 * s;
     let t = unsafe { GetLocalTime() };
     let (today, _, _) = agenda::today();
@@ -588,7 +588,8 @@ fn calendar(p: &mut Pen, w: f32, h: f32, s: f32, fg: [u8; 3], accent: [u8; 3], m
     // Grille : 6 semaines.
     let first = agenda::days_from_civil(y, m, 1);
     let start = first - agenda::weekday(first) as i64;
-    let events_h = (h * 0.30).max(40.0 * s);
+    // Sans `astuce`, la liste des événements n'est pas dessinée : la grille prend la place.
+    let events_h = if astuce.is_some() { (h * 0.30).max(40.0 * s) } else { 0.0 };
     let gy = hy + 20.0 * s;
     let rh = ((h - gy - events_h - pad) / 6.0).max(14.0 * s).min(cw * 0.9);
     let evs = agenda::events(start, start + 42);
@@ -613,6 +614,7 @@ fn calendar(p: &mut Pen, w: f32, h: f32, s: f32, fg: [u8; 3], accent: [u8; 3], m
             p.c.fill_round_rect(cx - 1.8 * s, cy + rh * 0.30, 3.6 * s, 3.6 * s, 1.8 * s, accent, op);
         }
     }
+    let Some(astuce) = astuce else { return };
     // Prochains événements.
     let ey = gy + rh * 6.0 + 8.0 * s;
     p.c.fill_round_rect(pad, ey - 4.0 * s, w - pad * 2.0, 1.0, 0.0, fg, 0.12);
@@ -646,7 +648,8 @@ fn calendar(p: &mut Pen, w: f32, h: f32, s: f32, fg: [u8; 3], accent: [u8; 3], m
 
 /// Le calendrier du widget, dessiné sur une toile à part (panneau du dock).
 /// Renvoie les zones cliquables : -1 / +1 = changer de mois, 0 = mois actuel.
-pub fn dessiner_calendrier(c: &mut Canvas, text: &mut Text, bold: &mut Text, icons: &mut Text, s: f32, mois: i32, survol: Option<i32>) -> Vec<(R4, i32)> {
+#[allow(clippy::too_many_arguments)]
+pub fn dessiner_calendrier(c: &mut Canvas, text: &mut Text, bold: &mut Text, icons: &mut Text, s: f32, fg: [u8; 3], evenements: bool, mois: i32, survol: Option<i32>) -> Vec<(R4, i32)> {
     let (w, h) = (c.w as f32, c.h as f32);
     let hover = survol.map(|m| match m {
         -1 => WAct::PrevMonth,
@@ -656,7 +659,7 @@ pub fn dessiner_calendrier(c: &mut Canvas, text: &mut Text, bold: &mut Text, ico
     let mut zones = Vec::new();
     let mut pen = Pen { c, text, bold, icons };
     let astuce = tr("Aucun agenda (voir Réglages → Widgets)", "No calendar (see Settings → Widgets)");
-    calendar(&mut pen, w, h, s, [240, 240, 245], reglages::accent(), mois, hover, &mut zones, astuce);
+    calendar(&mut pen, w, h, s, fg, reglages::accent(), mois, hover, &mut zones, evenements.then_some(astuce));
     let sens = |a| match a {
         WAct::PrevMonth => -1,
         WAct::NextMonth => 1,

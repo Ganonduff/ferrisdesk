@@ -25,28 +25,7 @@ use crate::i18n::tr;
 use crate::render::{Canvas, Text};
 use crate::{stash, Surface};
 
-const WM_CITY_DONE: u32 = WM_APP + 40;
-
-/// Entrée / Échap dans le champ de la ville.
-unsafe extern "system" fn city_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
-    let parent = GetParent(hwnd).unwrap_or_default();
-    match msg {
-        WM_KEYDOWN if wp.0 as u16 == VK_RETURN.0 => {
-            let _ = PostMessageW(parent, WM_CITY_DONE, WPARAM(1), LPARAM(0));
-            LRESULT(0)
-        }
-        WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
-            let _ = PostMessageW(parent, WM_CITY_DONE, WPARAM(0), LPARAM(0));
-            LRESULT(0)
-        }
-        WM_CHAR if wp.0 == 13 || wp.0 == 27 => LRESULT(0),
-        WM_KILLFOCUS => {
-            let _ = PostMessageW(parent, WM_CITY_DONE, WPARAM(0), LPARAM(0));
-            windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wp, lp)
-        }
-        _ => windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wp, lp),
-    }
-}
+const WM_REDESSINER: u32 = WM_APP + 40;
 
 /// Message envoyé à la fenêtre principale quand un réglage change.
 pub const WM_CONFIG: u32 = WM_APP + 2;
@@ -168,8 +147,10 @@ enum Act {
     Enclos(usize),
     /// Nouveau widget (0 horloge, 1 calendrier, 2 mémo), créé par la fenêtre principale.
     Widget(usize),
-    /// Champ de texte de la ville (météo) : ouvre une zone de saisie.
+    /// Champ de texte de la ville (météo) : y écrire, chercher, choisir parmi les villes trouvées.
     City,
+    ChercherVille,
+    VilleChoix(crate::sysinfo::Ville),
     /// Mises à jour : chercher, installer, voir la page de la release.
     MajVerifier,
     MajInstaller,
@@ -196,8 +177,10 @@ struct Ui {
     /// Défilement du contenu (onglets trop longs pour la fenêtre).
     scroll: f32,
     content_h: f32,
-    /// Zone de saisie ouverte (champ de la ville).
-    edit: HWND,
+    /// Ville en train d'être tapée.
+    saisie: Option<String>,
+    /// Amener le champ de la ville à l'écran et y écrire (ouvert depuis l'îlot).
+    viser_ville: bool,
 }
 
 const W: f32 = 820.0;
@@ -215,6 +198,13 @@ pub fn refresh() {
             let _ = InvalidateRect(h, None, false);
         }
     }
+}
+
+/// Ouvre les réglages de l'îlot sur le champ de la ville, prêt à écrire.
+pub fn ouvrir_ville() {
+    open();
+    with_ui(|u| u.viser_ville = true);
+    open_tab(3);
 }
 
 /// Ouvre les réglages directement sur un onglet.
@@ -285,7 +275,8 @@ pub fn open() {
             drag: None,
             scroll: 0.0,
             content_h: 0.0,
-            edit: HWND::default(),
+            saisie: None,
+            viser_ville: false,
         };
         UI.with(|u| *u.borrow_mut() = Some(ui));
         fit_to_dpi(hwnd, GetDpiForWindow(hwnd), None);
@@ -615,23 +606,7 @@ impl Ui {
                 self.segmented(p, x, &mut y, w, tr("Forme", "Shape"), &[tr("Pilule", "Pill"), tr("Encoche", "Notch"), tr("Barre", "Bar")], st, |i| {
                     Box::new(move |c: &mut Config| c.ilot_style = [IlotStyle::Pilule, IlotStyle::Encoche, IlotStyle::Barre][i])
                 });
-                let col = match c.ilot_couleur {
-                    IlotCouleur::Noir => 0,
-                    IlotCouleur::Graphite => 1,
-                    IlotCouleur::Clair => 2,
-                    IlotCouleur::Accent => 3,
-                    IlotCouleur::Translucide => 4,
-                };
-                self.segmented(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Couleur", "Color"),
-                    &[tr("Noir", "Black"), "Graphite", tr("Clair", "Light"), tr("Accent", "Accent"), tr("Translucide", "Translucent")],
-                    col,
-                    |i| Box::new(move |c: &mut Config| c.ilot_couleur = [IlotCouleur::Noir, IlotCouleur::Graphite, IlotCouleur::Clair, IlotCouleur::Accent, IlotCouleur::Translucide][i]),
-                );
+                self.couleurs(p, x, &mut y, w, c.ilot_couleur, |c, v| c.ilot_couleur = v);
                 let pos = match c.ilot_position {
                     IlotPosition::Gauche => 0,
                     IlotPosition::Centre => 1,
@@ -642,8 +617,10 @@ impl Ui {
                 });
                 self.slider(p, x, &mut y, w, tr("Taille", "Size"), c.ilot_taille, 70, 160, "%", |c, v| c.ilot_taille = v);
                 self.slider(p, x, &mut y, w, tr("Opacité du fond", "Background opacity"), c.ilot_opacite, 30, 100, "%", |c, v| c.ilot_opacite = v);
-                let toggles: [(&str, &str, bool, fn(&mut Config)); 7] = [
-                    (tr("Morceau en cours", "Now playing"), tr("Titre et pochette ; clic pour lecture, pause, suivant.", "Title and cover; click for play, pause, next."), c.ilot_media, |c| c.ilot_media = !c.ilot_media),
+                let toggles: [(&str, &str, bool, fn(&mut Config)); 9] = [
+                    (tr("Morceau en cours", "Now playing"), tr("Titre et pochette dans l'îlot replié. L'onglet Lecture, lui, est toujours là.", "Title and cover in the closed island. The player tab is always there."), c.ilot_media, |c| c.ilot_media = !c.ilot_media),
+                    ("Notifications", tr("Une cloche à gauche de l'heure, et leur liste dans l'îlot.", "A bell left of the clock, and their list in the island."), c.ilot_notifs, |c| c.ilot_notifs = !c.ilot_notifs),
+                    (tr("Annoncer les nouvelles notifications", "Announce new notifications"), tr("Elles s'affichent 6 secondes dans l'îlot replié.", "They show for 6 seconds in the closed island."), c.ilot_notif_annonce, |c| c.ilot_notif_annonce = !c.ilot_notif_annonce),
                     (tr("Date", "Date"), tr("À côté de l'heure.", "Next to the time."), c.ilot_date, |c| c.ilot_date = !c.ilot_date),
                     (tr("Secondes", "Seconds"), tr("L'heure avec les secondes.", "The time with seconds."), c.ilot_secondes, |c| c.ilot_secondes = !c.ilot_secondes),
                     (tr("Batterie", "Battery"), tr("Sur les portables seulement.", "Laptops only."), c.ilot_batterie, |c| c.ilot_batterie = !c.ilot_batterie),
@@ -722,12 +699,7 @@ impl Ui {
                 );
                 if c.ilot_meteo {
                     let ville = c.meteo_ville.clone();
-                    self.field(p, x, &mut y, w, tr("Ville", "City"), &ville, tr("Clique pour choisir ta ville", "Click to choose your city"), Act::City);
-                    let st = crate::sysinfo::meteo_status().lock().map(|s| s.clone()).unwrap_or_default();
-                    if !st.is_empty() {
-                        self.label(x, y, &st, 12.0, p.sub);
-                        y += 24.0 * self.scale;
-                    }
+                    self.champ_ville(p, x, &mut y, w, &ville);
                 }
                 // Mode discret
                 self.label(x, y + 6.0 * self.scale, tr("Mode discret", "Quiet mode"), 16.0, p.text);
@@ -850,6 +822,8 @@ impl Ui {
                     c.dock_tous_ecrans,
                     Act::Set(Box::new(|c| c.dock_tous_ecrans = !c.dock_tous_ecrans)),
                 );
+                self.couleurs(p, x, &mut y, w, c.dock_couleur, |c, v| c.dock_couleur = v);
+                self.slider(p, x, &mut y, w, tr("Opacité du fond", "Background opacity"), c.dock_opacite, 30, 100, "%", |c, v| c.dock_opacite = v);
                 self.toggle(
                     p,
                     x,
@@ -1144,6 +1118,14 @@ impl Ui {
         self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 8.0 * self.scale, c, a);
     }
 
+    /// Choix de la couleur du fond, pour l'îlot et pour le dock.
+    fn couleurs(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, actuelle: IlotCouleur, poser: fn(&mut Config, IlotCouleur)) {
+        const C: [IlotCouleur; 5] = [IlotCouleur::Noir, IlotCouleur::Graphite, IlotCouleur::Clair, IlotCouleur::Accent, IlotCouleur::Translucide];
+        let noms = [tr("Noir", "Black"), "Graphite", tr("Clair", "Light"), tr("Accent", "Accent"), tr("Translucide", "Translucent")];
+        let sel = C.iter().position(|c| *c == actuelle).unwrap_or(0);
+        self.segmented(p, x, y, w, tr("Couleur", "Color"), &noms, sel, |i| Box::new(move |c: &mut Config| poser(c, C[i])));
+    }
+
     fn segmented(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, label: &str, opts: &[&str], sel: usize, make: impl Fn(usize) -> Box<dyn Fn(&mut Config)>) {
         let s = self.scale;
         self.label(x, *y, label, 14.0, p.text);
@@ -1244,51 +1226,94 @@ impl Ui {
     }
 
     /// Champ de texte (cliquer ouvre une vraie zone de saisie par-dessus).
-    fn field(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, label: &str, value: &str, placeholder: &str, act: Act) {
+    /// Champ de la ville, dessiné et tapé ici même, avec son bouton Chercher.
+    fn champ_ville(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, ville: &str) {
         let s = self.scale;
-        self.label(x, *y, label, 14.0, p.text);
+        self.label(x, *y, tr("Ville", "City"), 14.0, p.text);
         *y += 26.0 * s;
-        let r = (x, *y, w, 36.0 * s);
+        let chercher = tr("Chercher", "Search");
+        let bw = self.text.measure(chercher, 13.0 * s) + 32.0 * s;
+        let r = (x, *y, w - bw - 10.0 * s, 36.0 * s);
+        let actif = self.saisie.is_some();
         let hot = self.hot(r);
-        self.card(p, r, hot);
-        let (txt, col) = if value.is_empty() { (placeholder, p.sub) } else { (value, p.text) };
+        self.card(p, r, hot || actif);
         let all = |_: i32, _: i32| true;
-        self.text.draw(&mut self.canvas, x + 12.0 * s, *y + 9.0 * s, txt, 13.0 * s, col, 1.0, &all);
-        self.hits.push(Hit { r, act });
-        *y += r.3 + 12.0 * s;
+        let (txt, col) = match &self.saisie {
+            Some(t) if t.is_empty() => (tr("Tape ta ville, puis Entrée", "Type your city, then Enter").to_string(), p.sub),
+            Some(t) => {
+                // Trop long : on garde la fin, là où on écrit.
+                let mut t: Vec<char> = t.chars().collect();
+                while t.len() > 1 && self.text.measure(&t.iter().collect::<String>(), 13.0 * s) > r.2 - 28.0 * s {
+                    t.remove(0);
+                }
+                (t.into_iter().collect(), p.text)
+            }
+            None if ville.is_empty() => (tr("Clique pour choisir ta ville", "Click to choose your city").to_string(), p.sub),
+            None => (ville.to_string(), p.text),
+        };
+        self.text.draw(&mut self.canvas, x + 12.0 * s, *y + 9.0 * s, &txt, 13.0 * s, col, 1.0, &all);
+        if actif {
+            let fin = if self.saisie.as_ref().is_some_and(|t| !t.is_empty()) { self.text.measure(&txt, 13.0 * s) } else { -3.0 * s };
+            self.canvas.fill_round_rect(x + 13.0 * s + fin, *y + 9.0 * s, 1.5 * s, 18.0 * s, 0.0, p.accent, 1.0);
+            self.canvas.fill_round_rect(r.0 + 4.0 * s, r.1 + r.3 - 2.0 * s, r.2 - 8.0 * s, 2.0 * s, 1.0 * s, p.accent, 1.0);
+        }
+        self.hits.push(Hit { r, act: Act::City });
+        let b = (x + w - bw, *y, bw, 36.0 * s);
+        let hot = self.hot(b);
+        self.card(p, b, hot);
+        self.text.draw(&mut self.canvas, b.0 + 16.0 * s, *y + 9.0 * s, chercher, 13.0 * s, p.text, 1.0, &all);
+        self.hits.push(Hit { r: b, act: Act::ChercherVille });
+        if std::mem::take(&mut self.viser_ville) {
+            self.scroll = (self.scroll + *y - 160.0 * s).max(0.0);
+            self.saisie = Some(String::new());
+            unsafe {
+                // (Pas InvalidateRect : on est pendant WM_PAINT, EndPaint l'annulerait.)
+                let _ = PostMessageW(self.hwnd, WM_REDESSINER, WPARAM(0), LPARAM(0));
+            }
+        }
+        *y += r.3 + 10.0 * s;
+        let st = crate::sysinfo::meteo_status().lock().map(|s| s.clone()).unwrap_or_default();
+        if !st.is_empty() {
+            self.label(x, *y, &st, 12.0, p.sub);
+            *y += 24.0 * s;
+        }
+        // Les autres villes du même nom.
+        let villes = crate::sysinfo::villes().lock().map(|v| v.clone()).unwrap_or_default();
+        if villes.len() > 1 {
+            self.label(x, *y, tr("Ce n'est pas la bonne ? Choisis la tienne :", "Not the right one? Pick yours:"), 12.0, p.sub);
+            *y += 22.0 * s;
+            for v in villes {
+                let r = (x, *y, w, 30.0 * s);
+                let hot = self.hot(r);
+                self.card(p, r, hot || v.nom == ville);
+                let col = if v.nom == ville { p.accent } else { p.text };
+                self.text.draw(&mut self.canvas, x + 12.0 * s, *y + 6.0 * s, &v.nom, 12.5 * s, col, 1.0, &all);
+                self.hits.push(Hit { r, act: Act::VilleChoix(v) });
+                *y += r.3 + 4.0 * s;
+            }
+        }
+        *y += 4.0 * s;
     }
 
-    fn open_city_edit(&mut self, r: (f32, f32, f32, f32)) {
-        if !self.edit.is_invalid() {
-            return;
+    /// Une touche tapée (WM_CHAR) dans le champ de la ville ; `presse` : texte à coller.
+    fn taper(&mut self, code: u32, presse: Option<String>) {
+        let Some(t) = &mut self.saisie else { return };
+        match code {
+            8 => {
+                t.pop();
+            }
+            13 => self.chercher_ville(),
+            27 => self.saisie = None,
+            22 => t.extend(presse.unwrap_or_default().chars().filter(|c| !c.is_control()).take(80)),
+            _ if t.chars().count() < 80 => t.extend(char::from_u32(code).filter(|c| !c.is_control())),
+            _ => {}
         }
-        unsafe {
-            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-            let style = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | 0x0080 /* ES_AUTOHSCROLL */);
-            let pad = (8.0 * self.scale) as i32;
-            let Ok(e) = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("EDIT"),
-                w!(""),
-                style,
-                r.0 as i32 + pad,
-                r.1 as i32 + pad,
-                r.2 as i32 - pad * 2,
-                r.3 as i32 - pad * 2,
-                self.hwnd,
-                HMENU::default(),
-                hinst,
-                None,
-            ) else {
-                return;
-            };
-            let font = CreateFontW((-14.0 * self.scale) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, 0, 0, CLEARTYPE_QUALITY.0 as u32, 0, w!("Segoe UI"));
-            SendMessageW(e, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-            let cue: Vec<u16> = tr("Ville, puis Entrée (ex. Montréal)", "City, then Enter (e.g. Montreal)").encode_utf16().chain(std::iter::once(0)).collect();
-            SendMessageW(e, 0x1501 /* EM_SETCUEBANNER */, WPARAM(1), LPARAM(cue.as_ptr() as isize));
-            let _ = windows::Win32::UI::Shell::SetWindowSubclass(e, Some(city_proc), 1, 0);
-            let _ = SetFocus(e);
-            self.edit = e;
+    }
+
+    fn chercher_ville(&mut self) {
+        if let Some(t) = self.saisie.take().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+            let main = HWND(MAIN.load(Ordering::Relaxed) as *mut c_void);
+            crate::sysinfo::set_city(t, main, crate::widgets::WM_AGENDA);
         }
     }
 
@@ -1318,6 +1343,7 @@ impl Ui {
             Act::Tab(t) => {
                 self.tab = *t;
                 self.scroll = 0.0;
+                self.saisie = None;
                 false
             }
             Act::Set(f) => {
@@ -1346,8 +1372,21 @@ impl Ui {
                 true
             }
             Act::City => {
-                let r = h.r;
-                self.open_city_edit(r);
+                self.saisie.get_or_insert_with(String::new);
+                false
+            }
+            Act::ChercherVille => {
+                if self.saisie.is_none() {
+                    self.saisie = Some(String::new());
+                } else {
+                    self.chercher_ville();
+                }
+                false
+            }
+            Act::VilleChoix(v) => {
+                let main = HWND(MAIN.load(Ordering::Relaxed) as *mut c_void);
+                crate::sysinfo::choisir_ville(v.clone(), main, crate::widgets::WM_AGENDA);
+                self.saisie = None;
                 false
             }
             Act::MajVerifier => {
@@ -1405,35 +1444,16 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
     unsafe {
         match msg {
             WM_ERASEBKGND => LRESULT(1),
-            WM_CITY_DONE => {
-                let text = with_ui(|u| {
-                    let e = std::mem::take(&mut u.edit);
-                    if e.is_invalid() {
-                        return None;
-                    }
-                    let mut buf = [0u16; 128];
-                    let n = GetWindowTextW(e, &mut buf);
-                    let _ = windows::Win32::UI::Shell::RemoveWindowSubclass(e, Some(city_proc), 1);
-                    let _ = DestroyWindow(e);
-                    Some(String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string())
-                })
-                .flatten();
-                if let (Some(t), true) = (text, wp.0 == 1) {
-                    if !t.is_empty() {
-                        let main = HWND(MAIN.load(Ordering::Relaxed) as *mut c_void);
-                        crate::sysinfo::set_city(t, main, crate::widgets::WM_AGENDA);
-                    }
-                }
+            WM_REDESSINER => {
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
             }
-            WM_CTLCOLOREDIT => {
-                let hdc = HDC(wp.0 as *mut c_void);
-                let dark = is_dark();
-                let (fg, bg) = if dark { (0x00F0_F0F0, 0x002C_2C2C) } else { (0x0018_1818, 0x00FF_FFFF) };
-                SetTextColor(hdc, COLORREF(fg));
-                SetBkColor(hdc, COLORREF(bg));
-                LRESULT(CreateSolidBrush(COLORREF(bg)).0 as isize)
+            // Saisie de la ville.
+            WM_CHAR => {
+                let presse = if wp.0 == 22 { crate::extras::clipboard_text(hwnd) } else { None };
+                with_ui(|u| u.taper(wp.0 as u32, presse));
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
             }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -1561,7 +1581,8 @@ mod tests {
                 drag: None,
                 scroll: 0.0,
                 content_h: 0.0,
-                edit: HWND::default(),
+                saisie: None,
+            viser_ville: false,
             };
             let pal = palette();
             let [r, g, b] = pal.solid;
@@ -1570,5 +1591,58 @@ mod tests {
             u.draw_content(&pal);
             crate::render::enregistrer(&u.canvas, &format!("reglages{tab}"));
         }
+    }
+
+    /// Taper une ville, valider, puis en choisir une autre (en ligne, dossier d'essai) :
+    /// `FERRISDESK_RENDU=dossier cargo test --release saisie_ville -- --ignored`
+    #[test]
+    #[ignore]
+    fn saisie_ville() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        config::update(|c| (c.ilot_meteo, c.meteo_ville) = (true, String::new()));
+        let mut u = Ui {
+            hwnd: HWND::default(),
+            scale: 1.0,
+            glass: false,
+            canvas: Canvas::new(W as i32, H as i32),
+            surface: unsafe { Surface::new(1, 1) },
+            text: Text::new(),
+            tab: 3,
+            hits: Vec::new(),
+            hover: None,
+            drag: None,
+            scroll: 0.0,
+            content_h: 0.0,
+            saisie: None,
+            viser_ville: true,
+        };
+        let dessiner = |u: &mut Ui, nom: &str| {
+            let pal = palette();
+            let [r, g, b] = pal.solid;
+            u.canvas.px.fill(0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32);
+            u.hits.clear();
+            u.draw_sidebar(&pal);
+            u.draw_content(&pal);
+            crate::render::enregistrer(&u.canvas, nom);
+        };
+        dessiner(&mut u, "ville0"); // amène le champ à l'écran et l'active
+        for c in "St-Jéromex".chars() {
+            u.taper(c as u32, None);
+        }
+        u.taper(8, None);
+        assert_eq!(u.saisie.as_deref(), Some("St-Jérome"));
+        dessiner(&mut u, "ville1");
+        u.taper(13, None);
+        let attendre = |f: &dyn Fn() -> bool| assert!((0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            f()
+        }), "{:?} {:?}", crate::sysinfo::meteo_status().lock(), config::get().meteo_ville);
+        attendre(&|| crate::sysinfo::meteo().is_some());
+        assert!(config::get().meteo_ville.starts_with("Saint-Jérôme, Québec"));
+        dessiner(&mut u, "ville2");
+        let i = u.hits.iter().position(|h| matches!(&h.act, Act::VilleChoix(v) if v.nom.contains("France"))).unwrap();
+        u.activate(i, 0.0);
+        attendre(&|| crate::sysinfo::meteo().is_some_and(|m| m.place.contains("France")));
+        println!("{:?}", crate::sysinfo::meteo().unwrap().place);
     }
 }

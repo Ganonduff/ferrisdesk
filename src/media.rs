@@ -148,7 +148,7 @@ fn run(rx: Receiver<Cmd>) {
 }
 
 /// Décode la pochette (PNG/JPEG) en image BGRA prémultipliée.
-fn decode_art(r: &windows::Storage::Streams::IRandomAccessStreamReference) -> Option<Image> {
+pub(crate) fn decode_art(r: &windows::Storage::Streams::IRandomAccessStreamReference) -> Option<Image> {
     let stream = r.OpenReadAsync().ok()?.get().ok()?;
     let dec = BitmapDecoder::CreateAsync(&stream).ok()?.get().ok()?;
     let sb = dec.GetSoftwareBitmapConvertedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied).ok()?.get().ok()?;

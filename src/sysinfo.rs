@@ -297,6 +297,31 @@ pub fn start_perf() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn variantes_de_ville() {
+        let v = super::variantes("St-Jerome");
+        assert_eq!(v[0], "St-Jerome");
+        assert!(v.contains(&"Saint-Jerome".to_string()));
+        assert!(super::variantes("Trois-Rivières QC").contains(&"Trois-Rivières".to_string()));
+        assert!(super::variantes("  Laval ,  Canada").contains(&"Laval".to_string()));
+        assert!(super::variantes("   ").is_empty());
+    }
+
+    /// Recherche réelle, en ligne : `cargo test villes_reelles -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn villes_reelles() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        for n in ["Montréal", "montreal", "St-Jerome", "st jerome", "Trois-Rivières QC", "Laval, Québec", "St-Jérome", "Quebéc", "Paris", "New York"] {
+            let v = super::chercher(n).expect("hors ligne");
+            println!("{n} -> {:?}", v.iter().map(|v| &v.nom).collect::<Vec<_>>());
+            assert!(!v.is_empty());
+        }
+        assert!(super::chercher("Zzqxville").unwrap().is_empty());
+    }
+
     /// Affiche les vraies mesures de ce PC : `cargo test --release mesures_reelles -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -373,46 +398,129 @@ fn url_encode(s: &str) -> String {
         .collect()
 }
 
-/// Cherche une ville (géocodage Open-Meteo) et l'enregistre dans les réglages.
-pub fn set_city(name: String, notify: HWND, msg: u32) {
+/// Une ville trouvée : nom complet (« Saint-Jérôme, Québec, Canada ») et position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ville {
+    pub nom: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+/// Les villes trouvées par la dernière recherche, à choisir dans les réglages.
+pub fn villes() -> &'static Mutex<Vec<Ville>> {
+    static V: OnceLock<Mutex<Vec<Ville>>> = OnceLock::new();
+    V.get_or_init(Default::default)
+}
+
+/// Façons d'écrire la ville, à essayer dans l'ordre : telle quelle, « St » en toutes
+/// lettres, avec des traits d'union, sans ce qui suit une virgule ou une abréviation (QC).
+fn variantes(saisie: &str) -> Vec<String> {
+    let nom = saisie.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut v = vec![nom.clone()];
+    let court = nom.split([',', '(']).next().unwrap_or("").trim().to_string();
+    let mut mots: Vec<&str> = court.split([' ', '-']).filter(|m| !m.is_empty()).collect();
+    let mut formes = vec![(court.clone(), mots.clone())];
+    if mots.len() > 1 && mots.last().is_some_and(|m| m.chars().count() <= 2) {
+        mots.pop();
+        formes.push((mots.join(" "), mots));
+    }
+    for (texte, mots) in formes {
+        let pleins: Vec<&str> = mots
+            .iter()
+            .map(|m| match m.to_lowercase().trim_end_matches('.') {
+                "st" => "Saint",
+                "ste" => "Sainte",
+                _ => m,
+            })
+            .collect();
+        v.extend([texte, pleins.join("-"), pleins.join(" ")]);
+    }
+    let mut vus = std::collections::HashSet::new();
+    v.retain(|x| !x.is_empty() && vus.insert(x.to_lowercase()));
+    v
+}
+
+/// Cherche une ville (géocodage Open-Meteo). `None` : pas de réponse du service.
+fn chercher(saisie: &str) -> Option<Vec<Ville>> {
+    let lang = tr("fr", "en");
+    for nom in variantes(saisie) {
+        let url = format!("https://geocoding-api.open-meteo.com/v1/search?name={}&count=5&language={lang}", url_encode(&nom));
+        let v: serde_json::Value = serde_json::from_str(&crate::agenda::download(&url)?).ok()?;
+        let mut trouvees: Vec<Ville> = v["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                let mut nom: Vec<&str> = ["name", "admin1", "country"].iter().filter_map(|c| r[*c].as_str()).collect();
+                nom.dedup();
+                Some(Ville { nom: nom.join(", "), lat: r["latitude"].as_f64()?, lon: r["longitude"].as_f64()? })
+            })
+            .collect();
+        let mut vues = std::collections::HashSet::new();
+        trouvees.retain(|v| vues.insert(v.nom.clone()));
+        if !trouvees.is_empty() {
+            return Some(trouvees);
+        }
+    }
+    Some(Vec::new())
+}
+
+fn dans_un_fil(notify: HWND, msg: u32, f: impl FnOnce(&dyn Fn()) + Send + 'static) {
     let h = notify.0 as isize;
-    set_status(tr("Recherche…", "Searching…"));
     std::thread::spawn(move || {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
-        let lang = if crate::i18n::langue() == config::Langue::Fr { "fr" } else { "en" };
-        let url = format!("https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&language={lang}", url_encode(name.trim()));
-        let found = crate::agenda::download(&url).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| {
-            let r = v.get("results")?.get(0)?;
-            let lat = r.get("latitude")?.as_f64()?;
-            let lon = r.get("longitude")?.as_f64()?;
-            let nom = r.get("name")?.as_str()?.to_string();
-            let pays = r.get("country").and_then(|c| c.as_str()).unwrap_or("").to_string();
-            Some((lat, lon, if pays.is_empty() { nom } else { format!("{nom}, {pays}") }))
-        });
-        match found {
-            Some((lat, lon, nom)) => {
-                config::update(|c| {
-                    c.meteo_lat = lat;
-                    c.meteo_lon = lon;
-                    c.meteo_ville = nom;
-                });
-                set_status("");
-                fetch_now();
+        let prevenir = || {
+            unsafe {
+                let _ = PostMessageW(HWND(h as *mut _), msg, WPARAM(0), LPARAM(0));
             }
-            None => set_status(tr("Ville introuvable.", "City not found.")),
+            crate::media::prevenir();
+        };
+        f(&prevenir);
+        prevenir();
+    });
+}
+
+/// Cherche une ville et prend tout de suite la première trouvée ; les autres restent
+/// proposées (`villes`), car beaucoup de villes portent le même nom.
+pub fn set_city(saisie: String, notify: HWND, msg: u32) {
+    set_status(tr("Recherche…", "Searching…"));
+    dans_un_fil(notify, msg, move |prevenir| {
+        let trouvees = chercher(&saisie);
+        if let Ok(mut v) = villes().lock() {
+            *v = trouvees.clone().unwrap_or_default();
         }
-        unsafe {
-            let _ = PostMessageW(HWND(h as *mut _), msg, WPARAM(0), LPARAM(0));
+        match trouvees {
+            None => set_status(tr("Le service météo ne répond pas (hors ligne ?).", "The weather service is not answering (offline?).")),
+            Some(v) => match v.into_iter().next() {
+                Some(v) => prendre(v, prevenir),
+                None => set_status(tr("Ville introuvable. Essaie sans abréviation, ou une ville voisine.", "City not found. Try without abbreviations, or a nearby city.")),
+            },
         }
     });
 }
 
-fn fetch_now() {
+/// Prend une autre des villes trouvées.
+pub fn choisir_ville(v: Ville, notify: HWND, msg: u32) {
+    dans_un_fil(notify, msg, move |prevenir| prendre(v, prevenir));
+}
+
+fn prendre(v: Ville, prevenir: &dyn Fn()) {
+    config::update(|c| (c.meteo_ville, c.meteo_lat, c.meteo_lon) = (v.nom, v.lat, v.lon));
+    if let Ok(mut m) = meteo_cell().lock() {
+        *m = None; // l'ancienne ville ne doit pas rester affichée
+    }
+    set_status(tr("Lecture de la météo…", "Reading the weather…"));
+    prevenir();
+    fetch_now();
+}
+
+/// Relève la météo de la ville choisie ; faux si ça n'a pas marché.
+fn fetch_now() -> bool {
     let c = config::get();
     if c.meteo_ville.is_empty() {
-        return;
+        return false;
     }
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,weather_code,is_day&hourly=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=6",
@@ -420,7 +528,7 @@ fn fetch_now() {
     );
     let Some(v) = crate::agenda::download(&url).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
         set_status(tr("Météo indisponible (hors ligne ?)", "Weather unavailable (offline?)"));
-        return;
+        return false;
     };
     let f = |x: &serde_json::Value| x.as_f64().unwrap_or(0.0) as f32;
     let cur = &v["current"];
@@ -449,6 +557,21 @@ fn fetch_now() {
         *cell = Some(m);
     }
     set_status("");
+    true
+}
+
+/// Une météo inventée, pour les rendus.
+#[cfg(test)]
+pub(crate) fn exemple_meteo() {
+    let jour = crate::agenda::today().0;
+    *meteo_cell().lock().unwrap() = Some(Meteo {
+        place: "Montréal, Québec, Canada".into(),
+        temp: -3.4,
+        code: 71,
+        day: true,
+        hours: [(13, -3.0, 71), (14, -2.0, 3), (15, -2.0, 2), (16, -4.0, 0), (17, -6.0, 0), (18, -8.0, 45)].into(),
+        days: [(0, 71, -2.0, -9.0), (1, 0, -10.0, -18.0), (2, 2, -4.0, -12.0), (3, 61, 3.0, -1.0), (4, 3, 1.0, -5.0), (5, 95, 5.0, 0.0)].map(|(j, c, a, b)| (jour + j, c, a, b)).into(),
+    });
 }
 
 /// Relève la météo toutes les 20 minutes (seulement si une ville est choisie).
@@ -464,9 +587,10 @@ pub fn start_meteo() {
         loop {
             let c = config::get();
             if c.ilot_meteo && !c.meteo_ville.is_empty() {
-                fetch_now();
+                let ok = fetch_now();
                 crate::media::prevenir();
-                std::thread::sleep(Duration::from_secs(20 * 60));
+                // Hors ligne (PC à peine démarré…) : on réessaie vite.
+                std::thread::sleep(Duration::from_secs(if ok { 20 * 60 } else { 60 }));
             } else {
                 std::thread::sleep(Duration::from_secs(5));
             }

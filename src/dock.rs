@@ -1,9 +1,10 @@
 //! Le dock : une rangée d'icônes en bas de l'écran, comme sur macOS, qui peut
 //! remplacer la barre des tâches de Windows.
 //!
-//! - Démarrer, les applis gardées, puis celles qui sont ouvertes (un point dessous) ;
+//! - Démarrer, les applis gardées, les Téléchargements et la Corbeille, puis les applis
+//!   seulement ouvertes (un point dessous) ;
 //! - les fenêtres réduites, à droite (comme sur macOS) ;
-//! - la Corbeille, puis la zone de notification (réseau, volume, heure, icônes
+//! - la zone de notification (réseau, volume, heure, icônes
 //!   cachées) et un coin « afficher le bureau » quand le dock remplace la barre ;
 //! - les icônes grossissent sous la souris (effet loupe) ;
 //! - clic : ouvrir, ramener devant, réduire ; plusieurs fenêtres : liste au choix ;
@@ -706,7 +707,9 @@ impl Dock {
         if let Some(i) = self.icon_cache.get(key) {
             return i.clone();
         }
-        let img = if key.starts_with("uwp:") || key.starts_with("pwa:") { win.and_then(window_icon) } else { stash::load_item(path.to_path_buf()).icon };
+        let img = if let Some(id) = key.strip_prefix("uwp:") {
+            stash::icone_appli(id).or_else(|| win.and_then(window_icon))
+        } else if key.starts_with("pwa:") { win.and_then(window_icon) } else { stash::load_item(path.to_path_buf()).icon };
         let img = img.map(Arc::new);
         self.icon_cache.insert(key.to_string(), img.clone());
         img
@@ -730,7 +733,9 @@ impl Dock {
             let lower = exe.to_lowercase();
             if lower.ends_with("\\applicationframehost.exe") {
                 let t = win_title(h);
-                running.push((format!("uwp:{t}"), PathBuf::from(&exe), t, h));
+                // L'identifiant de l'appli, stable ; son titre peut changer (page, document).
+                let id = appmenu::app_id(h).unwrap_or_else(|| t.clone());
+                running.push((format!("uwp:{id}"), PathBuf::from(&exe), t, h));
             } else if let Some(id) = appmenu::app_id(h).filter(|i| i.contains("_crx_")) {
                 // Appli web du navigateur (Chrome, Edge…) : sa propre icône et sa propre place,
                 // pas celles du navigateur.
@@ -820,11 +825,21 @@ impl Dock {
         }
         self.ordre.retain(|k| groups.iter().any(|g| g.0 == *k));
         groups.sort_by_key(|g| self.ordre.iter().position(|k| *k == g.0).unwrap_or(usize::MAX));
-        let mut minimized = Vec::new();
+        // Téléchargements et Corbeille : des repères fixes entre les applis gardées et
+        // celles qui ne sont qu'ouvertes.
+        // La vraie icône de la Corbeille de Windows, vide ou pleine (elle change quand on la remplit).
+        let pleine = pastilles::corbeille_pleine();
+        let icone_corbeille = self.icon_cache.entry(if pleine { "corbeille:pleine" } else { "corbeille:vide" }.to_string()).or_insert_with(|| corbeille::icone(pleine).map(Arc::new)).clone();
+        if let Some(dossier) = stash::telechargements_dir() {
+            let icone = self.icon_cache.entry("dossier:telechargements".to_string()).or_insert_with(|| stash::load_item(dossier).icon.map(Arc::new)).clone();
+            items.push(Item::new(Kind::Downloads, tr("Téléchargements", "Downloads"), icone));
+        }
+        items.push(Item::new(Kind::Trash, tr("Corbeille", "Recycle Bin"), icone_corbeille));
         for (key, path, name, wins) in groups {
             let icon = self.icon_for(&key, &path, wins.first().copied());
             items.push(Item::new(Kind::App { key, path, pinned: false, wins, ailleurs: Vec::new() }, name, icon));
         }
+        let mut minimized = Vec::new();
         // Fenêtres réduites : déjà sur l'icône de leur appli ; une vignette de
         // plus, à droite, seulement si l'option est cochée.
         for r in running.iter().filter(|r| cfg.dock_reduites && ici(&r.3)) {
@@ -834,14 +849,6 @@ impl Dock {
             }
         }
         items.extend(minimized);
-        // La vraie icône de la Corbeille de Windows, vide ou pleine (elle change quand on la remplit).
-        let pleine = pastilles::corbeille_pleine();
-        let icone_corbeille = self.icon_cache.entry(if pleine { "corbeille:pleine" } else { "corbeille:vide" }.to_string()).or_insert_with(|| corbeille::icone(pleine).map(Arc::new)).clone();
-        if let Some(dossier) = stash::telechargements_dir() {
-            let icone = self.icon_cache.entry("dossier:telechargements".to_string()).or_insert_with(|| stash::load_item(dossier).icon.map(Arc::new)).clone();
-            items.push(Item::new(Kind::Downloads, tr("Téléchargements", "Downloads"), icone));
-        }
-        items.push(Item::new(Kind::Trash, tr("Corbeille", "Recycle Bin"), icone_corbeille));
         self.tuiles.clear();
         if cfg.dock_perf {
             crate::sysinfo::start_perf();
@@ -945,6 +952,7 @@ impl Dock {
         }
         perf::avancer(&crate::sysinfo::perf());
         let b = self.taille();
+        let fg = self.look().fg;
         let larg = self.canvas.w;
         for (i, (x, y, w, px)) in self.fonds.iter().enumerate() {
             for (j, rangee) in px.chunks_exact(*w as usize).enumerate() {
@@ -953,10 +961,16 @@ impl Dock {
             }
             let h = px.len() as i32 / w;
             if let Some(t) = self.tuiles.get(i) {
-                perf::tuile_dock(&mut self.canvas, &mut self.text, t, *x as f32, *y as f32 + h as f32 / 2.0, b);
+                perf::tuile_dock(&mut self.canvas, &mut self.text, t, *x as f32, *y as f32 + h as f32 / 2.0, b, fg);
             }
         }
         self.present();
+    }
+
+    /// Les couleurs choisies pour le fond du dock (les mêmes choix que l'îlot).
+    fn look(&self) -> crate::ilot::Look {
+        let c = config::get();
+        crate::ilot::look_de(c.dock_couleur, c.dock_opacite)
     }
 
     fn start_anim(&mut self) {
@@ -1028,6 +1042,7 @@ impl Dock {
     fn draw(&mut self) {
         let cfg = config::get();
         let s = self.s;
+        let lk = self.look();
         let b = self.taille();
         let (cw, ch) = (self.canvas.w as f32, self.canvas.h as f32);
         self.canvas.px.fill(0);
@@ -1047,12 +1062,15 @@ impl Dock {
             return;
         }
         self.canvas.fill_round_rect(bg_x - 1.0, bg_y - 1.0, total + 2.0, bg_h + 2.0, bg_h * 0.32 + 1.0, [255, 255, 255], 0.16);
-        self.canvas.fill_round_rect(bg_x, bg_y, total, bg_h, bg_h * 0.32, [22, 22, 28], 0.62);
+        self.canvas.fill_round_rect(bg_x, bg_y, total, bg_h, bg_h * 0.32, lk.bg, lk.alpha);
         let mut x = bg_x + gap;
         let base_y = bg_y + pad + b;
         let mid_y = bg_y + bg_h / 2.0;
         let accent = reglages::accent();
-        let white = [240, 240, 245];
+        // Sur un fond clair, les signes et le texte deviennent sombres.
+        let clair = lk.fg[0] < 128;
+        let white = lk.fg;
+        let pastille = if clair { [255, 255, 255] } else { [36, 36, 44] };
         let all = |_: i32, _: i32| true;
         let hover_i = self.mouse.and_then(|mx| {
             let mut xx = bg_x + gap;
@@ -1066,38 +1084,36 @@ impl Dock {
         let apercu_ouvert = apercu::ouvert();
         let items = self.items.clone();
         let mut prev_section = 0;
-        let mut prev_gardee = false;
         for (i, it) in items.iter().enumerate() {
             let sz = sizes[i];
             let y = base_y - sz;
-            // Séparateurs entre les sections (applis | réduites/corbeille | notification).
+            // Séparateurs entre les sections (gardées | corbeille | ouvertes | réduites | mesures | notification).
             let section = match it.kind {
-                Kind::Start | Kind::App { .. } => 0,
-                Kind::Minimized(_) | Kind::Trash | Kind::Downloads => 1,
-                Kind::Perf(..) => 2,
-                _ => 3,
+                Kind::Start | Kind::App { pinned: true, .. } => 0,
+                Kind::Trash | Kind::Downloads => 1,
+                Kind::App { .. } => 2,
+                Kind::Minimized(_) => 3,
+                Kind::Perf(..) => 4,
+                _ => 5,
             };
-            // Trait aussi entre les applis gardées et celles qui ne sont ouvertes que ponctuellement.
-            let ouverte_seule = matches!(it.kind, Kind::App { pinned: false, .. });
-            if section != prev_section || (ouverte_seule && prev_gardee) {
-                self.canvas.fill_round_rect(x - gap / 2.0 - 0.6 * s, bg_y + pad, 1.2 * s, b, 0.0, [255, 255, 255], 0.22);
+            if section != prev_section {
+                self.canvas.fill_round_rect(x - gap / 2.0 - 0.6 * s, bg_y + pad, 1.2 * s, b, 0.0, lk.fg, 0.22);
                 prev_section = section;
             }
-            prev_gardee = matches!(it.kind, Kind::App { pinned: true, .. });
             if hover_i == Some(i) && !it.kind.magnifies() {
-                self.canvas.fill_round_rect(x - 3.0 * s, bg_y + pad * 0.6, sz + 6.0 * s, bg_h - pad * 1.2, 8.0 * s, [255, 255, 255], 0.12);
+                self.canvas.fill_round_rect(x - 3.0 * s, bg_y + pad * 0.6, sz + 6.0 * s, bg_h - pad * 1.2, 8.0 * s, lk.fg, 0.12);
             }
             let dragged = self.glisse.as_ref().is_some_and(|g| g.idx == i);
             match &it.kind {
                 Kind::App { .. } if dragged => {
                     // Place laissée libre : l'icône suit la souris (dessinée plus bas, par-dessus).
-                    self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, [255, 255, 255], 0.10);
+                    self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, lk.fg, 0.10);
                 }
                 Kind::Start => {
                     let q = sz * 0.36;
                     let g = sz * 0.06;
                     let (ox, oy) = (x + (sz - 2.0 * q - g) / 2.0, y + (sz - 2.0 * q - g) / 2.0);
-                    self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, [36, 36, 44], 0.9);
+                    self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, pastille, 0.9);
                     for (a, c) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
                         self.canvas.fill_round_rect(ox + a * (q + g), oy + c * (q + g), q, q, q * 0.12, accent, 1.0);
                     }
@@ -1106,13 +1122,13 @@ impl Dock {
                     if it.icon.is_some() {
                         self.app_icon(it, x, y, sz);
                     } else {
-                        self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, [58, 58, 66], 0.9);
+                        self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, if clair { pastille } else { [58, 58, 66] }, 0.9);
                         self.glyph('\u{E896}', x + sz / 2.0, y + sz / 2.0, sz * 0.46, white, 1.0);
                     }
                 }
                 Kind::Trash if it.icon.is_some() => self.app_icon(it, x, y, sz),
                 Kind::Trash => {
-                    self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, [58, 58, 66], 0.9);
+                    self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, if clair { pastille } else { [58, 58, 66] }, 0.9);
                     self.glyph('\u{E74D}', x + sz / 2.0, y + sz / 2.0, sz * 0.46, white, 1.0);
                 }
                 Kind::App { wins, .. } => {
@@ -1125,15 +1141,15 @@ impl Dock {
                         let r = 2.4 * s;
                         let dw = if active { 10.0 * s } else { 4.8 * s };
                         let op = if reduced { 0.35 } else if active { 1.0 } else { 0.75 };
-                        self.canvas.fill_round_rect(x + sz / 2.0 - dw / 2.0, bg_y + bg_h - pad * 0.55 - r, dw, r * 2.0, r, [255, 255, 255], op);
+                        self.canvas.fill_round_rect(x + sz / 2.0 - dw / 2.0, bg_y + bg_h - pad * 0.55 - r, dw, r * 2.0, r, lk.fg, op);
                     }
                 }
                 Kind::Minimized(_) => {
                     // Icône un peu plus petite, sur une vignette, avec un trait « réduite ».
-                    self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.2, [255, 255, 255], 0.10);
+                    self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.2, lk.fg, 0.10);
                     let isz = sz * 0.72;
                     self.app_icon(it, x + (sz - isz) / 2.0, y + (sz - isz) / 2.0, isz);
-                    self.canvas.fill_round_rect(x + sz * 0.3, y + sz - 5.0 * s, sz * 0.4, 2.4 * s, 1.2 * s, [255, 255, 255], 0.8);
+                    self.canvas.fill_round_rect(x + sz * 0.3, y + sz - 5.0 * s, sz * 0.4, 2.4 * s, 1.2 * s, lk.fg, 0.8);
                 }
                 Kind::Perf(n, _) => {
                     let (fx, fy) = (x.round() as i32, bg_y.round().max(0.0) as i32);
@@ -1143,7 +1159,7 @@ impl Dock {
                         let fond = (fy..fy + fh).flat_map(|j| self.canvas.px[(j * larg + fx) as usize..(j * larg + fx + fw) as usize].to_vec()).collect();
                         self.fonds.push((fx, fy, fw, fond));
                         if let Some(t) = self.tuiles.get(*n) {
-                            perf::tuile_dock(&mut self.canvas, &mut self.text, t, fx as f32, fy as f32 + fh as f32 / 2.0, b);
+                            perf::tuile_dock(&mut self.canvas, &mut self.text, t, fx as f32, fy as f32 + fh as f32 / 2.0, b, lk.fg);
                         }
                     }
                 }
@@ -1163,7 +1179,7 @@ impl Dock {
                     self.regular.draw(&mut self.canvas, x + (sz - dw) / 2.0, mid_y + 1.0 * s, &date, ds, white, 0.75, &all);
                 }
                 Kind::ShowDesktop => {
-                    self.canvas.fill_round_rect(x + sz / 2.0 - 0.6 * s, bg_y + pad, 1.2 * s, b, 0.0, [255, 255, 255], 0.3);
+                    self.canvas.fill_round_rect(x + sz / 2.0 - 0.6 * s, bg_y + pad, 1.2 * s, b, 0.0, lk.fg, 0.3);
                 }
             }
             if let (Some(p), false) = (&it.badge, dragged) {
@@ -1501,7 +1517,10 @@ fn menu(hwnd: HWND, i: usize) {
                         appmenu::commande(*h, *sc);
                     }
                 }
-                1 => stash::open(&path),
+                1 => match key.strip_prefix("uwp:").filter(|i| i.contains('!')) {
+                    Some(id) => stash::open(std::path::Path::new(&format!("shell:AppsFolder\\{id}"))),
+                    None => stash::open(&path),
+                },
                 2 => {
                     let p = lien_web.as_ref().unwrap_or(&path).display().to_string();
                     changer_epingles(&ecran, |v| {
@@ -1921,8 +1940,9 @@ pub(crate) mod tests {
             let wins = if ouverte { vec![HWND((0x7000_0000 + i) as *mut c_void)] } else { Vec::new() };
             d.items.push(Item::new(Kind::App { key: nom.clone(), path: PathBuf::new(), pinned, wins, ailleurs: Vec::new() }, nom, Some(Arc::new(icone))));
         }
-        d.items.push(Item::new(Kind::Downloads, "Downloads", None));
-        d.items.push(Item::new(Kind::Trash, "Recycle Bin", None));
+        let n = d.items.iter().position(|i| matches!(i.kind, Kind::App { pinned: false, .. })).unwrap_or(d.items.len());
+        d.items.insert(n, Item::new(Kind::Downloads, "Downloads", None));
+        d.items.insert(n + 1, Item::new(Kind::Trash, "Recycle Bin", None));
         d.tuiles = perf::tuiles(&config::get().perf_mesures, mesures);
         d.items.extend(d.tuiles.iter().enumerate().map(|(i, t)| Item::new(Kind::Perf(i, t.largeur()), t.bulle(), None)));
         for k in [Kind::TrayChevron, Kind::TrayNet, Kind::TrayVol, Kind::ShowDesktop] {
@@ -1976,6 +1996,20 @@ pub(crate) mod tests {
         let complet = mesurer(50, &mut || d.draw());
         println!("image : {tuiles:.2} ms (dock entier : {complet:.2} ms)");
         assert_eq!(d.fonds.len(), d.tuiles.len());
+    }
+
+    /// Le dock dans chaque couleur : `rendu_couleurs -- --ignored`, comme ci-dessous.
+    #[test]
+    #[ignore]
+    fn rendu_couleurs() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        use config::IlotCouleur::*;
+        for (n, (c, o)) in [(Noir, 62), (Graphite, 64), (Clair, 80), (Accent, 90), (Translucide, 64)].into_iter().enumerate() {
+            config::update(|k| (k.dock_couleur, k.dock_opacite, k.dock_perf) = (c, o, true));
+            let mesures = crate::perf::tests::exemple();
+            let applis = [("A", true), ("B", true), ("C", false)].map(|(n, o)| (n.to_string(), Image { w: 1, h: 1, px: vec![0xFF40_90E0] }, o, o));
+            crate::render::enregistrer(&vitrine(applis.into(), &mesures), &format!("couleur{n}"));
+        }
     }
 
     /// Dessine le dock de chaque écran hors écran :

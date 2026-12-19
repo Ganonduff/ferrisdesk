@@ -253,7 +253,7 @@ pub fn icone(c: &mut Canvas, tuile: &Tuile, cx: f32, cy: f32, t: f32, fg: [u8; 3
     let ph = PHASES.with(|p| p.borrow().0);
     let u = t / 24.0;
     let lw = (1.5 * u).max(1.1);
-    let coul = tuile.couleur();
+    let coul = lisible(tuile.couleur(), fg);
     let trait_op = 0.82 * op;
     match tuile.icone {
         Icone::Cpu => {
@@ -341,6 +341,7 @@ pub fn icone(c: &mut Canvas, tuile: &Tuile, cx: f32, cy: f32, t: f32, fg: [u8; 3
             let deux = r && e;
             let fleches = [(r, 1.0, if deux { -5.2 } else { 0.0 }, ph.recu, ph.act_recu, [90, 205, 250]), (e, -1.0, if deux { 5.2 } else { 0.0 }, ph.envoye, ph.act_envoye, [150, 224, 110])];
             for (la, sens, dx, phase, act, coul) in fleches {
+                let coul = lisible(coul, fg);
                 if !la {
                     continue;
                 }
@@ -364,13 +365,22 @@ pub fn icone(c: &mut Canvas, tuile: &Tuile, cx: f32, cy: f32, t: f32, fg: [u8; 3
 const TOUT: &dyn Fn(i32, i32) -> bool = &|_, _| true;
 
 fn couleur_ligne(temp: Option<f32>, fg: [u8; 3]) -> [u8; 3] {
-    temp.map(couleur_temp).unwrap_or(fg)
+    temp.map(|t| lisible(couleur_temp(t), fg)).unwrap_or(fg)
+}
+
+/// Couleur assombrie quand le fond est clair (donc le texte sombre), pour rester lisible.
+fn lisible(rgb: [u8; 3], fg: [u8; 3]) -> [u8; 3] {
+    if fg[0] < 128 {
+        rgb.map(|v| (v as f32 * 0.6) as u8)
+    } else {
+        rgb
+    }
 }
 
 /// Une tuile du dock : icône à gauche, une ou deux valeurs à droite. `b` : taille d'une icône du dock.
-pub fn tuile_dock(c: &mut Canvas, text: &mut Text, t: &Tuile, x: f32, mid_y: f32, b: f32) {
+pub fn tuile_dock(c: &mut Canvas, text: &mut Text, t: &Tuile, x: f32, mid_y: f32, b: f32, fg: [u8; 3]) {
     let cote = b * 0.56;
-    icone(c, t, x + cote / 2.0, mid_y, cote, [240, 240, 245], 1.0);
+    icone(c, t, x + cote / 2.0, mid_y, cote, fg, 1.0);
     let tx = x + cote + b * 0.1;
     let deux = t.lignes.len() > 1;
     let fs = b * if deux { 0.245 } else { 0.28 };
@@ -378,7 +388,7 @@ pub fn tuile_dock(c: &mut Canvas, text: &mut Text, t: &Tuile, x: f32, mid_y: f32
     let haut = mid_y - pas * t.lignes.len() as f32 / 2.0 - fs * 0.06;
     for (i, (s, temp)) in t.lignes.iter().enumerate() {
         let op = if i == 0 || temp.is_some() || matches!(t.icone, Icone::Reseau(..)) { 1.0 } else { 0.7 };
-        text.draw(c, tx, haut + pas * i as f32, s, fs, couleur_ligne(*temp, [240, 240, 245]), op, TOUT);
+        text.draw(c, tx, haut + pas * i as f32, s, fs, couleur_ligne(*temp, fg), op, TOUT);
     }
 }
 
@@ -520,7 +530,7 @@ pub(crate) mod tests {
             }
             let mut x = 12.0;
             for t in &t {
-                tuile_dock(&mut c, &mut text, t, x, 36.0 + k as f32 * 58.0, 48.0);
+                tuile_dock(&mut c, &mut text, t, x, 36.0 + k as f32 * 58.0, 48.0, [240, 240, 245]);
                 x += t.largeur() * 48.0 + 10.0;
             }
         }

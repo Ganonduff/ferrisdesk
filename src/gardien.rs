@@ -17,11 +17,12 @@ use serde::{Deserialize, Serialize};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_COPY_ALLOWED};
+use windows::Win32::System::JobObjects::IsProcessInJob;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEDIR, SHCNF_PATHW};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
 
-use crate::{config, corbeille, dock, enclos, journal, stash};
+use crate::{bureau, config, corbeille, dock, enclos, journal, stash};
 
 /// Code de sortie d'un Ferrisdesk qui se relance aussitôt (mise à jour).
 pub const CODE_RELANCE: i32 = 77;
@@ -60,6 +61,22 @@ fn deplacer(de: &Path, vers: &Path) -> bool {
     unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVEFILE_COPY_ALLOWED).is_ok() }
 }
 
+/// Comme `deplacer`, mais insiste 2 s si le fichier est occupé : l'Explorateur (ou l'antivirus)
+/// ouvre un instant chaque fichier qui vient d'arriver sur le bureau.
+fn deplacer_patiemment(de: &Path, vers: &Path) -> bool {
+    let debut = Instant::now();
+    loop {
+        if deplacer(de, vers) {
+            return true;
+        }
+        let occupe = std::io::Error::last_os_error().raw_os_error().is_some_and(|e| matches!(e, 5 | 32 | 33));
+        if !occupe || debut.elapsed() > Duration::from_secs(2) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// `nom` dans `dossier`, ou « nom (2) » s'il est déjà pris.
 fn libre(dossier: &Path, nom: &str) -> PathBuf {
     let p = dossier.join(nom);
@@ -82,7 +99,7 @@ fn sortir(enclos: &Path, bureau: &Path, liste: &Path) -> (usize, usize) {
             let cible = libre(bureau, &nom);
             reg.sorties.retain(|s| s.bureau != cible);
             reg.sorties.push(Sortie { enclos: d.file_name().to_string_lossy().into_owned(), nom, bureau: cible.clone() });
-            if ecrire(liste, &reg) && deplacer(&f, &cible) {
+            if ecrire(liste, &reg) && deplacer_patiemment(&f, &cible) {
                 faits += 1;
             } else {
                 reg.sorties.pop();
@@ -107,7 +124,7 @@ fn rentrer(enclos: &Path, liste: &Path, connus: &[String]) -> (usize, usize) {
         }
         let dir = enclos.join(&s.enclos);
         let _ = std::fs::create_dir_all(&dir);
-        let ok = deplacer(&s.bureau, &libre(&dir, &s.nom));
+        let ok = deplacer_patiemment(&s.bureau, &libre(&dir, &s.nom));
         if ok {
             faits += 1;
         } else {
@@ -222,6 +239,64 @@ pub fn lancer() {
     lancer_gardien("--lancer-gardien", std::process::id());
 }
 
+/// Déjà relancé par l'Explorateur : ne pas recommencer.
+const DETACHE: &str = "--detache";
+
+/// Un programme lancé depuis un autre peut être enfermé avec lui dans un « job » : Windows
+/// ferme alors les deux ensemble, gardien compris (par exemple quand une appli du Store se
+/// met à jour). Dans ce cas, Ferrisdesk se fait relancer par l'Explorateur, hors de ce job.
+/// Vrai si un autre Ferrisdesk prend la suite. (COM n'a pas besoin d'être initialisé avant.)
+pub fn se_detacher(args: &[String]) -> bool {
+    // En administrateur, l'Explorateur nous relancerait sans ces droits.
+    if args.iter().any(|a| a == DETACHE) || !dans_un_job() || parent_explorateur() || instance_ouverte() || administrateur() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let suite: String = args.iter().skip(1).map(|a| format!("{a} ")).collect::<String>() + DETACHE;
+    let r = unsafe {
+        let com = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED).is_ok();
+        let r = bureau::lancer_par_explorateur(&exe, &suite);
+        if com {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+        r
+    };
+    match r {
+        Ok(()) => journal::log("Lancé par un programme qui pourrait nous fermer avec lui : relance par l'Explorateur"),
+        Err(ref e) => journal::log(&format!("Toujours lié au programme qui nous a lancés ({e})")),
+    }
+    r.is_ok()
+}
+
+fn dans_un_job() -> bool {
+    let mut r = windows::Win32::Foundation::BOOL(0);
+    unsafe { IsProcessInJob(GetCurrentProcess(), HANDLE::default(), &mut r).is_ok() && r.as_bool() }
+}
+
+/// Lancé par l'Explorateur (double-clic, démarrage de Windows) : son job ne nous ferme pas.
+fn parent_explorateur() -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    unsafe {
+        let Ok(h) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut tous = Vec::new();
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ok = Process32FirstW(h, &mut e).is_ok();
+        while ok {
+            let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+            tous.push((e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..n])));
+            ok = Process32NextW(h, &mut e).is_ok();
+        }
+        let _ = CloseHandle(h);
+        let moi = std::process::id();
+        let parent = tous.iter().find(|p| p.0 == moi).map(|p| p.1);
+        tous.iter().any(|p| Some(p.0) == parent && p.2.eq_ignore_ascii_case("explorer.exe"))
+    }
+}
+
+fn administrateur() -> bool {
+    unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
+}
+
 fn instance_ouverte() -> bool {
     unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, INSTANCE).map(|h| CloseHandle(h)).is_ok() }
 }
@@ -312,6 +387,21 @@ mod tests {
         assert_eq!(rentrer(&e, &l, &["1".into()]), (1, 0));
         assert_eq!(lu(e.join("1/a.txt")), "a1");
         assert_eq!(fs::read_dir(&b).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn fichier_occupe_un_instant() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (e, b, l) = essai("occupe");
+        sortir(&e, &b, &l);
+        let tenu = fs::OpenOptions::new().read(true).share_mode(1).open(b.join("Dossier/x")).unwrap();
+        let tenu2 = fs::OpenOptions::new().read(true).share_mode(1).open(b.join("a (2).txt")).unwrap();
+        let fil = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop((tenu, tenu2));
+        });
+        assert_eq!(rentrer(&e, &l, &["1".into(), "2".into()]), (3, 0));
+        fil.join().unwrap();
     }
 
     #[test]

@@ -180,7 +180,12 @@ pub struct Config {
     pub ilot_opacite: u32,
     pub ilot_date: bool,
     pub ilot_secondes: bool,
+    /// Le morceau en cours est épinglé dans l'îlot replié (l'onglet Lecture reste toujours là).
     pub ilot_media: bool,
+    /// Cloche à gauche de l'heure, et onglet Notifications.
+    pub ilot_notifs: bool,
+    /// Chaque nouvelle notification s'annonce quelques secondes dans l'îlot replié.
+    pub ilot_notif_annonce: bool,
     pub ilot_batterie: bool,
     /// La molette sur l'îlot change le volume.
     pub ilot_molette: bool,
@@ -203,6 +208,9 @@ pub struct Config {
     pub ilot_discret: Vec<String>,
     /// Applis épinglées dans l'onglet Applis de l'îlot (« sys:calc »... ou un chemin).
     pub ilot_apps: Vec<String>,
+    /// 0 : réglages d'avant l'arrivée de la Capture dans cette liste (elle y est ajoutée une fois).
+    #[serde(default)]
+    pub ilot_apps_version: u32,
     /// Applis épinglées dans la pilule, à gauche / à droite de l'heure (visibles au repos).
     pub ilot_pilule_gauche: Vec<String>,
     pub ilot_pilule_droite: Vec<String>,
@@ -218,6 +226,9 @@ pub struct Config {
     pub dock: bool,
     /// Taille des icônes du dock, en pixels à 100 %.
     pub dock_taille: u32,
+    /// Couleur du fond (les mêmes que l'îlot) et son opacité, en %.
+    pub dock_couleur: IlotCouleur,
+    pub dock_opacite: u32,
     /// Les icônes grossissent sous la souris.
     pub dock_loupe: bool,
     /// Montrer aussi chaque fenêtre réduite à droite du dock (comme macOS).
@@ -301,6 +312,8 @@ impl Default for Config {
             ilot_date: false,
             ilot_secondes: false,
             ilot_media: true,
+            ilot_notifs: true,
+            ilot_notif_annonce: true,
             ilot_batterie: true,
             ilot_molette: true,
             ilot_ligne: false,
@@ -312,7 +325,8 @@ impl Default for Config {
             pomodoro_travail: 25,
             pomodoro_pause: 5,
             ilot_discret: Vec::new(),
-            ilot_apps: ["sys:calc", "sys:taskmgr", "sys:desktop", "sys:explorer", "sys:terminal", "sys:settings"].iter().map(|s| s.to_string()).collect(),
+            ilot_apps: ["sys:calc", "sys:taskmgr", "sys:desktop", "sys:explorer", "sys:terminal", "sys:capture", "sys:settings"].iter().map(|s| s.to_string()).collect(),
+            ilot_apps_version: 1,
             ilot_pilule_gauche: Vec::new(),
             ilot_pilule_droite: Vec::new(),
             ilot_perf: false,
@@ -322,6 +336,8 @@ impl Default for Config {
             meteo_lon: 0.0,
             dock: true,
             dock_taille: 48,
+            dock_couleur: IlotCouleur::Noir,
+            dock_opacite: 62,
             dock_loupe: true,
             dock_reduites: true,
             dock_auto: false,
@@ -391,6 +407,13 @@ impl Config {
         self.pomodoro_travail = self.pomodoro_travail.clamp(5, 90);
         self.pomodoro_pause = self.pomodoro_pause.clamp(1, 30);
         self.dock_taille = self.dock_taille.clamp(28, 96);
+        self.dock_opacite = self.dock_opacite.clamp(30, 100);
+        if self.ilot_apps_version == 0 {
+            self.ilot_apps_version = 1;
+            if !self.ilot_apps.iter().any(|a| a == "sys:capture") {
+                self.ilot_apps.push("sys:capture".into());
+            }
+        }
         self
     }
 }

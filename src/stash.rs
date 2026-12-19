@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -340,6 +340,30 @@ fn file_icon(path: &Path) -> Option<Image> {
         let img = icon_to_image(sfi.hIcon);
         let _ = DestroyIcon(sfi.hIcon);
         img
+    }
+}
+
+/// `id` est-il une appli du menu Démarrer (qu'on peut donc lancer) ?
+pub(crate) fn appli_existe(id: &str) -> bool {
+    let p = wide(std::ffi::OsStr::new(&format!("shell:AppsFolder\\{id}")));
+    !id.is_empty() && unsafe { SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(p.as_ptr()), None) }.is_ok()
+}
+
+/// L'icône d'une appli du Store (par son identifiant), celle du menu Démarrer : sa fenêtre,
+/// tenue par Windows (ApplicationFrameHost), n'en donne aucune.
+pub(crate) fn icone_appli(id: &str) -> Option<Image> {
+    let p = wide(std::ffi::OsStr::new(&format!("shell:AppsFolder\\{id}")));
+    unsafe {
+        let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None).ok()?;
+        let bmp = f.GetImage(SIZE { cx: 48, cy: 48 }, SIIGBF_ICONONLY).ok()?;
+        let mut bm = BITMAP::default();
+        GetObjectW(bmp, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void));
+        let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
+        let dc = GetDC(HWND::default());
+        let px = bitmap_bits(dc, bmp, w, h); // déjà prémultipliée
+        ReleaseDC(HWND::default(), dc);
+        let _ = DeleteObject(bmp);
+        (w > 0 && h > 0 && px.iter().any(|p| p >> 24 != 0)).then_some(Image { w, h, px })
     }
 }
 

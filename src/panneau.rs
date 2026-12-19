@@ -381,14 +381,14 @@ impl Panneau {
             Some(Act::Mois(m)) => Some(m),
             _ => None,
         };
-        let zones = widgets::dessiner_calendrier(&mut c, &mut self.text, &mut self.bold, &mut self.glyphes, s, self.mois, survol);
+        let zones = widgets::dessiner_calendrier(&mut c, &mut self.text, &mut self.bold, &mut self.glyphes, s, [240, 240, 245], true, self.mois, survol);
         for y in 0..c.h {
             for x in 0..c.w {
                 self.canvas.blend_premul(x, y + haut as i32, c.px[(y * c.w + x) as usize], 1.0);
             }
         }
         self.zones.extend(zones.into_iter().map(|(r, m)| ((r.0, r.1 + haut, r.2, r.3), Act::Mois(m))));
-        self.lien(3, hf - 38.0 * s, wf, tr("Notifications de Windows", "Windows notifications"));
+        self.lien(3, hf - 38.0 * s, wf, tr("Notifications", "Notifications"));
     }
 
     fn presenter(&mut self) {
@@ -487,7 +487,9 @@ fn agir(a: Act) {
             match n {
                 1 => extras::open_uri(w!("ms-settings:sound")),
                 2 => extras::open_uri(w!("ms-settings:network")),
-                _ => extras::keys(&[0x5B, b'N' as u16]), // Win + N
+                // Dans l'îlot ; sans lui, le panneau de Windows (Win + N).
+                _ if crate::ilot::ouvrir_notifs() => {}
+                _ => extras::keys(&[0x5B, b'N' as u16]),
             }
         }
     }

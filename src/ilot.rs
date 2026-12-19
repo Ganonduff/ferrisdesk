@@ -1,7 +1,9 @@
 //! L'îlot : une pilule (ou une encoche, ou une barre) en haut de l'écran,
 //! qui montre l'heure, le morceau en cours, la batterie, un minuteur, l'étagère...
 //! Au clic, il s'ouvre en un panneau à onglets :
-//! - Accueil : morceau en cours (pochette, lecture/pause) ou grande heure, et volume ;
+//! - Heure : grande heure, date, prochains événements et calendrier ;
+//! - Lecture : morceau en cours (pochette, lecture/pause), volume, épinglage dans la pilule ;
+//! - Notifications de Windows : les lire, ouvrir leur appli, les effacer (notifs.rs) ;
 //! - Minuteur : compte à rebours, Pomodoro, chronomètre ;
 //! - Étagère : fichiers déposés sur l'îlot, à rouvrir ou à glisser ailleurs ;
 //! - Presse-papiers : les derniers textes copiés ;
@@ -29,6 +31,7 @@ use crate::config::{self, IlotCouleur, IlotPosition, IlotStyle};
 use crate::extras::{self, Controls, Mode, Timer, TimerEvent};
 use crate::i18n::{langue, tr};
 use crate::media::{self, Cmd, Media};
+use crate::notifs::{self, Notif};
 use crate::render::{Canvas, Text};
 use crate::{ecrans, reglages, stash, trayhost, Surface};
 
@@ -36,11 +39,33 @@ use crate::{ecrans, reglages, stash, trayhost, Surface};
 pub const WM_ISLAND_MEDIA: u32 = WM_APP + 9;
 /// L'état du Wi-Fi / Bluetooth / luminosité a été relu.
 const WM_ISLAND_CTRL: u32 = WM_APP + 10;
+/// Les notifications ont changé ; wparam = celle qui vient d'arriver, ou 0.
+const WM_ISLAND_NOTIF: u32 = WM_APP + 11;
+/// Ouvrir les réglages sur le champ de la ville (hors d'un `with`).
+const WM_ISLAND_VILLE: u32 = WM_APP + 12;
 const WM_ISLAND_CLOSE: u32 = WM_APP + 20;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const ANIM_TIMER: usize = 1;
 const CLOCK_TIMER: usize = 2;
 const SHELF_MAX: usize = 30;
+/// Durée de l'annonce d'une nouvelle notification dans la pilule.
+const ANNONCE_MS: u128 = 6000;
+
+// Numéros des onglets.
+const P_LECTURE: u8 = 0;
+const P_MINUTEUR: u8 = 1;
+const P_ETAGERE: u8 = 2;
+const P_PRESSE: u8 = 3;
+const P_CONTROLES: u8 = 4;
+const P_APPLIS: u8 = 5;
+const P_METEO: u8 = 6;
+const P_SYSTEME: u8 = 7;
+const P_NOTIFS: u8 = 8;
+const P_CACHEES: u8 = 9;
+const P_HEURE: u8 = 10;
+
+/// Raccourcis système proposés dans l'onglet Applis.
+const SYSTEME: [&str; 7] = ["sys:calc", "sys:taskmgr", "sys:desktop", "sys:explorer", "sys:terminal", "sys:capture", "sys:settings"];
 
 type R4 = (f32, f32, f32, f32);
 
@@ -70,6 +95,10 @@ const IC_APPS: char = '\u{E71D}';
 const IC_CLOUD: char = '\u{E753}';
 const IC_SYS: char = '\u{E9D9}';
 const IC_NOTIF: char = '\u{EA8F}';
+const IC_HEURE: char = '\u{E787}';
+const IC_CACHEES: char = '\u{E70E}';
+const IC_EPINGLE: char = '\u{E718}';
+const IC_FERMER: char = '\u{E711}';
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
@@ -99,9 +128,19 @@ enum Act {
     AppAdd,
     /// Appli épinglée dans la pilule repliée (index dans `pill_apps`).
     PillApp(usize),
-    /// Icône de notification d'une appli, et le centre de notifications de Windows.
+    /// Icône de la zone de notification (appli cachée).
     Notif(usize),
-    Centre,
+    /// Clic sur un élément de la pilule : ouvre son onglet (ou replie s'il est déjà ouvert).
+    Ouvrir(u8),
+    Mois(i32),
+    /// Montrer ou non le morceau en cours dans l'îlot replié.
+    EpinglerMedia,
+    /// Notification de Windows (son identifiant) : ouvrir l'appli, l'effacer.
+    NotifOuvrir(u32),
+    NotifRetirer(u32),
+    NotifsVider,
+    NotifsAcces,
+    Ville,
 }
 
 /// Valeur animée par un ressort (léger rebond à l'arrivée).
@@ -151,6 +190,12 @@ struct Island {
     left_at: Option<Instant>,
     vol_flash: Option<Instant>,
     clip_flash: Option<Instant>,
+    /// Notification annoncée dans la pilule, et depuis quand.
+    annonce: Option<(Instant, Notif)>,
+    /// Première notification affichée dans l'onglet (défilement à la molette).
+    notif_defil: usize,
+    /// Mois affiché par le calendrier (0 = actuel).
+    mois: i32,
     vol: (f32, bool),
     media: Media,
     hidden: bool,
@@ -227,10 +272,31 @@ fn partager() {
     });
 }
 
-/// Les icônes de notification ont changé (onglet Notifications).
+/// Ouvre l'onglet Notifications de l'îlot (celui de l'écran de la souris). Faux si
+/// l'îlot ou ses notifications sont désactivés.
+pub fn ouvrir_notifs() -> bool {
+    let c = config::get();
+    let tous = ilots();
+    if !c.ilot || !c.ilot_notifs || tous.is_empty() {
+        return false;
+    }
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    let ici = IL.with(|s| s.try_borrow().ok().and_then(|g| g.iter().find(|i| unsafe { PtInRect(&i.mon, p) }.as_bool()).map(|i| i.hwnd)));
+    let _p = pour(ici.unwrap_or(tous[0]));
+    with(|i| {
+        i.page = P_NOTIFS;
+        i.hold_open(8);
+    });
+    true
+}
+
+/// Les icônes de la zone de notification ont changé (onglet Applis cachées).
 pub fn icones_changees() {
     chacun(|i| {
-        if i.expanded && i.page == 8 {
+        if i.expanded && i.page == P_CACHEES {
             i.start_anim();
         }
     });
@@ -264,6 +330,7 @@ pub fn config_changed() {
     let chef = ilots().first().copied();
     if let Some(h) = chef {
         media::start(h, WM_ISLAND_MEDIA);
+        notifs::start(h, WM_ISLAND_NOTIF);
         crate::sysinfo::start_perf();
         crate::sysinfo::start_meteo();
     }
@@ -325,11 +392,14 @@ impl Island {
             left_at: Some(Instant::now()),
             vol_flash: None,
             clip_flash: None,
+            annonce: None,
+            notif_defil: 0,
+            mois: 0,
             vol: media::volume().unwrap_or((0.5, false)),
             media: media::current(),
             hidden: false,
             clock: String::new(),
-            page: 0,
+            page: P_HEURE,
             timer,
             timer_done,
             shelf,
@@ -490,18 +560,23 @@ pub(crate) fn fullscreen_app(mon: &RECT) -> bool {
 // ---------------------------------------------------------------------------
 // Couleurs
 
-struct Look {
-    bg: [u8; 3],
-    alpha: f32,
-    fg: [u8; 3],
+pub(crate) struct Look {
+    pub bg: [u8; 3],
+    pub alpha: f32,
+    pub fg: [u8; 3],
     accent: [u8; 3],
 }
 
 fn look() -> Look {
     let c = config::get();
-    let a = c.ilot_opacite as f32 / 100.0;
+    look_de(c.ilot_couleur, c.ilot_opacite)
+}
+
+/// Les couleurs d'un fond (îlot ou dock) et de ce qui s'écrit dessus.
+pub(crate) fn look_de(couleur: IlotCouleur, opacite: u32) -> Look {
+    let a = opacite as f32 / 100.0;
     let accent = reglages::accent();
-    match c.ilot_couleur {
+    match couleur {
         IlotCouleur::Noir => Look { bg: [0, 0, 0], alpha: a, fg: [255, 255, 255], accent },
         IlotCouleur::Graphite => Look { bg: [42, 42, 46], alpha: a, fg: [255, 255, 255], accent },
         IlotCouleur::Clair => Look { bg: [246, 246, 248], alpha: a, fg: [22, 22, 26], accent },
@@ -552,22 +627,26 @@ impl Island {
     /// Onglets du panneau (selon les options).
     fn pages(&self) -> Vec<(u8, char)> {
         let cfg = config::get();
-        let mut v = vec![(0, IC_HOME), (5, IC_APPS), (1, IC_TIMER)];
+        let mut v = vec![(P_HEURE, IC_HEURE), (P_LECTURE, IC_HOME), (P_APPLIS, IC_APPS)];
+        if cfg.ilot_notifs {
+            v.push((P_NOTIFS, IC_NOTIF));
+        }
+        v.push((P_MINUTEUR, IC_TIMER));
         if cfg.ilot_etagere {
-            v.push((2, IC_SHELF));
+            v.push((P_ETAGERE, IC_SHELF));
         }
         if cfg.ilot_presse {
-            v.push((3, IC_CLIP));
+            v.push((P_PRESSE, IC_CLIP));
         }
         if cfg.ilot_meteo {
-            v.push((6, IC_CLOUD));
+            v.push((P_METEO, IC_CLOUD));
         }
-        // Le dock laisse l'heure ou la zone de notification à l'îlot.
-        if trayhost::running() && !(cfg.dock_zone && cfg.dock_heure) {
-            v.push((8, IC_NOTIF));
+        // Les applis cachées de la zone de notification, quand le dock ne les montre pas.
+        if trayhost::running() && !(cfg.dock && cfg.dock_zone) {
+            v.push((P_CACHEES, IC_CACHEES));
         }
-        v.push((7, IC_SYS));
-        v.push((4, IC_CTRL));
+        v.push((P_SYSTEME, IC_SYS));
+        v.push((P_CONTROLES, IC_CTRL));
         v
     }
 
@@ -579,7 +658,7 @@ impl Island {
         self.mon = e.rect;
         let k = self.k;
         let mw = self.mon.right - self.mon.left;
-        let (w, h) = if cfg.ilot_style == IlotStyle::Barre { (mw, (290.0 * k) as i32) } else { ((560.0 * k) as i32, (262.0 * k) as i32) };
+        let (w, h) = if cfg.ilot_style == IlotStyle::Barre { (mw, (356.0 * k) as i32) } else { ((560.0 * k) as i32, (326.0 * k) as i32) };
         let x = if cfg.ilot_style == IlotStyle::Barre {
             self.mon.left
         } else {
@@ -605,7 +684,9 @@ impl Island {
     }
 
     fn expanded_size(&self) -> (f32, f32) {
-        (440.0 * self.k, 236.0 * self.k)
+        // Le calendrier et la liste des notifications demandent plus de hauteur.
+        let h = if matches!(self.page, P_HEURE | P_NOTIFS) { 300.0 } else { 236.0 };
+        (440.0 * self.k, h * self.k)
     }
 
     /// Éléments de la pilule repliée, avec leur largeur.
@@ -617,6 +698,9 @@ impl Island {
         let clip_flash = self.clip_flash.is_some_and(|t| t.elapsed().as_millis() < 1500);
         if vol_flash {
             out.push((4u8, 86.0 * k));
+        } else if let Some((_, n)) = self.annonce.as_ref().filter(|a| a.0.elapsed().as_millis() < ANNONCE_MS) {
+            let t = ligne_annonce(n);
+            out.push((11, 28.0 * k + self.bold.measure(&t, 12.5 * k).min(230.0 * k)));
         } else if clip_flash {
             out.push((7, 20.0 * k + self.bold.measure(tr("Copié", "Copied"), 12.5 * k)));
         } else if cfg.ilot_media && self.media.present() {
@@ -633,6 +717,11 @@ impl Island {
         let nl = cfg.ilot_pilule_gauche.len();
         for i in 0..nl.min(40) {
             out.push((100 + i as u8, 20.0 * k));
+        }
+        // La cloche, juste à gauche de l'heure.
+        if cfg.ilot_notifs {
+            let n = notifs::compte().0;
+            out.push((10, 16.0 * k + if n > 0 { 4.0 * k + self.text.measure(&nombre(n), 12.0 * k) } else { 0.0 }));
         }
         out.push((2, self.bold.measure(&clock, 13.0 * k)));
         for i in nl..self.pill_apps.len().min(40) {
@@ -727,11 +816,12 @@ impl Island {
         moving |= self.h.step(th);
         moving |= self.open.step(if self.expanded { 100.0 } else { 0.0 });
         let flash = self.vol_flash.is_some_and(|t| t.elapsed().as_millis() < 1600) || self.clip_flash.is_some_and(|t| t.elapsed().as_millis() < 1600);
+        let annonce = self.annonce.as_ref().is_some_and(|a| a.0.elapsed().as_millis() < ANNONCE_MS + 100);
         let waiting = self.left_at.is_some_and(|t| Instant::now().saturating_duration_since(t).as_millis() < 1400) && (self.expanded || cfg.ilot_ligne);
         // Le chronomètre affiche les dixièmes quand son onglet est ouvert.
-        let live_chrono = self.expanded && self.page == 1 && self.timer.as_ref().is_some_and(|t| t.mode == Mode::Chrono && t.running);
+        let live_chrono = self.expanded && self.page == P_MINUTEUR && self.timer.as_ref().is_some_and(|t| t.mode == Mode::Chrono && t.running);
         self.draw();
-        if !moving && !hover_moving && !flash && !waiting && !live_chrono {
+        if !moving && !hover_moving && !flash && !annonce && !waiting && !live_chrono {
             unsafe {
                 let _ = KillTimer(self.hwnd, ANIM_TIMER);
             }
@@ -767,7 +857,7 @@ impl Island {
             match t.update(cfg.pomodoro_travail, cfg.pomodoro_pause) {
                 Some(TimerEvent::Finished) => {
                     self.timer_done = Some(Instant::now());
-                    self.page = 1;
+                    self.page = P_MINUTEUR;
                     if cfg.ilot_son {
                         extras::chime();
                     }
@@ -777,7 +867,7 @@ impl Island {
                     if cfg.ilot_son {
                         extras::chime();
                     }
-                    self.page = 1;
+                    self.page = P_MINUTEUR;
                     self.hold_open(4);
                 }
                 None => {}
@@ -799,15 +889,53 @@ impl Island {
 
     // --- actions ------------------------------------------------------------
 
+    /// Relit ce que montre l'onglet ouvert.
+    fn preparer(&mut self) {
+        self.vol = media::volume().unwrap_or(self.vol);
+        self.mois = 0;
+        self.notif_defil = 0;
+        match self.page {
+            P_CONTROLES => extras::controls_refresh(self.hwnd, WM_ISLAND_CTRL),
+            P_HEURE => crate::agenda::refresh(false, self.hwnd, WM_ISLAND_MEDIA),
+            _ => {}
+        }
+    }
+
     fn perform(&mut self, a: Act) {
         let cfg = config::get();
         match a {
             Act::Tab(p) => {
                 self.page = p;
-                if p == 4 {
-                    extras::controls_refresh(self.hwnd, WM_ISLAND_CTRL);
+                self.preparer();
+            }
+            Act::Ouvrir(p) => {
+                self.line = false;
+                if self.expanded && self.page == p {
+                    self.expanded = false;
+                } else {
+                    self.page = p;
+                    self.expanded = true;
+                    self.annonce = None;
+                    self.preparer();
                 }
             }
+            Act::Mois(m) => self.mois = if m == 0 { 0 } else { self.mois + m },
+            Act::EpinglerMedia => {
+                config::update(|c| c.ilot_media = !c.ilot_media);
+                media::prevenir(); // les îlots des autres écrans suivent
+                reglages::refresh();
+            }
+            Act::NotifOuvrir(id) => {
+                notifs::ouvrir(id);
+                self.expanded = false;
+            }
+            Act::NotifRetirer(id) => notifs::retirer(id),
+            Act::NotifsVider => notifs::tout_retirer(),
+            Act::NotifsAcces => extras::open_uri(w!("ms-settings:privacy-notifications")),
+            Act::Ville => unsafe {
+                self.expanded = false;
+                let _ = PostMessageW(self.hwnd, WM_ISLAND_VILLE, WPARAM(0), LPARAM(0));
+            },
             Act::Prev => media::send(Cmd::Prev),
             Act::Play => media::send(Cmd::PlayPause),
             Act::Next => media::send(Cmd::Next),
@@ -878,7 +1006,6 @@ impl Island {
                     launch_app(&id);
                 }
             }
-            Act::Centre => extras::keys(&[0x5B, b'N' as u16]), // Win + N
             Act::AppAdd | Act::ShelfItem(_) | Act::Notif(_) => {}
         }
         self.start_anim();
@@ -1109,16 +1236,45 @@ impl Island {
         let right: Vec<(u8, f32)> = items.iter().copied().filter(|i| matches!(i.0, 3 | 5 | 6 | 8 | 9)).collect();
         let mut rx = cw - 16.0 * k - right.iter().map(|i| i.1 + 14.0 * k).sum::<f32>() + 14.0 * k;
         self.draw_row(lk, &right, &mut rx, cy, 14.0 * k, 1.0);
-        for it in items.into_iter().filter(|i| matches!(i.0, 1 | 2 | 4 | 7)) {
-            let mut x = if it.0 == 2 { (cw - it.1) / 2.0 } else { 16.0 * k };
-            self.draw_row(lk, &[it], &mut x, cy, 0.0, 1.0);
+        for it in items.iter().filter(|i| matches!(i.0, 1 | 4 | 7 | 11)) {
+            let mut x = 16.0 * k;
+            self.draw_row(lk, &[*it], &mut x, cy, 0.0, 1.0);
+        }
+        // Au centre : l'heure, la cloche et les applis épinglées de chaque côté.
+        if let Some(h) = items.iter().position(|i| i.0 == 2) {
+            let gap = 14.0 * k;
+            let autour = |v: &[(u8, f32)]| v.iter().copied().filter(|i| i.0 == 10 || i.0 >= 100).collect::<Vec<_>>();
+            let mut centre = autour(&items[..h]);
+            let mut x = (cw - items[h].1) / 2.0 - centre.iter().map(|i| i.1 + gap).sum::<f32>();
+            centre.push(items[h]);
+            centre.extend(autour(&items[h + 1..]));
+            self.draw_row(lk, &centre, &mut x, cy, gap, 1.0);
         }
     }
 
     fn draw_row(&mut self, lk: &Look, items: &[(u8, f32)], x: &mut f32, cy: f32, gap: f32, op: f32) {
         let k = self.k;
         let cfg = config::get();
+        let barre = cfg.ilot_style == IlotStyle::Barre;
         for &(kind, w) in items {
+            // Chaque élément ouvre l'onglet qui le détaille (quand l'îlot est replié, ou en barre).
+            let onglet = match kind {
+                1 => Some(P_LECTURE),
+                2 => Some(P_HEURE),
+                5 => Some(P_MINUTEUR),
+                6 => Some(P_ETAGERE),
+                8 => Some(P_METEO),
+                9 => Some(P_SYSTEME),
+                10 | 11 => Some(P_NOTIFS),
+                _ => None,
+            };
+            if let Some(p) = onglet.filter(|_| barre || self.open.x < 10.0) {
+                let r = (*x - 6.0 * k, cy - 13.0 * k, w + 12.0 * k, 26.0 * k);
+                if self.hover_act == Some(Act::Ouvrir(p)) {
+                    self.canvas.fill_round_rect(r.0, r.1 + 1.0 * k, r.2, r.3 - 2.0 * k, 12.0 * k, lk.fg, 0.10 * op);
+                }
+                self.buttons.push((r, Act::Ouvrir(p)));
+            }
             match kind {
                 1 => {
                     let s = 20.0 * k;
@@ -1186,6 +1342,23 @@ impl Island {
                     let t = crate::perf::tuiles(&config::get().perf_mesures, &p);
                     crate::perf::ligne(&mut self.canvas, &mut self.text, &t, *x, cy, k, lk.fg, op);
                 }
+                10 => {
+                    let (n, neuves) = notifs::compte();
+                    self.glyph(IC_NOTIF, *x + 8.0 * k, cy, 13.5 * k, lk.fg, op * if n > 0 { 1.0 } else { 0.55 });
+                    if neuves {
+                        self.canvas.fill_round_rect(*x + 10.0 * k, cy - 8.0 * k, 6.5 * k, 6.5 * k, 3.25 * k, [255, 69, 58], op);
+                    }
+                    if n > 0 {
+                        self.label(false, *x + 20.0 * k, cy - 12.0 * k * 0.68, &nombre(n), 12.0 * k, lk.fg, 0.85 * op);
+                    }
+                }
+                11 => {
+                    if let Some((_, n)) = self.annonce.clone() {
+                        self.icone_notif(&n, *x, cy - 10.0 * k, 20.0 * k, op, lk);
+                        let t = fit(&mut self.bold, &ligne_annonce(&n), 12.5 * k, w - 28.0 * k);
+                        self.label(true, *x + 28.0 * k, cy - 12.5 * k * 0.68, &t, 12.5 * k, lk.fg, op);
+                    }
+                }
                 n if n >= 100 => {
                     let i = (n - 100) as usize;
                     if let Some(id) = self.pill_apps.get(i).cloned() {
@@ -1237,10 +1410,13 @@ impl Island {
         }
         let pages = self.pages();
         if !pages.iter().any(|p| p.0 == self.page) {
-            self.page = 0;
+            self.page = P_HEURE;
         }
-        let tw = 40.0 * k;
-        let total = tw * pages.len() as f32 + 6.0 * k * (pages.len() as f32 - 1.0);
+        // Les onglets se serrent quand ils sont nombreux.
+        let n = pages.len() as f32;
+        let gap = if n > 9.0 { 3.0 } else { 6.0 } * k;
+        let tw = ((sw - 20.0 * k - gap * (n - 1.0)) / n).min(40.0 * k);
+        let total = tw * n + gap * (n - 1.0);
         let mut tx = sx + (sw - total) / 2.0;
         let ty = sy + 10.0 * k;
         for (p, ic) in pages {
@@ -1254,19 +1430,21 @@ impl Island {
             if e > 0.9 {
                 self.buttons.push((r, Act::Tab(p)));
             }
-            tx += tw + 6.0 * k;
+            tx += tw + gap;
         }
         let content = (sx + 18.0 * k, sy + 50.0 * k, sw - 36.0 * k, sh - 50.0 * k - 16.0 * k);
         match self.page {
-            1 => self.page_timer(lk, content, op, e),
-            2 => self.page_shelf(lk, content, op, e),
-            3 => self.page_clip(lk, content, op, e),
-            4 => self.page_controls(lk, content, op, e),
-            5 => self.page_apps(lk, content, op, e),
-            6 => self.page_weather(lk, content, op, e),
-            7 => self.page_system(lk, content, op, e),
-            8 => self.page_notifs(lk, content, op, e),
-            _ => self.page_home(lk, content, op, e),
+            P_LECTURE => self.page_lecture(lk, content, op, e),
+            P_MINUTEUR => self.page_timer(lk, content, op, e),
+            P_ETAGERE => self.page_shelf(lk, content, op, e),
+            P_PRESSE => self.page_clip(lk, content, op, e),
+            P_CONTROLES => self.page_controls(lk, content, op, e),
+            P_APPLIS => self.page_apps(lk, content, op, e),
+            P_METEO => self.page_weather(lk, content, op, e),
+            P_SYSTEME => self.page_system(lk, content, op, e),
+            P_NOTIFS => self.page_notifs(lk, content, op, e),
+            P_CACHEES => self.page_cachees(lk, content, op, e),
+            _ => self.page_heure(lk, content, op, e),
         }
     }
 
@@ -1295,21 +1473,85 @@ impl Island {
         self.canvas.fill_round_rect(x + w * v - kr, y - kr, kr * 2.0, kr * 2.0, kr, lk.fg, op);
     }
 
-    fn page_home(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
+    /// Grande heure, date et prochains événements à gauche ; calendrier à droite.
+    fn page_heure(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
         let k = self.k;
         let (cx, cy, cw, ch) = c;
-        let sub = 0.62 * op;
-        let has_media = self.media.present() && config::get().ilot_media;
-        if has_media {
-            let s = 92.0 * k;
-            self.art(cx, cy + 4.0 * k, s, 12.0 * k, op, lk);
-            let col_x = cx + s + 16.0 * k;
-            let col_w = (cx + cw - col_x).max(10.0 * k);
-            let title = fit(&mut self.bold, &self.media.title.clone(), 15.0 * k, col_w);
-            self.label(true, col_x, cy + 4.0 * k, &title, 15.0 * k, lk.fg, op);
-            let artist = fit(&mut self.text, &self.media.artist.clone(), 12.5 * k, col_w);
-            self.label(false, col_x, cy + 26.0 * k, &artist, 12.5 * k, lk.fg, sub);
-            let by = cy + 54.0 * k;
+        let gauche = 168.0 * k;
+        let taille = if self.clock.len() > 5 { 34.0 } else { 44.0 } * k;
+        let clock = self.clock.clone();
+        self.label(true, cx + 2.0 * k, cy + 4.0 * k, &clock, taille, lk.fg, op);
+        let d = fit(&mut self.text, &long_date(), 13.0 * k, gauche);
+        self.label(false, cx + 4.0 * k, cy + 62.0 * k, &d, 13.0 * k, lk.fg, 0.7 * op);
+        self.canvas.fill_round_rect(cx + 4.0 * k, cy + 92.0 * k, gauche - 12.0 * k, 1.0, 0.0, lk.fg, 0.14 * op);
+        let (jour, _, _) = crate::agenda::today();
+        let evs: Vec<_> = crate::agenda::events(jour, jour + 45).into_iter().take(3).collect();
+        let y0 = cy + 102.0 * k;
+        if evs.is_empty() {
+            let msg = if config::get().agenda_source.is_empty() {
+                tr("Ajoute ton agenda dans Réglages → Widgets.", "Add your calendar in Settings → Widgets.")
+            } else {
+                tr("Rien de prévu.", "Nothing planned.")
+            };
+            for (i, l) in self.text.wrap2(msg, 12.0 * k, gauche - 12.0 * k).into_iter().enumerate() {
+                self.label(false, cx + 4.0 * k, y0 + i as f32 * 17.0 * k, &l, 12.0 * k, lk.fg, 0.55 * op);
+            }
+        }
+        for (i, ev) in evs.iter().enumerate() {
+            let y = y0 + i as f32 * 40.0 * k;
+            let (_, m, j) = crate::agenda::civil_from_days(ev.day);
+            let mut quand = match ev.day - jour {
+                0 => tr("Aujourd'hui", "Today").to_string(),
+                1 => tr("Demain", "Tomorrow").to_string(),
+                _ if langue() == config::Langue::Fr => format!("{j:02}/{m:02}"),
+                _ => format!("{m:02}/{j:02}"),
+            };
+            if let Some((h, mn)) = ev.time {
+                quand += &format!(" · {h:02}:{mn:02}");
+            }
+            self.canvas.fill_round_rect(cx + 4.0 * k, y + 2.0 * k, 3.0 * k, 30.0 * k, 1.5 * k, reglages::accent(), op);
+            self.label(false, cx + 14.0 * k, y, &quand, 11.0 * k, lk.fg, 0.6 * op);
+            let t = fit(&mut self.text, &ev.title, 12.5 * k, gauche - 22.0 * k);
+            self.label(false, cx + 14.0 * k, y + 15.0 * k, &t, 12.5 * k, lk.fg, 0.95 * op);
+        }
+        // Le calendrier du widget, dessiné à part puis posé ici.
+        let x = (cx + gauche) as i32;
+        let mut t = Canvas::new((cx + cw + 8.0 * k) as i32 - x, (ch + 8.0 * k) as i32);
+        let survol = match self.hover_act {
+            Some(Act::Mois(m)) => Some(m),
+            _ => None,
+        };
+        let zones = crate::widgets::dessiner_calendrier(&mut t, &mut self.text, &mut self.bold, &mut self.icons, k, lk.fg, false, self.mois, survol);
+        for py in 0..t.h {
+            for px in 0..t.w {
+                self.canvas.blend_premul(x + px, cy as i32 + py, t.px[(py * t.w + px) as usize], op);
+            }
+        }
+        if e > 0.9 {
+            self.buttons.extend(zones.into_iter().map(|(r, m)| ((r.0 + x as f32, r.1 + cy, r.2, r.3), Act::Mois(m))));
+        }
+    }
+
+    /// Le morceau en cours, ses commandes, et s'il s'affiche ou non dans l'îlot replié.
+    fn page_lecture(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
+        let k = self.k;
+        let (cx, cy, cw, ch) = c;
+        let s = 92.0 * k;
+        self.art(cx, cy + 2.0 * k, s, 12.0 * k, op, lk);
+        let col_x = cx + s + 16.0 * k;
+        let col_w = (cx + cw - col_x).max(10.0 * k);
+        let present = self.media.present();
+        let (titre, artiste) = if present {
+            (self.media.title.clone(), self.media.artist.clone())
+        } else {
+            (tr("Rien en lecture", "Nothing playing").to_string(), tr("Lance un morceau ou une vidéo.", "Play a song or a video.").to_string())
+        };
+        let titre = fit(&mut self.bold, &titre, 15.0 * k, col_w);
+        self.label(true, col_x, cy + 2.0 * k, &titre, 15.0 * k, lk.fg, op);
+        let artiste = fit(&mut self.text, &artiste, 12.5 * k, col_w);
+        self.label(false, col_x, cy + 24.0 * k, &artiste, 12.5 * k, lk.fg, 0.62 * op);
+        if present {
+            let by = cy + 50.0 * k;
             let mid = col_x + col_w / 2.0;
             let play = if self.media.playing { IC_PAUSE } else { IC_PLAY };
             for (i, (act, ic)) in [(Act::Prev, IC_PREV), (Act::Play, play), (Act::Next, IC_NEXT)].into_iter().enumerate() {
@@ -1318,16 +1560,32 @@ impl Island {
                 let r = (bx - size / 2.0, by + (40.0 * k - size) / 2.0, size, size);
                 self.icon_button(act, r, ic, if act == Act::Play { 16.0 } else { 13.0 } * k, lk, op, e);
             }
-        } else {
-            let big = 38.0 * k;
-            let clock = self.clock.clone();
-            let w = self.bold.measure(&clock, big);
-            self.label(true, cx + (cw - w) / 2.0, cy + 2.0 * k, &clock, big, lk.fg, op);
-            let d = long_date();
-            let dw = self.text.measure(&d, 13.0 * k);
-            self.label(false, cx + (cw - dw) / 2.0, cy + 54.0 * k, &d, 13.0 * k, lk.fg, sub);
         }
-        self.volume_row(lk, cx, cy + ch - 12.0 * k, cw, op, e);
+        // Épinglage dans la pilule, l'encoche ou la barre.
+        let epingle = config::get().ilot_media;
+        let r = (cx, cy + 106.0 * k, cw, 30.0 * k);
+        let hot = self.hover_act == Some(Act::EpinglerMedia);
+        self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 9.0 * k, lk.fg, if hot { 0.16 } else { 0.08 } * op);
+        self.glyph(IC_EPINGLE, r.0 + 17.0 * k, r.1 + r.3 / 2.0, 13.0 * k, lk.fg, if epingle { 1.0 } else { 0.5 } * op);
+        let lieu = match self.style() {
+            IlotStyle::Pilule => tr("Afficher le morceau dans la pilule", "Show the track in the pill"),
+            IlotStyle::Encoche => tr("Afficher le morceau dans l'encoche", "Show the track in the notch"),
+            IlotStyle::Barre => tr("Afficher le morceau dans la barre", "Show the track in the bar"),
+        };
+        let asc = self.text.ascent(12.5 * k);
+        self.label(false, r.0 + 34.0 * k, r.1 + r.3 / 2.0 - asc * 0.62, lieu, 12.5 * k, lk.fg, op);
+        // Interrupteur
+        let (iw, ih) = (32.0 * k, 17.0 * k);
+        let (ix, iy) = (r.0 + r.2 - iw - 10.0 * k, r.1 + (r.3 - ih) / 2.0);
+        let (fond, a) = if epingle { (reglages::accent(), 1.0) } else { (lk.fg, 0.25) };
+        self.canvas.fill_round_rect(ix, iy, iw, ih, ih / 2.0, fond, a * op);
+        let p = ih - 5.0 * k;
+        let px = if epingle { ix + iw - p - 2.5 * k } else { ix + 2.5 * k };
+        self.canvas.fill_round_rect(px, iy + 2.5 * k, p, p, p / 2.0, [255, 255, 255], op);
+        if e > 0.9 {
+            self.buttons.push((r, Act::EpinglerMedia));
+        }
+        self.volume_row(lk, cx, cy + ch - 10.0 * k, cw, op, e);
     }
 
     fn page_timer(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
@@ -1570,14 +1828,14 @@ impl Island {
         }
     }
 
-    /// Les icônes de notification des applis (Steam, Discord...), comme dans le dock.
-    fn page_notifs(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
+    /// Les applis cachées de la zone de notification (Steam, Discord...), comme dans le dock.
+    fn page_cachees(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
         let k = self.k;
-        let (cx, cy, cw, ch) = c;
+        let (cx, cy, cw, _) = c;
         let icones = trayhost::icons();
         let cell = 40.0 * k;
         let cols = ((cw / cell) as usize).max(1);
-        let n = icones.len().min(cols * 2);
+        let n = icones.len().min(cols * 3);
         let gx = cx + (cw - n.clamp(1, cols) as f32 * cell) / 2.0;
         let all = |_: i32, _: i32| true;
         let mut nom = tr("Clic : ouvrir · clic droit : menu", "Click: open · right-click: menu").to_string();
@@ -1601,17 +1859,97 @@ impl Island {
         }
         let nom = fit(&mut self.text, &nom, 11.5 * k, cw);
         let w = self.text.measure(&nom, 11.5 * k);
-        self.label(false, cx + (cw - w) / 2.0, cy + cell * 2.0 + 6.0 * k, &nom, 11.5 * k, lk.fg, 0.7 * op);
-        self.chip(Act::Centre, (cx, cy + ch - 32.0 * k, cw, 32.0 * k), tr("Notifications de Windows", "Windows notifications"), lk, op, e, None);
+        self.label(false, cx + (cw - w) / 2.0, cy + cell * 3.0 + 10.0 * k, &nom, 11.5 * k, lk.fg, 0.7 * op);
+    }
+
+    fn icone_notif(&mut self, n: &Notif, x: f32, y: f32, taille: f32, op: f32, lk: &Look) {
+        if let Some(img) = &n.icone {
+            self.canvas.draw_image(img, x as i32, y as i32, taille as i32, op, &|_, _| true);
+        } else {
+            self.canvas.fill_round_rect(x, y, taille, taille, taille * 0.24, lk.fg, 0.12 * op);
+            self.glyph(IC_NOTIF, x + taille / 2.0, y + taille / 2.0, taille * 0.5, lk.fg, op);
+        }
+    }
+
+    /// Les notifications de Windows, de la plus récente à la plus ancienne.
+    fn page_notifs(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
+        let k = self.k;
+        let (cx, cy, cw, ch) = c;
+        let liste = notifs::liste();
+        self.label(true, cx, cy + 2.0 * k, "Notifications", 14.0 * k, lk.fg, op);
+        if liste.is_empty() {
+            let refuse = notifs::refuse();
+            let msg = if refuse {
+                tr("Windows ne laisse pas Ferrisdesk lire les notifications.", "Windows does not let Ferrisdesk read notifications.")
+            } else {
+                tr("Aucune notification.", "No notifications.")
+            };
+            let w = self.text.measure(msg, 13.0 * k);
+            self.glyph(IC_NOTIF, cx + cw / 2.0, cy + 86.0 * k, 30.0 * k, lk.fg, 0.35 * op);
+            self.label(false, cx + (cw - w) / 2.0, cy + 116.0 * k, msg, 13.0 * k, lk.fg, 0.65 * op);
+            if refuse {
+                self.chip(Act::NotifsAcces, (cx + cw / 2.0 - 100.0 * k, cy + 146.0 * k, 200.0 * k, 30.0 * k), tr("Autoriser dans Windows", "Allow in Windows"), lk, op, e, None);
+            }
+            return;
+        }
+        notifs::marquer_vues();
+        let effacer = tr("Tout effacer", "Clear all");
+        let ew = self.text.measure(effacer, 12.0 * k) + 22.0 * k;
+        self.chip(Act::NotifsVider, (cx + cw - ew, cy - 2.0 * k, ew, 24.0 * k), effacer, lk, op, e, None);
+        let pas = 51.0 * k;
+        let visibles = ((ch - 30.0 * k) / pas) as usize;
+        let reste = liste.len().saturating_sub(visibles);
+        self.notif_defil = self.notif_defil.min(reste);
+        for (i, n) in liste.iter().skip(self.notif_defil).take(visibles).enumerate() {
+            let r = (cx, cy + 30.0 * k + i as f32 * pas, cw - if reste > 0 { 8.0 * k } else { 0.0 }, pas - 5.0 * k);
+            let (ouvrir, retirer) = (Act::NotifOuvrir(n.id), Act::NotifRetirer(n.id));
+            let dessus = self.hover_act == Some(ouvrir) || self.hover_act == Some(retirer);
+            self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 10.0 * k, lk.fg, if dessus { 0.14 } else { 0.07 } * op);
+            self.icone_notif(n, r.0 + 10.0 * k, r.1 + (r.3 - 26.0 * k) / 2.0, 26.0 * k, op, lk);
+            let tx = r.0 + 46.0 * k;
+            // À droite : l'heure, remplacée par une croix sous la souris.
+            let croix = (r.0 + r.2 - 34.0 * k, r.1 + 6.0 * k, 28.0 * k, r.3 - 12.0 * k);
+            let heure = n.heure();
+            let hw = self.text.measure(&heure, 11.0 * k).max(24.0 * k);
+            if dessus {
+                if self.hover_act == Some(retirer) {
+                    self.canvas.fill_round_rect(croix.0, croix.1, croix.2, croix.3, 8.0 * k, lk.fg, 0.16 * op);
+                }
+                self.glyph(IC_FERMER, croix.0 + croix.2 / 2.0, croix.1 + croix.3 / 2.0, 11.0 * k, lk.fg, op);
+            } else {
+                self.label(false, r.0 + r.2 - 10.0 * k - hw, r.1 + 8.0 * k, &heure, 11.0 * k, lk.fg, 0.55 * op);
+            }
+            let large = r.0 + r.2 - 20.0 * k - hw - tx;
+            let titre = fit(&mut self.bold, &n.titre, 12.5 * k, large);
+            self.label(true, tx, r.1 + 7.0 * k, &titre, 12.5 * k, lk.fg, op);
+            let detail = match (n.texte.is_empty(), n.appli.is_empty()) {
+                (false, false) => format!("{} · {}", n.appli, n.texte),
+                (true, _) => n.appli.clone(),
+                _ => n.texte.clone(),
+            };
+            let detail = fit(&mut self.text, &detail, 11.5 * k, large);
+            self.label(false, tx, r.1 + 25.0 * k, &detail, 11.5 * k, lk.fg, 0.65 * op);
+            if e > 0.9 {
+                self.buttons.push((r, ouvrir));
+                self.buttons.push((croix, retirer));
+            }
+        }
+        if reste > 0 {
+            // Petit ascenseur (molette).
+            let (y0, h) = (cy + 30.0 * k, visibles as f32 * pas - 5.0 * k);
+            let t = h * visibles as f32 / liste.len() as f32;
+            let y = y0 + (h - t) * self.notif_defil as f32 / reste as f32;
+            self.canvas.fill_round_rect(cx + cw - 3.0 * k, y0, 3.0 * k, h, 1.5 * k, lk.fg, 0.08 * op);
+            self.canvas.fill_round_rect(cx + cw - 3.0 * k, y, 3.0 * k, t, 1.5 * k, lk.fg, 0.40 * op);
+        }
     }
 
     /// Icône d'une appli (raccourci système dessiné, ou icône du programme).
     fn app_icon(&mut self, id: &str, x: f32, y: f32, size: f32, op: f32, lk: &Look) {
         let k = self.k;
         match sys_app(id) {
-            Some((_, ic)) => {
-                self.canvas.fill_round_rect(x, y, size, size, size * 0.27, lk.accent, 0.85 * op);
-                self.glyph(ic, x + size / 2.0, y + size / 2.0, size * 0.5, [255, 255, 255], op);
+            Some(_) => {
+                crate::dessins::raccourci(&mut self.canvas, id, x, y, size, op);
             }
             None => {
                 let item = self.app_icons.entry(id.to_string()).or_insert_with(|| stash::load_item(PathBuf::from(id)));
@@ -1627,22 +1965,26 @@ impl Island {
 
     fn app_name(&mut self, id: &str) -> String {
         match sys_app(id) {
-            Some((label, _)) => label.into(),
+            Some(label) => label.into(),
             None => self.app_icons.entry(id.to_string()).or_insert_with(|| stash::load_item(PathBuf::from(id))).name.clone(),
         }
     }
 
-    fn page_weather(&mut self, lk: &Look, c: R4, op: f32, _e: f32) {
+    fn page_weather(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
         let k = self.k;
         let (cx, cy, cw, _ch) = c;
         let Some(m) = crate::sysinfo::meteo() else {
             let msg = if config::get().meteo_ville.is_empty() {
-                tr("Choisis ta ville dans les réglages de l'îlot.", "Choose your city in the island settings.")
+                tr("Aucune ville choisie.", "No city chosen.")
             } else {
                 tr("Météo en cours de chargement…", "Loading the weather…")
             };
-            let w = self.text.measure(msg, 13.0 * k);
-            self.label(false, cx + (cw - w) / 2.0, cy + 60.0 * k, msg, 13.0 * k, lk.fg, 0.65 * op);
+            // Le vrai problème, s'il y en a un (ville introuvable, hors ligne…).
+            let etat = crate::sysinfo::meteo_status().lock().map(|s| s.clone()).unwrap_or_default();
+            let msg = fit(&mut self.text, if etat.is_empty() { msg } else { &etat }, 13.0 * k, cw);
+            let w = self.text.measure(&msg, 13.0 * k);
+            self.label(false, cx + (cw - w) / 2.0, cy + 46.0 * k, &msg, 13.0 * k, lk.fg, 0.65 * op);
+            self.chip(Act::Ville, (cx + cw / 2.0 - 90.0 * k, cy + 80.0 * k, 180.0 * k, 32.0 * k), tr("Choisir ma ville", "Choose my city"), lk, op, e, None);
             return;
         };
         weather_icon(&mut self.canvas, cx + 26.0 * k, cy + 24.0 * k, 46.0 * k, m.code, m.day, lk.fg, op);
@@ -1674,9 +2016,14 @@ impl Island {
             let x0 = cx + colw * i as f32;
             let wd = crate::agenda::weekday(*day);
             let name = if crate::i18n::langue() == config::Langue::Fr { ["lun", "mar", "mer", "jeu", "ven", "sam", "dim"][wd as usize] } else { ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][wd as usize] };
-            self.label(false, x0 + 4.0 * k, cy + 128.0 * k, name, 11.0 * k, lk.fg, 0.6 * op);
-            weather_icon(&mut self.canvas, x0 + 38.0 * k, cy + 136.0 * k, 14.0 * k, *code, true, lk.fg, op);
-            self.label(false, x0 + 50.0 * k, cy + 128.0 * k, &format!("{max:.0}°/{min:.0}°"), 11.0 * k, lk.fg, 0.85 * op);
+            // Deux lignes : « -10°/-18° » ne tient pas à côté du nom.
+            let mid = x0 + colw / 2.0;
+            let w = self.text.measure(name, 11.0 * k);
+            self.label(false, mid - 6.0 * k - w, cy + 127.0 * k, name, 11.0 * k, lk.fg, 0.6 * op);
+            weather_icon(&mut self.canvas, mid + 10.0 * k, cy + 134.0 * k, 14.0 * k, *code, true, lk.fg, op);
+            let t = format!("{max:.0}° / {min:.0}°");
+            let w = self.text.measure(&t, 11.0 * k);
+            self.label(false, mid - w / 2.0, cy + 148.0 * k, &t, 11.0 * k, lk.fg, 0.85 * op);
         }
     }
 
@@ -1726,15 +2073,16 @@ impl Island {
     }
 }
 
-/// Raccourcis système de l'onglet Applis : (nom, icône).
-fn sys_app(id: &str) -> Option<(&'static str, char)> {
+/// Nom d'un raccourci système de l'onglet Applis (son icône est dans `dessins`).
+fn sys_app(id: &str) -> Option<&'static str> {
     Some(match id {
-        "sys:calc" => (tr("Calculatrice", "Calculator"), '\u{E8EF}'),
-        "sys:taskmgr" => (tr("Gestionnaire", "Task Manager"), '\u{E9D9}'),
-        "sys:desktop" => (tr("Bureau", "Desktop"), '\u{E7F4}'),
-        "sys:explorer" => (tr("Explorateur", "Explorer"), '\u{E838}'),
-        "sys:terminal" => ("Terminal", '\u{E756}'),
-        "sys:settings" => (tr("Paramètres", "Settings"), '\u{E713}'),
+        "sys:calc" => tr("Calculatrice", "Calculator"),
+        "sys:taskmgr" => tr("Gestionnaire", "Task Manager"),
+        "sys:desktop" => tr("Bureau", "Desktop"),
+        "sys:explorer" => tr("Explorateur", "Explorer"),
+        "sys:terminal" => "Terminal",
+        "sys:capture" => tr("Capture", "Screenshot"),
+        "sys:settings" => tr("Paramètres", "Settings"),
         _ => return None,
     })
 }
@@ -1756,9 +2104,20 @@ fn launch_app(id: &str) {
                 extras::run("cmd.exe");
             }
         }
+        "sys:capture" => extras::open_uri(w!("ms-screenclip:")),
         "sys:settings" => extras::open_uri(w!("ms-settings:")),
         path => stash::open(std::path::Path::new(path)),
     }
+}
+
+/// Nombre affiché à côté de la cloche.
+fn nombre(n: usize) -> String {
+    if n > 99 { "99+".into() } else { n.to_string() }
+}
+
+/// Une notification en une ligne, pour la pilule.
+fn ligne_annonce(n: &Notif) -> String {
+    if n.texte.is_empty() { n.titre.clone() } else { format!("{} : {}", n.titre, n.texte) }
 }
 
 /// Petit dessin météo : soleil, lune, nuage, pluie, neige, orage, brouillard.
@@ -1923,10 +2282,9 @@ fn shelf_menu(hwnd: HWND, n: usize, path: &std::path::Path) {
 /// Bouton « + » de l'onglet Applis : un programme, ou un raccourci système.
 fn add_menu(hwnd: HWND) {
     let c = config::get();
-    let sys = ["sys:calc", "sys:taskmgr", "sys:desktop", "sys:explorer", "sys:terminal", "sys:settings"];
     let mut e = vec![(1, tr("Ajouter un programme…", "Add a program…").to_string(), false), (0, String::new(), false)];
-    for (i, id) in sys.iter().enumerate() {
-        let name = sys_app(id).map(|s| s.0).unwrap_or("");
+    for (i, id) in SYSTEME.iter().enumerate() {
+        let name = sys_app(id).unwrap_or("");
         e.push((10 + i as u32, name.to_string(), c.ilot_apps.iter().any(|x| x == id)));
     }
     e.push((0, String::new(), false));
@@ -1939,14 +2297,14 @@ fn add_menu(hwnd: HWND) {
             }
         }
         2 => config::update(|c| {
-            for id in sys {
+            for id in SYSTEME {
                 if !c.ilot_apps.iter().any(|x| x == id) {
                     c.ilot_apps.push(id.to_string());
                 }
             }
         }),
-        n @ 10..=15 => {
-            let id = sys[(n - 10) as usize].to_string();
+        n if SYSTEME.get((n as usize).wrapping_sub(10)).is_some() => {
+            let id = SYSTEME[n as usize - 10].to_string();
             config::update(|c| {
                 if c.ilot_apps.contains(&id) {
                     c.ilot_apps.retain(|x| *x != id);
@@ -2051,6 +2409,23 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     i.media = media::current();
                     i.start_anim();
                 });
+                LRESULT(0)
+            }
+            WM_ISLAND_NOTIF => {
+                let neuve = notifs::liste().into_iter().find(|n| wp.0 != 0 && n.id == wp.0 as u32);
+                let annoncer = config::get().ilot_notif_annonce;
+                chacun(|i| {
+                    if let Some(n) = neuve.clone().filter(|_| annoncer && !i.expanded) {
+                        i.annonce = Some((Instant::now(), n));
+                        i.line = false;
+                        i.left_at = Some(Instant::now() + Duration::from_millis(ANNONCE_MS as u64));
+                    }
+                    i.start_anim();
+                });
+                LRESULT(0)
+            }
+            WM_ISLAND_VILLE => {
+                reglages::ouvrir_ville();
                 LRESULT(0)
             }
             WM_ISLAND_CTRL => {
@@ -2158,10 +2533,7 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         i.expanded = !i.expanded;
                         i.line = false;
                         if i.expanded {
-                            i.vol = media::volume().unwrap_or(i.vol);
-                            if i.page == 4 {
-                                extras::controls_refresh(hwnd, WM_ISLAND_CTRL);
-                            }
+                            i.preparer();
                         }
                     }
                     i.start_anim();
@@ -2231,6 +2603,15 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 });
                 LRESULT(0)
             }
+            // Sur la liste des notifications, la molette la fait défiler.
+            WM_MOUSEWHEEL if with(|i| i.expanded && i.page == P_NOTIFS) == Some(true) => {
+                let haut = ((wp.0 >> 16) & 0xFFFF) as i16 > 0;
+                with(|i| {
+                    i.notif_defil = if haut { i.notif_defil.saturating_sub(1) } else { i.notif_defil + 1 };
+                    i.start_anim();
+                });
+                LRESULT(0)
+            }
             WM_MOUSEWHEEL => {
                 if config::get().ilot_molette {
                     let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
@@ -2257,7 +2638,7 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
                 }
                 DragFinish(hdrop);
-                let on_apps = with(|i| i.expanded && i.page == 5).unwrap_or(false);
+                let on_apps = with(|i| i.expanded && i.page == P_APPLIS).unwrap_or(false);
                 if on_apps {
                     // Onglet Applis ouvert : les fichiers déposés y sont épinglés.
                     config::update(|c| {
@@ -2272,7 +2653,7 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 } else if config::get().ilot_etagere {
                     with(|i| {
                         i.add_to_shelf(paths);
-                        i.page = 2;
+                        i.page = P_ETAGERE;
                         i.hold_open(2);
                     });
                 }
@@ -2304,4 +2685,59 @@ pub(crate) fn vitrine() -> Canvas {
     (i.w.x, i.h.x) = (w, h);
     i.draw();
     i.canvas
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Chaque onglet et chaque forme repliée, hors écran, avec des données inventées :
+    /// `FERRISDESK_RENDU=dossier cargo test --release rendu_ilot -- --ignored`
+    /// (LOCALAPPDATA doit désigner un dossier d'essai.)
+    #[test]
+    #[ignore]
+    fn rendu_ilot() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        notifs::tests::exemples();
+        let faire = |nom: &str, page: Option<u8>, f: &dyn Fn(&mut config::Config), g: &dyn Fn(&mut Island)| {
+            config::update(|c| {
+                *c = config::Config { ilot_meteo: true, ilot_taille: 140, ilot_date: true, ilot_couleur: IlotCouleur::Graphite, ilot_opacite: 80, ..Default::default() };
+                c.ilot_pilule_droite = vec!["sys:calc".into()];
+                f(c);
+            });
+            let mut i = Island::nouveau(HWND::default(), &ecrans::tous()[0].cle);
+            i.clock = clock_text(config::get().ilot_secondes);
+            i.media = Media { title: "Nom du morceau".into(), artist: "Artiste".into(), playing: true, art: None };
+            g(&mut i);
+            i.relayout();
+            if let Some(p) = page {
+                (i.page, i.expanded, i.open.x) = (p, true, 100.0);
+            }
+            let (w, h) = i.target();
+            (i.w.x, i.h.x) = (w, h);
+            i.draw();
+            crate::render::enregistrer(&i.canvas, nom);
+            i.buttons
+        };
+        let rien = |_: &mut config::Config| {};
+        let b = faire("onglet_heure", Some(P_HEURE), &rien, &|_| {});
+        assert!(b.iter().any(|b| b.1 == Act::Mois(1)));
+        let b = faire("onglet_notifs", Some(P_NOTIFS), &rien, &|i| i.hover_act = Some(Act::NotifOuvrir(2)));
+        assert_eq!(b.iter().filter(|b| matches!(b.1, Act::NotifRetirer(_))).count(), 4);
+        for (nom, p) in [("lecture", P_LECTURE), ("applis", P_APPLIS), ("meteo", P_METEO), ("controles", P_CONTROLES), ("minuteur", P_MINUTEUR)] {
+            faire(&format!("onglet_{nom}"), Some(p), &rien, &|_| {});
+        }
+        crate::sysinfo::exemple_meteo();
+        faire("onglet_meteo2", Some(P_METEO), &rien, &|_| {});
+        faire("onglet_meteo_petit", Some(P_METEO), &|c| c.ilot_taille = 100, &|_| {});
+        faire("onglet_lecture_vide", Some(P_LECTURE), &|c| (c.ilot_media, c.ilot_couleur) = (false, IlotCouleur::Clair), &|i| i.media = Media::default());
+        for (nom, s) in [("pilule", IlotStyle::Pilule), ("encoche", IlotStyle::Encoche), ("barre", IlotStyle::Barre)] {
+            notifs::tests::exemples();
+            let b = faire(nom, None, &|c| c.ilot_style = s, &|_| {});
+            // La cloche est à gauche de l'heure.
+            let x = |p| b.iter().find(|b| b.1 == Act::Ouvrir(p)).unwrap().0 .0;
+            assert!(x(P_NOTIFS) < x(P_HEURE));
+        }
+        faire("annonce", None, &rien, &|i| i.annonce = Some((Instant::now(), notifs::liste()[0].clone())));
+    }
 }

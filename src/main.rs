@@ -17,6 +17,7 @@ mod appid;
 mod config;
 mod corbeille;
 mod demarrer;
+mod dessins;
 mod dock;
 mod ecrans;
 mod extras;
@@ -28,6 +29,7 @@ mod ilot;
 mod journal;
 mod media;
 mod menu_shell;
+mod notifs;
 mod panneau;
 mod pastilles;
 mod perf;
@@ -1108,7 +1110,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
 
             WM_QUERYENDSESSION | WM_ENDSESSION => {
-                journal::log(&format!("Fin de session Windows (msg {msg:#x}, wp {})", wp.0));
+                journal::log(&format!("Fin de session Windows (msg {msg:#x}, wp {}, lp {:#x})", wp.0, lp.0));
+                // Windows ne ferme que nous (mise à jour, installation) et nous arrêtera de
+                // force si ça traîne : on range tout de suite, sans attendre WM_ENDSESSION.
+                if msg == WM_QUERYENDSESSION && lp.0 & ENDSESSION_CLOSEAPP as isize != 0 {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    return LRESULT(1);
+                }
                 if msg == WM_ENDSESSION && wp.0 != 0 {
                     gardien::fin_de_session();
                 }
@@ -1171,6 +1179,9 @@ fn main() {
         }
         if args.iter().any(|a| a == "--mettre-a-jour") {
             update::installer_automatiquement();
+        }
+        if gardien::se_detacher(&args) {
+            return;
         }
         update::nettoyer();
         // Une seule instance à la fois.
