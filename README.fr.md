@@ -37,7 +37,7 @@ Ferrisdesk est une boîte à outils de bureau pour **Windows 10 / 11**, écrite 
 | **Îlot** | Une pilule, une encoche ou une barre en haut de l'écran : heure, morceau en cours, batterie, minuteur. Un clic ouvre des onglets : Accueil (média + volume), Minuteur (compte à rebours, Pomodoro, chronomètre), Étagère (fichiers déposés dessus), Presse-papiers, Contrôles (Wi-Fi, Bluetooth, mode sombre, luminosité, capture, verrouillage). Météo et performances du PC en option. |
 | **Dock** | Un dock à la macOS : applis gardées, applis ouvertes avec un point (dans l'ordre d'ouverture, comme la barre des tâches), icônes déplaçables à la souris, effet loupe, aperçu des fenêtres au survol, pastilles (non lus, attention), un dock par écran. Clic droit sur une appli : ses éléments récents et les commandes natives de la fenêtre ; la Corbeille montre sa vraie icône vide ou pleine et peut être vidée, restaurée ou cachée du bureau. Il peut se masquer toujours, ou seulement si une fenêtre est maximisée. Il peut **remplacer la barre des tâches** de Windows — il héberge alors lui-même la **zone de notification** (icônes des applis, réseau, volume, heure). |
 | **Widgets** | Horloge analogique ou numérique, calendrier avec les événements d'un fichier ou lien `.ics`, mémo à cocher, performances du PC. |
-| **Performances** | CPU, GPU, RAM, VRAM, températures (quand Windows les donne), vitesses de téléchargement et d'envoi, avec de petites icônes animées — dans le dock, l'îlot ou un widget. Tu choisis quoi afficher. |
+| **Performances** | CPU, GPU, RAM, VRAM, températures (celle du CPU, si la carte mère ne la donne pas à Windows, est lue dans LibreHardwareMonitor, Core Temp, HWiNFO ou MSI Afterburner quand l'un d'eux est ouvert), vitesses de téléchargement et d'envoi, avec de petites icônes animées — dans le dock, l'îlot ou un widget. Tu choisis quoi afficher. |
 | **Réglages** | Une fenêtre en verre dépoli avec des onglets, en français et en anglais. |
 | **Mises à jour** | Cherche les releases GitHub au démarrage puis toutes les 6 heures (désactivable), et installe une nouvelle version en un clic après avoir vérifié sa somme SHA-256. |
 
@@ -70,7 +70,8 @@ Configuration requise : **Windows 10 version 2004 ou plus récent** (la fenêtre
 
 Les fichiers sont réellement déplacés dans `%LOCALAPPDATA%\Ferrisdesk\Reserve`. Si l'app se ferme, rien n'est perdu.
 Les déplacements passent par le shell Windows : **Ctrl+Z dans l'Explorateur** les annule, et les doublons sont renommés au lieu d'être écrasés.
-Les enclos vivent dans `%LOCALAPPDATA%\Ferrisdesk\Enclos`.
+Les enclos vivent dans `%LOCALAPPDATA%\Ferrisdesk\Enclos`. Quand Ferrisdesk se ferme **ou plante**, leurs fichiers reviennent sur le bureau
+et la barre des tâches de Windows réapparaît ; au lancement suivant, ils reprennent leur place. Les enclos liés à un dossier ne bougent pas.
 
 Si Ferrisdesk se ferme tout seul, `%LOCALAPPDATA%\Ferrisdesk\ferrisdesk.log` dit pourquoi
 (erreur interne, plantage, ou fermeture normale).
@@ -85,7 +86,8 @@ Si Ferrisdesk se ferme tout seul, `%LOCALAPPDATA%\Ferrisdesk\ferrisdesk.log` dit
   devant celle de l'Explorateur, lit chaque message, puis le transmet tel quel — l'Explorateur garde donc toutes ses icônes
   et rien n'est perdu si Ferrisdesk s'arrête. C'est la méthode des barres des tâches de remplacement.
 - **Barre des tâches.** Quand le dock la remplace, la barre de Windows est cachée (et remise exactement comme avant quand tu
-  décoches l'option ou que tu quittes). Si Ferrisdesk est tué au lieu d'être quitté, relance-le simplement.
+  décoches l'option ou que tu quittes). Si Ferrisdesk plante ou est tué,
+  un petit gardien (un deuxième `ferrisdesk.exe`, sans fenêtre) s'en charge.
 
 ```
 src/main.rs      fenêtre principale, souris, glisser-déposer, menus, zone de notification
@@ -95,9 +97,11 @@ src/stash.rs     dossier de la réserve, déplacements, icônes, démarrage auto
 src/enclos.rs    enclos : cadres de verre d'icônes sur le bureau
 src/ilot.rs      l'îlot
 src/dock.rs      le dock (et le remplacement de la barre des tâches)
+src/gardien.rs   remet Windows comme avant à la fermeture ou après un plantage
 src/trayhost.rs  hôte de la zone de notification
 src/widgets.rs   horloge, calendrier, mémo, performances
 src/sysinfo.rs   mesures du PC et météo ; src/perf.rs les dessine
+src/capteurs.rs  température du CPU lue dans un logiciel de capteurs
 src/glisser.rs   réception des glisser-déposer (l'icône suit la souris)
 src/update.rs    mises à jour depuis les releases GitHub
 src/vitrine.rs   dessine l'image ci-dessus (tests seulement)

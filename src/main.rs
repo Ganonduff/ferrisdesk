@@ -9,6 +9,7 @@
 
 mod bureau;
 mod capture;
+mod capteurs;
 mod agenda;
 mod apercu;
 mod appmenu;
@@ -20,6 +21,7 @@ mod dock;
 mod ecrans;
 mod extras;
 mod enclos;
+mod gardien;
 mod i18n;
 mod glisser;
 mod ilot;
@@ -45,6 +47,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -1065,6 +1069,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                     }
                     2 => {
+                        RELANCE.store(true, Ordering::Relaxed);
                         let _ = DestroyWindow(hwnd);
                     }
                     _ => {}
@@ -1104,6 +1109,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
             WM_QUERYENDSESSION | WM_ENDSESSION => {
                 journal::log(&format!("Fin de session Windows (msg {msg:#x}, wp {})", wp.0));
+                if msg == WM_ENDSESSION && wp.0 != 0 {
+                    gardien::fin_de_session();
+                }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
 
@@ -1114,6 +1122,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 widgets::shutdown();
                 ilot::shutdown();
                 dock::shutdown();
+                // Les fichiers des enclos reviennent sur le bureau (sauf si on se relance aussitôt).
+                if !RELANCE.load(Ordering::Relaxed) {
+                    gardien::tout_remettre();
+                }
                 remove_tray(hwnd);
                 APP.with(|a| {
                     if let Ok(mut g) = a.try_borrow_mut() {
@@ -1137,6 +1149,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
+/// Une mise à jour vient d'être installée : le nouveau programme prend la suite.
+static RELANCE: AtomicBool = AtomicBool::new(false);
+
 /// `--mettre-a-jour` : cherche et installe tout de suite, sans attendre un clic.
 fn update_immediate(args: &[String]) -> bool {
     args.iter().any(|a| a == "--mettre-a-jour")
@@ -1146,6 +1161,9 @@ fn main() {
     unsafe {
         // Après une mise à jour, le nouveau programme attend que l'ancien ait fini de quitter.
         let args: Vec<String> = std::env::args().collect();
+        if gardien::role(&args) {
+            return;
+        }
         if let Some(i) = args.iter().position(|a| a == "--apres-maj") {
             if let Some(pid) = args.get(i + 1).and_then(|p| p.parse::<u32>().ok()) {
                 update::attendre_ancien(pid);
@@ -1156,7 +1174,7 @@ fn main() {
         }
         update::nettoyer();
         // Une seule instance à la fois.
-        let _mutex = CreateMutexW(None, true, w!("Local\\Ferrisdesk.Instance"));
+        let _mutex = CreateMutexW(None, true, gardien::INSTANCE);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Déjà lancé : relancer Ferrisdesk ouvre ses réglages.
             if let Ok(h) = FindWindowW(w!("FerrisdeskWindow"), PCWSTR::null()) {
@@ -1171,6 +1189,7 @@ fn main() {
         // OLE (et pas seulement COM) : nécessaire pour le glisser-déposer des enclos.
         let _ = OleInitialize(None);
         stash::migrer_demarrage();
+        gardien::lancer();
         let _ = config::get(); // charge (ou crée) reglages.json
         TASKBAR_CREATED = RegisterWindowMessageW(w!("TaskbarCreated"));
 
@@ -1205,6 +1224,7 @@ fn main() {
         APP.with(|a| *a.borrow_mut() = Some(app));
         add_tray(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        gardien::reprendre();
         enclos::init(hwnd);
         widgets::init(hwnd);
         ilot::config_changed();
@@ -1224,5 +1244,8 @@ fn main() {
             DispatchMessageW(&msg);
         }
         journal::log("Boucle de messages terminée : Ferrisdesk s'arrête");
+        if RELANCE.load(Ordering::Relaxed) {
+            std::process::exit(gardien::CODE_RELANCE);
+        }
     }
 }

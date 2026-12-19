@@ -174,6 +174,7 @@ enum Act {
     MajVerifier,
     MajInstaller,
     MajPage,
+    PageCapteurs,
 }
 
 struct Hit {
@@ -1021,7 +1022,23 @@ impl Ui {
                     self.label(x, y, &format!("{} {}", tr("Non disponible sur ce PC :", "Not available on this PC:"), absentes.join(", ")), 12.5, p.text);
                     y += 22.0 * s;
                 }
-                self.label(x, y, tr("La température du CPU vient du capteur de la carte mère : elle peut différer un peu de celle de la puce.", "The CPU temperature comes from the motherboard sensor: it may differ slightly from the chip's own."), 12.0, p.sub);
+                // D'où vient la température du processeur, ou comment l'obtenir.
+                if let Some((_, source)) = crate::capteurs::cpu() {
+                    self.label(x, y, &format!("{} {source}.", tr("Température du CPU lue par", "CPU temperature read by")), 12.0, p.sub);
+                } else if mesures.cpu_temp.is_some() {
+                    self.label(x, y, tr("La température du CPU vient du capteur de la carte mère : elle peut différer un peu de celle de la puce.", "The CPU temperature comes from the motherboard sensor: it may differ slightly from the chip's own."), 12.0, p.sub);
+                } else if mesures.pret {
+                    for l in [
+                        tr("Température du CPU : ta carte mère ne la donne pas à Windows. Ferrisdesk peut la lire", "CPU temperature: your motherboard does not give it to Windows. Ferrisdesk can read it"),
+                        tr("si LibreHardwareMonitor est ouvert, avec Options → Remote Web Server → Run coché.", "while LibreHardwareMonitor is open, with Options → Remote Web Server → Run ticked."),
+                        tr("Core Temp, HWiNFO (mémoire partagée) et MSI Afterburner marchent aussi.", "Core Temp, HWiNFO (shared memory) and MSI Afterburner work too."),
+                    ] {
+                        self.label(x, y, l, 12.0, p.sub);
+                        y += 18.0 * s;
+                    }
+                    y += 8.0 * s;
+                    self.button(p, x, &mut y, tr("Télécharger LibreHardwareMonitor", "Download LibreHardwareMonitor"), Act::PageCapteurs);
+                }
                 y += 24.0 * s;
             }
             6 => {
@@ -1345,6 +1362,10 @@ impl Ui {
             }
             Act::MajPage => {
                 crate::update::ouvrir_page();
+                false
+            }
+            Act::PageCapteurs => {
+                crate::extras::run(crate::capteurs::PAGE_LHM);
                 false
             }
             Act::Widget(kind) => {

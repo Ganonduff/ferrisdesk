@@ -431,6 +431,16 @@ pub fn autostart_enabled() -> bool {
     with_run_key(|hk| unsafe { RegQueryValueExW(hk, VALUE, None, None, None, None) == ERROR_SUCCESS }).unwrap_or(false)
 }
 
+/// Ferrisdesk se lancera vraiment avec Windows : l'entrée existe, et elle n'a pas été
+/// désactivée dans le Gestionnaire des tâches (premier octet impair).
+pub fn autostart_actif() -> bool {
+    let mut b = [0u8; 12];
+    let mut n = b.len() as u32;
+    let cle = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+    let lu = unsafe { RegGetValueW(HKEY_CURRENT_USER, cle, VALUE, RRF_RT_REG_BINARY, None, Some(b.as_mut_ptr() as *mut c_void), Some(&mut n)) };
+    autostart_enabled() && !(lu == ERROR_SUCCESS && b[0] & 1 == 1)
+}
+
 pub fn set_autostart(on: bool) {
     with_run_key(|hk| unsafe {
         if on {

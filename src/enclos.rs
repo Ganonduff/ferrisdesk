@@ -226,6 +226,11 @@ fn load_all() -> Vec<EnclosData> {
     std::fs::read_to_string(store_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
+/// Les enclos « groupe » (nom de leur dossier).
+pub fn groupes() -> Vec<String> {
+    load_all().iter().filter(|d| d.is_group()).map(|d| d.id.to_string()).collect()
+}
+
 fn save_all(list: &[EnclosData]) {
     let _ = std::fs::create_dir_all(stash::app_dir());
     if let Ok(t) = serde_json::to_string_pretty(list) {
@@ -1304,7 +1309,7 @@ pub(crate) fn desktop_listview() -> Option<HWND> {
     }
 }
 
-fn show_desktop_icons(show: bool) {
+pub(crate) fn show_desktop_icons(show: bool) {
     if let Some(lv) = desktop_listview() {
         unsafe {
             let _ = ShowWindow(lv, if show { SW_SHOW } else { SW_HIDE });

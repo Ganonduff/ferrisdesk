@@ -1586,7 +1586,10 @@ fn menu(hwnd: HWND, i: usize) {
                 }
                 2 => corbeille::vider(),
                 3 => corbeille::restaurer_tout(),
-                4 => corbeille::cacher_icone_bureau(!cachee),
+                4 => {
+                    config::update(|c| c.corbeille_cachee = !cachee);
+                    corbeille::cacher_icone_bureau(!cachee);
+                }
                 9 => reglages::open_tab(5),
                 _ => {}
             }

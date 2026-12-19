@@ -1,0 +1,325 @@
+//! Remettre Windows comme avant quand Ferrisdesk s'arrête, même s'il plante.
+//!
+//! Les fichiers d'un enclos « groupe » vivent dans le dossier de données : sans Ferrisdesk,
+//! on ne les verrait plus. Quand il se ferme, ils sont donc **remis sur le bureau**, avec la
+//! barre des tâches et les icônes ; au lancement suivant, ils reprennent leur place. La
+//! liste `sorties.json` retient d'où vient chaque fichier. Elle est écrite avant chaque
+//! déplacement : un arrêt en plein milieu ne perd rien.
+//!
+//! Un programme qui plante ne peut rien ranger. Un deuxième Ferrisdesk, sans fenêtre
+//! (`--gardien`), attend donc la fin du premier et remet tout à sa place.
+
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_COPY_ALLOWED};
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEDIR, SHCNF_PATHW};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+
+use crate::{config, corbeille, dock, enclos, journal, stash};
+
+/// Code de sortie d'un Ferrisdesk qui se relance aussitôt (mise à jour).
+pub const CODE_RELANCE: i32 = 77;
+pub const INSTANCE: PCWSTR = w!("Local\\Ferrisdesk.Instance");
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+struct Sortie {
+    enclos: String,
+    /// Nom dans l'enclos, et chemin sur le bureau (renommé si le nom était pris).
+    nom: String,
+    bureau: PathBuf,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Registre {
+    sorties: Vec<Sortie>,
+    /// La Corbeille, cachée du bureau par Ferrisdesk, a été remontrée.
+    corbeille: bool,
+}
+
+fn lire(liste: &Path) -> Registre {
+    std::fs::read_to_string(liste).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn ecrire(liste: &Path, r: &Registre) -> bool {
+    // Écrit à côté puis renommé : la liste n'est jamais à moitié écrite.
+    let tmp = liste.with_extension("tmp");
+    serde_json::to_string_pretty(r).is_ok_and(|t| std::fs::write(&tmp, t).is_ok() && std::fs::rename(&tmp, liste).is_ok())
+}
+
+/// Déplace sans jamais écraser.
+fn deplacer(de: &Path, vers: &Path) -> bool {
+    let w = |p: &Path| -> Vec<u16> { p.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect() };
+    let (a, b) = (w(de), w(vers));
+    unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVEFILE_COPY_ALLOWED).is_ok() }
+}
+
+/// `nom` dans `dossier`, ou « nom (2) » s'il est déjà pris.
+fn libre(dossier: &Path, nom: &str) -> PathBuf {
+    let p = dossier.join(nom);
+    if !p.exists() {
+        return p;
+    }
+    let tige = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = p.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+    (2..).map(|i| dossier.join(format!("{tige} ({i}){ext}"))).find(|p| !p.exists()).unwrap_or(p)
+}
+
+/// Sort les fichiers de tous les enclos « groupe ». Renvoie (sortis, échecs).
+fn sortir(enclos: &Path, bureau: &Path, liste: &Path) -> (usize, usize) {
+    let mut reg = lire(liste);
+    let (mut faits, mut rates) = (0, 0);
+    // On parcourt les dossiers, pas enclos.json : même si celui-ci est illisible, rien ne reste caché.
+    for d in std::fs::read_dir(enclos).into_iter().flatten().flatten().filter(|d| d.path().is_dir()) {
+        for f in stash::list_dir(&d.path()) {
+            let Some(nom) = f.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+            let cible = libre(bureau, &nom);
+            reg.sorties.retain(|s| s.bureau != cible);
+            reg.sorties.push(Sortie { enclos: d.file_name().to_string_lossy().into_owned(), nom, bureau: cible.clone() });
+            if ecrire(liste, &reg) && deplacer(&f, &cible) {
+                faits += 1;
+            } else {
+                reg.sorties.pop();
+                rates += 1;
+            }
+        }
+    }
+    if rates > 0 {
+        ecrire(liste, &reg);
+    }
+    (faits, rates)
+}
+
+/// Remet dans leur enclos les fichiers sortis. Ceux que l'utilisateur a déplacés ou supprimés
+/// entre-temps, ou dont l'enclos n'existe plus (`connus`), restent où ils sont.
+fn rentrer(enclos: &Path, liste: &Path, connus: &[String]) -> (usize, usize) {
+    let mut reg = lire(liste);
+    let (mut faits, mut rates) = (0, 0);
+    reg.sorties.retain(|s| {
+        if !s.bureau.exists() || !connus.contains(&s.enclos) {
+            return false;
+        }
+        let dir = enclos.join(&s.enclos);
+        let _ = std::fs::create_dir_all(&dir);
+        let ok = deplacer(&s.bureau, &libre(&dir, &s.nom));
+        if ok {
+            faits += 1;
+        } else {
+            rates += 1; // encore ouvert : on réessaiera au prochain lancement
+        }
+        !ok
+    });
+    if reg.sorties.is_empty() && !reg.corbeille {
+        let _ = std::fs::remove_file(liste);
+    } else {
+        ecrire(liste, &reg);
+    }
+    (faits, rates)
+}
+
+fn liste() -> PathBuf {
+    stash::app_dir().join("sorties.json")
+}
+
+fn dossier_enclos() -> PathBuf {
+    stash::app_dir().join("Enclos")
+}
+
+fn prevenir_bureau() {
+    let w: Vec<u16> = stash::desktop_dir().as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, Some(w.as_ptr() as *const _), None) };
+}
+
+/// Un seul programme à la fois touche au bureau (le gardien, ou un Ferrisdesk qui démarre).
+struct Verrou(HANDLE);
+impl Verrou {
+    fn prendre() -> Option<Self> {
+        unsafe {
+            let h = CreateMutexW(None, false, w!("Local\\Ferrisdesk.Bureau")).ok()?;
+            WaitForSingleObject(h, 30_000);
+            Some(Self(h))
+        }
+    }
+}
+impl Drop for Verrou {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Fermeture : tout revient sur le bureau. Peut être appelé deux fois sans danger.
+pub fn tout_remettre() {
+    let _v = Verrou::prendre();
+    remettre();
+}
+
+fn remettre() {
+    enclos::show_desktop_icons(true);
+    let (n, rates) = sortir(&dossier_enclos(), &stash::desktop_dir(), &liste());
+    if n + rates > 0 {
+        journal::log(&format!("Enclos : {n} élément(s) remis sur le bureau, {rates} échec(s)"));
+        prevenir_bureau();
+    }
+    if config::get().corbeille_cachee && corbeille::icone_bureau_cachee() {
+        let mut r = lire(&liste());
+        r.corbeille = true;
+        if ecrire(&liste(), &r) {
+            corbeille::cacher_icone_bureau(false);
+        }
+    }
+    if config::get().barre_etat_origine != 0 {
+        dock::set_taskbar_hidden(false);
+    }
+}
+
+/// Démarrage : les enclos reprennent leurs fichiers (avant d'ouvrir leurs fenêtres).
+pub fn reprendre() {
+    let _v = Verrou::prendre();
+    if !liste().exists() {
+        return;
+    }
+    let mut r = lire(&liste());
+    if std::mem::take(&mut r.corbeille) {
+        corbeille::cacher_icone_bureau(true);
+        ecrire(&liste(), &r);
+    }
+    let (n, rates) = rentrer(&dossier_enclos(), &liste(), &enclos::groupes());
+    journal::log(&format!("Enclos : {n} élément(s) repris du bureau, {rates} échec(s)"));
+    prevenir_bureau();
+}
+
+/// Fin de session Windows. Si Ferrisdesk se relance tout seul à la prochaine, inutile de
+/// tout sortir pour tout rentrer ; sinon, le bureau doit être complet au prochain démarrage.
+pub fn fin_de_session() {
+    if !stash::autostart_actif() {
+        tout_remettre();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Le gardien
+
+fn lancer_gardien(etape: &str, pid: u32) {
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let Ok(exe) = std::env::current_exe() else { return };
+    if let Err(e) = std::process::Command::new(exe).arg(etape).arg(pid.to_string()).creation_flags(DETACHED_PROCESS).spawn() {
+        journal::log(&format!("Gardien non lancé : {e}"));
+    }
+}
+
+/// Lance le gardien de ce programme. Il passe par un intermédiaire qui s'arrête aussitôt :
+/// sans lien de parenté, « Fin de tâche » sur Ferrisdesk n'emporte pas aussi son gardien.
+pub fn lancer() {
+    lancer_gardien("--lancer-gardien", std::process::id());
+}
+
+fn instance_ouverte() -> bool {
+    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, INSTANCE).map(|h| CloseHandle(h)).is_ok() }
+}
+
+/// À appeler tout au début de `main` : vrai si ce processus était un gardien (et a fini).
+pub fn role(args: &[String]) -> bool {
+    let pid = args.get(2).and_then(|p| p.parse::<u32>().ok());
+    match (args.get(1).map(String::as_str), pid) {
+        (Some("--lancer-gardien"), Some(pid)) => lancer_gardien("--gardien", pid),
+        (Some("--gardien"), Some(pid)) => garder(pid),
+        _ => return false,
+    }
+    true
+}
+
+fn garder(pid: u32) {
+    unsafe {
+        let mut code = 0u32;
+        // (S'il n'existe déjà plus, il a planté dès le départ : on range quand même.)
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            WaitForSingleObject(h, INFINITE);
+            let _ = GetExitCodeProcess(h, &mut code);
+            let _ = CloseHandle(h);
+        }
+        // Windows s'éteint : `fin_de_session` a déjà décidé.
+        if GetSystemMetrics(SM_SHUTTINGDOWN) != 0 {
+            return;
+        }
+        // Mise à jour : le nouveau Ferrisdesk arrive et prend la suite.
+        let debut = Instant::now();
+        while code == CODE_RELANCE as u32 && !instance_ouverte() && debut.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
+        let _v = Verrou::prendre();
+        // Relancé entre-temps : c'est lui qui s'occupe du bureau.
+        if instance_ouverte() {
+            return;
+        }
+        if code != 0 {
+            journal::log(&format!("Gardien : Ferrisdesk [{pid}] s'est arrêté sans prévenir (code {code:#x}), Windows est remis comme avant"));
+        }
+        remettre();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn essai(nom: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let d = std::env::temp_dir().join(format!("ferrisdesk-gardien-{nom}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let (e, b) = (d.join("Enclos"), d.join("Bureau"));
+        fs::create_dir_all(e.join("1")).unwrap();
+        fs::create_dir_all(e.join("2").join("Dossier")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(e.join("1/a.txt"), "a1").unwrap();
+        fs::write(e.join("2/a.txt"), "a2").unwrap();
+        fs::write(e.join("2/Dossier/x"), "x").unwrap();
+        fs::write(b.join("a.txt"), "bureau").unwrap();
+        (e, b, d.join("sorties.json"))
+    }
+    fn lu(p: PathBuf) -> String {
+        fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn aller_retour_sans_rien_ecraser() {
+        let (e, b, l) = essai("aller");
+        assert_eq!(sortir(&e, &b, &l), (3, 0));
+        assert_eq!(lu(b.join("a.txt")), "bureau"); // le fichier déjà là n'a pas bougé
+        assert!(b.join("a (2).txt").exists() && b.join("a (3).txt").exists() && b.join("Dossier/x").exists());
+        assert_eq!(sortir(&e, &b, &l), (0, 0)); // deuxième passage (le gardien) : rien à faire
+        assert_eq!(rentrer(&e, &l, &["1".into(), "2".into()]), (3, 0));
+        assert_eq!((lu(e.join("1/a.txt")), lu(e.join("2/a.txt")), lu(e.join("2/Dossier/x"))), ("a1".into(), "a2".into(), "x".into()));
+        assert_eq!(fs::read_dir(&b).unwrap().count(), 1);
+        assert!(!l.exists());
+    }
+
+    #[test]
+    fn respecte_ce_que_l_utilisateur_a_fait_entre_temps() {
+        let (e, b, l) = essai("entre");
+        sortir(&e, &b, &l);
+        fs::remove_dir_all(b.join("Dossier")).unwrap();
+        // L'enclos 2 n'existe plus : son fichier reste sur le bureau.
+        assert_eq!(rentrer(&e, &l, &["1".into()]), (1, 0));
+        assert_eq!(lu(e.join("1/a.txt")), "a1");
+        assert_eq!(fs::read_dir(&b).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn arret_en_plein_milieu() {
+        let (e, b, l) = essai("milieu");
+        // Noté mais pas encore déplacé : le fichier de l'enclos ne doit pas bouger.
+        ecrire(&l, &Registre { sorties: vec![Sortie { enclos: "1".into(), nom: "a.txt".into(), bureau: b.join("a (2).txt") }], corbeille: false });
+        assert_eq!(rentrer(&e, &l, &["1".into()]), (0, 0));
+        assert_eq!(lu(e.join("1/a.txt")), "a1");
+    }
+}

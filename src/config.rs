@@ -236,6 +236,8 @@ pub struct Config {
     pub dock_barre: bool,
     /// État d'origine de la barre des tâches (pour la remettre exactement), 0 = inconnu.
     pub barre_etat_origine: u32,
+    /// La Corbeille a été cachée du bureau depuis le dock (remontrée quand Ferrisdesk se ferme).
+    pub corbeille_cachee: bool,
     /// Un dock sur chaque écran (sinon seulement sur le principal).
     pub dock_tous_ecrans: bool,
     /// Chaque écran garde ses propres applis épinglées (`dock_apps_ecran`).
@@ -329,6 +331,7 @@ impl Default for Config {
             dock_apps: Vec::new(),
             dock_barre: false,
             barre_etat_origine: 0,
+            corbeille_cachee: false,
             dock_tous_ecrans: true,
             dock_par_ecran: false,
             dock_apps_ecran: Default::default(),

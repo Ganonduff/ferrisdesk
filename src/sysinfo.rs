@@ -104,7 +104,7 @@ unsafe fn counter_sum(counter: isize) -> Option<f64> {
 }
 
 /// Température du processeur : la plus chaude des « zones thermiques » de la carte mère.
-/// (Le capteur dans la puce elle-même n'est lisible que par un pilote.) Dixièmes de kelvin.
+/// (Le capteur dans la puce elle-même n'est lisible que par un pilote : voir capteurs.rs.) Dixièmes de kelvin.
 unsafe fn zone_thermique(counter: isize) -> Option<f32> {
     let max = counter_values(counter)?.into_iter().fold(0.0, f64::max);
     Some((max / 10.0 - 273.15) as f32).filter(|t| (5.0..130.0).contains(t))
@@ -211,6 +211,7 @@ pub fn start_perf() {
     if STARTED.set(()).is_err() {
         return;
     }
+    crate::capteurs::suivre();
     std::thread::spawn(|| unsafe {
         let carte = carte_principale();
         let vram_tot = carte.memoire;
@@ -257,6 +258,8 @@ pub fn start_perf() {
                     cpu_temp = zone_thermique(temp_c);
                 }
             }
+            // Un logiciel de capteurs lit la puce elle-même : il passe avant la carte mère.
+            let cpu_temp = crate::capteurs::cpu().map(|c| c.0).or(cpu_temp);
             let gpu_temp = carte.temperature();
             // Réseau : différence depuis le relevé précédent.
             let maintenant = (octets_reseau(), std::time::Instant::now());

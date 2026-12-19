@@ -37,7 +37,7 @@ with most animated wallpapers**: the folded corner shows your live wallpaper on 
 | **Island** (*Îlot*) | A pill, a notch or a bar at the top of the screen: clock, now playing, battery, timer. Click it for tabs: Home (media + volume), Timer (countdown, Pomodoro, stopwatch), Shelf (files you drop on it), Clipboard history, Controls (Wi-Fi, Bluetooth, dark mode, brightness, screenshot, lock). Optional weather and system performance. |
 | **Dock** | A macOS-style dock: pinned apps, running apps with a dot (in the order you opened them, like the taskbar), drag icons to reorder them, magnification, window previews on hover, badges (unread, attention), one dock per screen. Right-click an app for its recent items and the native window commands; the Recycle Bin shows its real empty/full icon and can be emptied, restored, or hidden from the desktop. It can hide itself always, or only when a window is maximized. It can **replace the Windows taskbar** — it then hosts the **notification area** itself (app tray icons, network, volume, clock). |
 | **Widgets** | Analog or digital clock, calendar with the events of an `.ics` file or link, checklist memo, system performance. |
-| **Performance** | CPU, GPU, RAM, VRAM, temperatures (when Windows exposes them), download and upload speed, with small animated icons — in the dock, the island or a widget. You choose what to show. |
+| **Performance** | CPU, GPU, RAM, VRAM, temperatures (if the motherboard does not give the CPU's to Windows, it is read from LibreHardwareMonitor, Core Temp, HWiNFO or MSI Afterburner while one of them is open), download and upload speed, with small animated icons — in the dock, the island or a widget. You choose what to show. |
 | **Settings** | One frosted-glass window with tabs, French and English. |
 | **Updates** | Checks the GitHub releases at startup and every 6 hours (you can turn it off), and installs a new version with one click after checking its SHA-256. |
 
@@ -70,7 +70,8 @@ Requirements: **Windows 10 version 2004 or later** (the window is excluded from 
 
 Files are really moved to `%LOCALAPPDATA%\Ferrisdesk\Reserve`. If the app closes, nothing is lost.
 Moves go through the Windows shell, so **Ctrl+Z in Explorer** undoes them and duplicates are renamed, never overwritten.
-Pens live in `%LOCALAPPDATA%\Ferrisdesk\Enclos`.
+Pens live in `%LOCALAPPDATA%\Ferrisdesk\Enclos`. When Ferrisdesk closes **or crashes**, their files go back to the desktop
+and the Windows taskbar comes back; on the next start they return to their pens. Pens linked to a folder are left alone.
 
 If Ferrisdesk ever closes by itself, `%LOCALAPPDATA%\Ferrisdesk\ferrisdesk.log` tells why
 (panic, crash, or a normal exit).
@@ -85,7 +86,8 @@ If Ferrisdesk ever closes by itself, `%LOCALAPPDATA%\Ferrisdesk\ferrisdesk.log` 
   Explorer's, reads every message, then forwards it unchanged — so Explorer keeps all its icons and nothing is lost if
   Ferrisdesk stops. This is the method replacement taskbars use.
 - **Taskbar.** When the dock replaces it, the Windows taskbar is hidden (and put back exactly as it was when you untick the
-  option or quit). If Ferrisdesk is killed instead of quit, just start it again.
+  option or quit). If Ferrisdesk crashes or is killed,
+  a small guardian (a second `ferrisdesk.exe`, without a window) does it.
 
 ```
 src/main.rs      main window, mouse, drag & drop, menus, tray icon
@@ -95,9 +97,11 @@ src/stash.rs     stash folder, moves, icons, autostart, data folder
 src/enclos.rs    pens: frosted-glass boxes of icons on the desktop
 src/ilot.rs      the island
 src/dock.rs      the dock (and taskbar replacement)
+src/gardien.rs   puts Windows back as it was on exit or after a crash
 src/trayhost.rs  notification-area host
 src/widgets.rs   clock, calendar, memo, performance
 src/sysinfo.rs   system readings and weather; src/perf.rs draws them
+src/capteurs.rs  CPU temperature read from a sensor program
 src/glisser.rs   drag & drop target (the icon follows the mouse)
 src/update.rs    updates from the GitHub releases
 src/vitrine.rs   draws the picture above (test only)
