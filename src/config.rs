@@ -194,6 +194,14 @@ pub struct Config {
     /// L'îlot se cache pendant les jeux et vidéos en plein écran.
     pub ilot_plein_ecran: bool,
     /// Étagère : fichiers déposés sur l'îlot, gardés sous la main.
+    /// L'îlot se range en haut de l'écran et revient quand la souris touche le bord.
+    pub ilot_auto: bool,
+    /// Avec `ilot_auto` : seulement si une fenêtre est maximisée sur son écran.
+    pub ilot_auto_max: bool,
+    /// L'îlot montre le volume à la place de la barre de Windows.
+    pub remplace_volume: bool,
+    /// L'îlot annonce les notifications à la place des bulles de Windows.
+    pub remplace_bulles: bool,
     pub ilot_etagere: bool,
     /// Historique des textes copiés (en mémoire seulement).
     pub ilot_presse: bool,
@@ -269,6 +277,8 @@ pub struct Config {
 
     /// « Réglages de Ferrisdesk » dans le menu clic droit du bureau.
     pub menu_bureau: bool,
+    /// La touche Impr écran ouvre la capture de Windows.
+    pub impr_ecran: bool,
 
     // --- Mises à jour ---
     /// Cherche une nouvelle version sur GitHub au démarrage, puis toutes les 6 heures.
@@ -318,6 +328,10 @@ impl Default for Config {
             ilot_molette: true,
             ilot_ligne: false,
             ilot_plein_ecran: true,
+            ilot_auto: false,
+            ilot_auto_max: true,
+            remplace_volume: false,
+            remplace_bulles: false,
             ilot_etagere: true,
             ilot_presse: true,
             ilot_bulle_copie: true,
@@ -358,6 +372,7 @@ impl Default for Config {
             dock_zone: true,
             ilot_tous_ecrans: true,
             menu_bureau: true,
+            impr_ecran: true,
             maj_auto: true,
             agenda_source: String::new(),
             widget_secondes: true,

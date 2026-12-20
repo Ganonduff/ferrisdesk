@@ -562,7 +562,7 @@ pub(crate) fn fenetre_maximisee(hmon: HMONITOR) -> bool {
     app_windows().into_iter().any(|h| unsafe { IsZoomed(h).as_bool() && !IsIconic(h).as_bool() } && ecrans::de_fenetre(h) == hmon)
 }
 
-fn app_windows() -> Vec<HWND> {
+pub(crate) fn app_windows() -> Vec<HWND> {
     let mut out: Vec<HWND> = Vec::new();
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
         let out = &mut *(lp.0 as *mut Vec<HWND>);

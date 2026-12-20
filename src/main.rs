@@ -7,6 +7,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod bulles;
 mod bureau;
 mod capture;
 mod capteurs;
@@ -1087,6 +1088,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 widgets::config_changed();
                 ilot::config_changed();
                 dock::config_changed();
+                bulles::config_changed();
+                touche_capture(hwnd);
                 with_app(|a| {
                     a.relayout();
                     a.set_open(a.open);
@@ -1101,6 +1104,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     ilot::config_changed();
                     dock::config_changed();
                 }
+                LRESULT(0)
+            }
+
+            WM_HOTKEY if wp.0 == TOUCHE_CAPTURE as usize => {
+                extras::open_uri(w!("ms-screenclip:"));
                 LRESULT(0)
             }
 
@@ -1128,6 +1136,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = KillTimer(hwnd, POLL_TIMER);
                 enclos::shutdown();
                 widgets::shutdown();
+                bulles::arreter();
                 ilot::shutdown();
                 dock::shutdown();
                 // Les fichiers des enclos reviennent sur le bureau (sauf si on se relance aussitôt).
@@ -1149,10 +1158,30 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if msg != 0 && msg == TASKBAR_CREATED {
                     add_tray(hwnd);
                     dock::explorer_restarted();
+                    bulles::config_changed();
+                    touche_capture(hwnd);
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
+        }
+    }
+}
+
+const TOUCHE_CAPTURE: i32 = 1;
+
+/// Impr écran ouvre la capture de Windows. Normalement Windows s'en charge, mais sur
+/// certains PC la touche ne fait plus rien ; s'il la tient déjà, la réserver échoue et
+/// c'est lui qui répond. Désactivée dans ses réglages, elle reste désactivée.
+fn touche_capture(hwnd: HWND) {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_SNAPSHOT};
+    unsafe {
+        let _ = UnregisterHotKey(hwnd, TOUCHE_CAPTURE);
+        let (mut v, mut n) = (1u32, 4u32);
+        let lu = RegGetValueW(HKEY_CURRENT_USER, w!("Control Panel\\Keyboard"), w!("PrintScreenKeyForSnippingEnabled"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut n));
+        if config::get().impr_ecran && !(lu.is_ok() && v == 0) {
+            let _ = RegisterHotKey(hwnd, TOUCHE_CAPTURE, MOD_NOREPEAT, VK_SNAPSHOT.0 as u32);
         }
     }
 }
@@ -1240,6 +1269,8 @@ fn main() {
         widgets::init(hwnd);
         ilot::config_changed();
         dock::config_changed();
+        bulles::config_changed();
+        touche_capture(hwnd);
         SetTimer(hwnd, POLL_TIMER, 2000, None);
         stash::menu_bureau(config::get().menu_bureau);
         // Lancé depuis le menu du bureau alors que Ferrisdesk ne tournait pas.

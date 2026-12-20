@@ -83,9 +83,33 @@ pub fn lancer_par_explorateur(exe: &Path, args: &str) -> windows::core::Result<(
         let browser: IShellBrowser = disp.cast::<IServiceProvider>()?.QueryService(&SID_STopLevelBrowser)?;
         let fond: IDispatch = browser.QueryActiveShellView()?.GetItemObject(SVGIO_BACKGROUND)?;
         let shell: IShellDispatch2 = fond.cast::<IShellFolderViewDual>()?.Application()?.cast()?;
-        let dossier = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        // (« shell:AppsFolder\\… » n'a pas de dossier de travail.)
+        let dossier = exe.parent().filter(|_| exe.is_absolute()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         shell.ShellExecute(&BSTR::from(exe.to_string_lossy().as_ref()), &VARIANT::from(BSTR::from(args)), &VARIANT::from(BSTR::from(dossier.as_str())), &VARIANT::from(BSTR::from("open")), &VARIANT::from(1i32))
     }
+}
+
+/// Ouvre un programme, un fichier ou une adresse `shell:` par l'Explorateur, hors du fil de
+/// l'interface. Lancé directement, il resterait rattaché à Ferrisdesk : le Gestionnaire des
+/// tâches comptait ainsi tout un navigateur dans le démarrage de Ferrisdesk.
+pub fn ouvrir(cible: &str, args: &str) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL};
+    let (cible, args) = (cible.to_string(), args.to_string());
+    unsafe {
+        // Le clic nous donne le droit de passer devant : on le cède à ce qui va s'ouvrir.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    std::thread::spawn(move || unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        if let Err(e) = lancer_par_explorateur(Path::new(&cible), &args) {
+            crate::journal::log(&format!("Ouverture par l'Explorateur impossible ({:#x}) : ouverture directe", e.code().0));
+            let w = |t: &str| t.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+            let (c, a) = (w(&cible), w(&args));
+            ShellExecuteW(HWND::default(), windows::core::w!("open"), PCWSTR(c.as_ptr()), PCWSTR(a.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+        }
+        windows::Win32::System::Com::CoUninitialize();
+    });
 }
 
 unsafe fn placer(fichier: &Path, x: i32, y: i32) -> windows::core::Result<()> {
@@ -180,5 +204,21 @@ mod tests {
                 assert!((p.0 + 24 - x).abs() <= 50 && (p.1 + 24 - y).abs() <= 50, "{p:?} pour ({x}, {y})");
             }
         }
+    }
+
+    /// Programme, fichier et appli du Store ouverts par l'Explorateur, sans lien avec nous :
+    /// `cargo test ouverture_reelle -- --ignored --nocapture` (ouvre puis ferme la table des caractères)
+    #[test]
+    #[ignore]
+    fn ouverture_reelle() {
+        let d = std::env::temp_dir().join("ferrisdesk ouverture");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("essai.cmd"), "@echo %1 %CD%> \"%~dp0fait.txt\"").unwrap();
+        ouvrir(&d.join("essai.cmd").to_string_lossy(), "bonjour");
+        ouvrir("charmap.exe", "");
+        ouvrir("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "");
+        std::thread::sleep(Duration::from_secs(4));
+        println!("{}", std::fs::read_to_string(d.join("fait.txt")).unwrap());
     }
 }

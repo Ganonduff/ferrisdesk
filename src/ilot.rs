@@ -199,6 +199,12 @@ struct Island {
     vol: (f32, bool),
     media: Media,
     hidden: bool,
+    /// Nombre de mesures de performances qui tiennent dans l'îlot replié.
+    perf_max: usize,
+    /// Une fenêtre est maximisée sur cet écran.
+    maximisee: bool,
+    /// Rangé en haut de l'écran : 0 = visible, 1 = sorti de l'écran.
+    rentre: f32,
     clock: String,
     page: u8,
     timer: Option<Timer>,
@@ -270,6 +276,32 @@ fn partager() {
             i.start_anim();
         }
     });
+}
+
+/// Windows va montrer sa barre de volume : l'îlot la remplace s'il est visible. `touche` :
+/// une touche de volume vient de servir ; sinon, il faut que le volume ait changé.
+pub fn prendre_volume(touche: bool) -> bool {
+    let Some(vol) = media::volume() else { return false };
+    let mut pris = false;
+    chacun(|i| {
+        let change = (i.vol.0 - vol.0).abs() > 0.004 || i.vol.1 != vol.1;
+        i.vol = vol;
+        // Ouvert sur un autre onglet, il ne montrerait pas le volume.
+        if i.hidden || !(touche || change) || (i.expanded && i.page != P_LECTURE) {
+            return;
+        }
+        i.vol_flash = Some(Instant::now());
+        i.signaler(1500);
+        pris |= i.chef;
+    });
+    pris
+}
+
+/// L'îlot principal est-il visible et prêt à annoncer une notification ?
+pub fn peut_annoncer() -> bool {
+    let mut oui = false;
+    chacun(|i| oui |= i.chef && !i.hidden && !i.expanded);
+    oui
 }
 
 /// Ouvre l'onglet Notifications de l'îlot (celui de l'écran de la souris). Faux si
@@ -398,6 +430,9 @@ impl Island {
             vol: media::volume().unwrap_or((0.5, false)),
             media: media::current(),
             hidden: false,
+            perf_max: usize::MAX,
+            maximisee: false,
+            rentre: 0.0,
             clock: String::new(),
             page: P_HEURE,
             timer,
@@ -536,25 +571,41 @@ pub(crate) fn fullscreen_app(mon: &RECT) -> bool {
                 return mi.rcMonitor == *mon;
             }
         }
-        // Fenêtre sans bordure qui couvre tout l'écran (navigateur en F11, jeux fenêtrés...).
+        // Fenêtre qui couvre tout l'écran (vidéo, navigateur en F11, jeux fenêtrés...) : celle du
+        // premier plan si elle est ici, sinon la première de cet écran (on peut travailler
+        // sur un écran pendant qu'une vidéo joue sur l'autre).
         let fg = GetForegroundWindow();
-        if fg.is_invalid() {
-            return false;
+        let ici = |h: HWND| {
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi);
+            mi.rcMonitor == *mon
+        };
+        if !fg.is_invalid() && ici(fg) {
+            let mut cls = [0u16; 32];
+            let n = GetClassNameW(fg, &mut cls);
+            let c = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
+            return c != "Progman" && c != "WorkerW" && !c.starts_with("Ferrisdesk") && couvre(fg, mon);
         }
-        let mut cls = [0u16; 32];
-        let n = GetClassNameW(fg, &mut cls);
-        let c = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
-        if c == "Progman" || c == "WorkerW" || c.starts_with("Ferrisdesk") {
-            return false;
-        }
-        // Une fenêtre simplement agrandie (avec sa barre de titre) n'est pas du plein écran.
-        if IsZoomed(fg).as_bool() || (GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION.0) == WS_CAPTION.0 {
-            return false;
-        }
-        let mut r = RECT::default();
-        let _ = GetWindowRect(fg, &mut r);
-        r.left <= mon.left && r.top <= mon.top && r.right >= mon.right && r.bottom >= mon.bottom
+        // (Sans les surcouches transparentes : NVIDIA, Discord…)
+        let surcouche = WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0;
+        crate::dock::app_windows()
+            .into_iter()
+            .find(|h| !IsIconic(*h).as_bool() && GetWindowLongW(*h, GWL_EXSTYLE) as u32 & surcouche == 0 && ici(*h))
+            .is_some_and(|h| couvre(h, mon))
     }
+}
+
+/// Cette fenêtre est-elle en plein écran sur `mon` ? Une fenêtre simplement agrandie (avec
+/// sa barre de titre) ne l'est pas, mais un navigateur passé de « agrandi » à « plein
+/// écran » reste marqué comme agrandi : c'est sa barre de titre et sa taille qui décident.
+unsafe fn couvre(h: HWND, mon: &RECT) -> bool {
+    let mut r = RECT::default();
+    let _ = GetWindowRect(h, &mut r);
+    if r.left > mon.left || r.top > mon.top || r.right < mon.right || r.bottom < mon.bottom {
+        return false;
+    }
+    let sans_titre = GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0;
+    sans_titre && (!IsZoomed(h).as_bool() || r == *mon)
 }
 
 // ---------------------------------------------------------------------------
@@ -659,6 +710,13 @@ impl Island {
         let k = self.k;
         let mw = self.mon.right - self.mon.left;
         let (w, h) = if cfg.ilot_style == IlotStyle::Barre { (mw, (356.0 * k) as i32) } else { ((560.0 * k) as i32, (326.0 * k) as i32) };
+        self.placer(w, h);
+    }
+
+    /// Donne à la fenêtre cette taille, à la place choisie sur l'écran.
+    fn placer(&mut self, w: i32, h: i32) {
+        let (cfg, k) = (config::get(), self.k);
+        let mw = self.mon.right - self.mon.left;
         let x = if cfg.ilot_style == IlotStyle::Barre {
             self.mon.left
         } else {
@@ -673,6 +731,31 @@ impl Island {
             self.canvas = Canvas::new(w, h);
             self.surface = unsafe { Surface::new(w, h) };
         }
+    }
+
+    /// Replié, l'îlot peut être plus large que le panneau (beaucoup de mesures, d'applis
+    /// épinglées…) : la fenêtre s'agrandit, sinon ses bords arrondis seraient coupés.
+    fn elargir(&mut self) {
+        if self.style() == IlotStyle::Barre {
+            return;
+        }
+        let marge = 28.0 * self.k; // congés de l'encoche et rebond du ressort
+        let voulu = (self.target().0.max(self.w.x) + marge).ceil() as i32;
+        if voulu > self.canvas.w {
+            // Un peu plus que nécessaire, pour ne pas recommencer à chaque chiffre.
+            let max = self.mon.right - self.mon.left - (32.0 * self.k) as i32;
+            let w = (voulu + (40.0 * self.k) as i32).min(max);
+            if w > self.canvas.w {
+                self.placer(w, self.canvas.h);
+            }
+        }
+    }
+
+    /// Les mesures affichées dans l'îlot replié (toutes, ou celles qui tiennent sur l'écran).
+    fn tuiles_perf(&self) -> Vec<crate::perf::Tuile> {
+        let mut t = crate::perf::tuiles(&config::get().perf_mesures, &crate::sysinfo::perf());
+        t.truncate(self.perf_max);
+        t
     }
 
     fn collapsed_h(&self) -> f32 {
@@ -740,7 +823,9 @@ impl Island {
             }
         }
         if cfg.ilot_perf {
-            let t = crate::perf::tuiles(&cfg.perf_mesures, &crate::sysinfo::perf());
+            self.perf_max = usize::MAX;
+            let t = self.tuiles_perf();
+            self.perf_max = t.len();
             if !t.is_empty() {
                 out.push((9, crate::perf::largeur_ligne(&mut self.text, &t, k)));
             }
@@ -748,6 +833,30 @@ impl Island {
         if cfg.ilot_batterie {
             if let Some((p, _)) = media::battery() {
                 out.push((3, 24.0 * k + self.text.measure(&format!("{p}%"), 12.0 * k)));
+            }
+        }
+        // Écran trop petit : les dernières mesures laissent la place.
+        let ecran = (self.mon.right - self.mon.left) as f32;
+        let barre = cfg.ilot_style == IlotStyle::Barre;
+        while let Some(n) = out.iter().position(|i| i.0 == 9) {
+            let largeur = |v: &[(u8, f32)], f: &dyn Fn(u8) -> bool| v.iter().filter(|i| f(i.0)).map(|i| i.1 + 14.0 * k).sum::<f32>();
+            let tient = if barre {
+                // À droite de l'heure, elle-même au milieu.
+                let h = out.iter().position(|i| i.0 == 2).unwrap_or(0);
+                let droite = largeur(&out, &|c| matches!(c, 3 | 5 | 6 | 8 | 9)) + largeur(&out[h..], &|c| c >= 100);
+                droite + out[h].1 / 2.0 + 24.0 * k < ecran / 2.0
+            } else {
+                largeur(&out, &|_| true) + 100.0 * k < ecran
+            };
+            if tient {
+                break;
+            }
+            self.perf_max -= 1;
+            if self.perf_max == 0 {
+                out.remove(n);
+            } else {
+                let t = self.tuiles_perf();
+                out[n].1 = crate::perf::largeur_ligne(&mut self.text, &t, k);
             }
         }
         out
@@ -787,6 +896,15 @@ impl Island {
         }
     }
 
+    /// Sort de la fine ligne (ou du haut de l'écran) pour montrer quelque chose.
+    fn signaler(&mut self, ms: u64) {
+        self.line = false;
+        if !self.hover {
+            self.left_at = Some(Instant::now() + Duration::from_millis(ms));
+        }
+        self.start_anim();
+    }
+
     /// Garde le panneau ouvert un moment, même sans la souris.
     fn hold_open(&mut self, secs: u64) {
         self.expanded = true;
@@ -808,6 +926,9 @@ impl Island {
                 self.line = true;
             }
         }
+        if !cfg.ilot_ligne {
+            self.line = false;
+        }
         let ht = if self.hover && !self.line { 1.0 } else { 0.0 };
         self.hover_t += (ht - self.hover_t) * 0.25;
         let hover_moving = (ht - self.hover_t).abs() > 0.01;
@@ -817,7 +938,17 @@ impl Island {
         moving |= self.open.step(if self.expanded { 100.0 } else { 0.0 });
         let flash = self.vol_flash.is_some_and(|t| t.elapsed().as_millis() < 1600) || self.clip_flash.is_some_and(|t| t.elapsed().as_millis() < 1600);
         let annonce = self.annonce.as_ref().is_some_and(|a| a.0.elapsed().as_millis() < ANNONCE_MS + 100);
-        let waiting = self.left_at.is_some_and(|t| Instant::now().saturating_duration_since(t).as_millis() < 1400) && (self.expanded || cfg.ilot_ligne);
+        let depuis = self.left_at.map(|t| Instant::now().saturating_duration_since(t).as_millis());
+        let waiting = depuis.is_some_and(|ms| ms < 1400) && (self.expanded || cfg.ilot_ligne || cfg.ilot_auto);
+        // Rangé en haut de l'écran, sauf s'il a quelque chose à montrer.
+        let ranger = cfg.ilot_auto && (!cfg.ilot_auto_max || self.maximisee) && !self.expanded && !flash && !annonce && depuis.is_some_and(|ms| ms > 700);
+        let but = if ranger { 1.0 } else { 0.0 };
+        self.rentre += (but - self.rentre) * 0.22;
+        if (but - self.rentre).abs() < 0.01 {
+            self.rentre = but;
+        } else {
+            moving = true;
+        }
         // Le chronomètre affiche les dixièmes quand son onglet est ouvert.
         let live_chrono = self.expanded && self.page == P_MINUTEUR && self.timer.as_ref().is_some_and(|t| t.mode == Mode::Chrono && t.running);
         self.draw();
@@ -848,6 +979,23 @@ impl Island {
             // Reste au-dessus (une autre fenêtre « toujours visible » a pu passer devant).
             unsafe {
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        let maximisee = cfg.ilot_auto && cfg.ilot_auto_max && ecrans::par_cle(&self.ecran).is_some_and(|e| crate::dock::fenetre_maximisee(e.hmon));
+        if maximisee != self.maximisee {
+            self.maximisee = maximisee;
+            self.start_anim();
+        }
+        // Windows n'annonce pas toujours le départ de la souris (clic, menu, fenêtre qui
+        // passe devant) : on vérifie, sinon l'îlot resterait ouvert ou ne se rangerait plus.
+        if self.hover && !self.drag_vol && !self.drag_bright {
+            let mut p = POINT::default();
+            let dessus = unsafe { GetCursorPos(&mut p).is_ok() && WindowFromPoint(p) == self.hwnd };
+            if !dessus {
+                self.hover = false;
+                self.hover_act = None;
+                self.left_at.get_or_insert_with(Instant::now);
+                self.start_anim();
             }
         }
         if !self.chef && self.timer.is_some() {
@@ -1056,6 +1204,7 @@ impl Island {
         let cfg = config::get();
         let k = self.k;
         let lk = look();
+        self.elargir();
         let (cw, ch) = (self.canvas.w as f32, self.canvas.h as f32);
         self.canvas.px.fill(0);
         self.buttons.clear();
@@ -1339,7 +1488,7 @@ impl Island {
                 9 => {
                     let p = crate::sysinfo::perf();
                     crate::perf::avancer(&p);
-                    let t = crate::perf::tuiles(&config::get().perf_mesures, &p);
+                    let t = self.tuiles_perf();
                     crate::perf::ligne(&mut self.canvas, &mut self.text, &t, *x, cy, k, lk.fg, op);
                 }
                 10 => {
@@ -2036,6 +2185,22 @@ impl Island {
 
     fn present(&mut self) {
         let (w, h) = (self.canvas.w, self.canvas.h);
+        if self.rentre > 0.0 {
+            // L'image entière glisse vers le haut ; une bande invisible au bord le rappelle.
+            let d = ((self.rentre * (self.collapsed_h() + 10.0 * self.k)) as usize).min(h as usize) * w as usize;
+            self.canvas.px.copy_within(d.., 0);
+            let n = self.canvas.px.len();
+            self.canvas.px[n - d..].fill(0);
+            self.buttons.clear();
+            let large = if self.style() == IlotStyle::Barre { w as f32 } else { self.w.x };
+            let x = match config::get().ilot_position {
+                _ if self.style() == IlotStyle::Barre => 0.0,
+                IlotPosition::Gauche => 0.0,
+                IlotPosition::Centre => (w as f32 - large) / 2.0,
+                IlotPosition::Droite => w as f32 - large,
+            };
+            self.hit_band(x, 0.0, large, 2.0);
+        }
         unsafe {
             if self.surface.bits.is_null() || self.canvas.px.len() != (w * h) as usize {
                 return;
@@ -2100,9 +2265,9 @@ fn launch_app(id: &str) {
             extras::run("explorer.exe");
         }
         "sys:terminal" => {
-            if !extras::run("wt.exe") {
-                extras::run("cmd.exe");
-            }
+            // Le Terminal de Windows s'il est installé, sinon l'invite de commandes.
+            let wt = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Microsoft\\WindowsApps\\wt.exe"));
+            extras::run(if wt.is_some_and(|p| p.symlink_metadata().is_ok()) { "wt.exe" } else { "cmd.exe" });
         }
         "sys:capture" => extras::open_uri(w!("ms-screenclip:")),
         "sys:settings" => extras::open_uri(w!("ms-settings:")),
@@ -2417,8 +2582,7 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 chacun(|i| {
                     if let Some(n) = neuve.clone().filter(|_| annoncer && !i.expanded) {
                         i.annonce = Some((Instant::now(), n));
-                        i.line = false;
-                        i.left_at = Some(Instant::now() + Duration::from_millis(ANNONCE_MS as u64));
+                        i.signaler(ANNONCE_MS as u64);
                     }
                     i.start_anim();
                 });
@@ -2440,6 +2604,7 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     chacun(|i| {
                         if config::get().ilot_bulle_copie {
                             i.clip_flash = Some(Instant::now());
+                            i.signaler(1500);
                         }
                         i.start_anim();
                     });
@@ -2738,6 +2903,89 @@ mod tests {
             let x = |p| b.iter().find(|b| b.1 == Act::Ouvrir(p)).unwrap().0 .0;
             assert!(x(P_NOTIFS) < x(P_HEURE));
         }
+        crate::sysinfo::simuler(crate::perf::tests::exemple());
+        for (nom, s) in [("perf_pilule", IlotStyle::Pilule), ("perf_encoche", IlotStyle::Encoche), ("perf_barre", IlotStyle::Barre)] {
+            faire(nom, None, &|c| (c.ilot_style, c.ilot_perf) = (s, true), &|_| {});
+            // Énorme : des mesures disparaissent, l'îlot reste entier sur l'écran.
+            faire(&format!("{nom}_max"), None, &|c| (c.ilot_style, c.ilot_perf, c.ilot_taille) = (s, true, 220), &|i| {
+                i.relayout();
+                let (w, _) = i.target();
+                assert!(s == IlotStyle::Barre || w + 32.0 * i.k <= (i.mon.right - i.mon.left) as f32);
+            });
+        }
+        // Sur chaque écran : l'îlot et ses congés tiennent dans sa fenêtre, et elle sur l'écran.
+        config::update(|c| (c.ilot_style, c.ilot_perf, c.ilot_taille) = (IlotStyle::Encoche, true, 140));
+        for (n, e) in ecrans::tous().iter().enumerate() {
+            let mut i = Island::nouveau(HWND::default(), &e.cle);
+            i.clock = clock_text(false);
+            i.media = Media { title: "Nom du morceau".into(), playing: true, ..Default::default() };
+            i.relayout();
+            i.w.x = i.target().0;
+            i.h.x = i.collapsed_h();
+            i.draw();
+            println!("{} px : îlot {:.0}, fenêtre {}, {} mesure(s)", i.mon.right - i.mon.left, i.w.x, i.canvas.w, i.tuiles_perf().len());
+            assert!(i.w.x + 16.0 * i.k <= i.canvas.w as f32 && i.win.0 >= i.mon.left && i.win.0 + i.win.2 <= i.mon.right);
+            crate::render::enregistrer(&i.canvas, &format!("perf_ecran{n}"));
+        }
+        faire("rentre", None, &rien, &|i| i.rentre = 0.6);
         faire("annonce", None, &rien, &|i| i.annonce = Some((Instant::now(), notifs::liste()[0].clone())));
+    }
+
+    /// Fait vivre un îlot sans fenêtre pendant `ms`.
+    fn vivre(i: &mut Island, ms: u64) {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(ms) {
+            i.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Fine ligne et rangement automatique, aller et retour : `cargo test rangement -- --ignored`
+    /// (LOCALAPPDATA doit désigner un dossier d'essai.)
+    #[test]
+    #[ignore]
+    fn rangement() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        for style in [IlotStyle::Pilule, IlotStyle::Encoche, IlotStyle::Barre] {
+            config::update(|c| *c = config::Config { ilot_style: style, ilot_ligne: true, ..Default::default() });
+            let mut i = Island::nouveau(HWND::default(), &ecrans::tous()[0].cle);
+            i.relayout();
+            vivre(&mut i, 2200);
+            assert!(i.line, "{style:?} : doit être une ligne");
+            assert!(i.h.x < 10.0 * i.k);
+            // Un signal la rouvre, puis elle se referme.
+            i.vol_flash = Some(Instant::now());
+            i.signaler(300);
+            vivre(&mut i, 250);
+            assert!(!i.line);
+            vivre(&mut i, 2600);
+            assert!(i.line);
+            // Option décochée : il revient tout seul.
+            config::update(|c| c.ilot_ligne = false);
+            vivre(&mut i, 100);
+            assert!(!i.line);
+
+            config::update(|c| (c.ilot_auto, c.ilot_auto_max) = (true, true));
+            vivre(&mut i, 1000);
+            assert_eq!(i.rentre, 0.0, "rien de maximisé");
+            i.maximisee = true;
+            vivre(&mut i, 1000);
+            assert_eq!(i.rentre, 1.0);
+            // La bande du bord reste là pour la souris, et rien d'autre ne se voit.
+            assert!(i.canvas.px.iter().any(|p| p >> 24 != 0) && i.canvas.px.iter().all(|p| p >> 24 <= 2));
+            (i.hover, i.left_at) = (true, None);
+            vivre(&mut i, 800);
+            assert_eq!(i.rentre, 0.0);
+        }
+    }
+
+    /// Ce que Ferrisdesk pense de chaque écran : `cargo test plein_ecran_reel -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn plein_ecran_reel() {
+        for _ in 0..std::env::var("TOURS").ok().and_then(|t| t.parse().ok()).unwrap_or(1) {
+            println!("{:?}", ecrans::tous().iter().map(|e| (fullscreen_app(&e.rect), crate::dock::fenetre_maximisee(e.hmon))).collect::<Vec<_>>());
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 }

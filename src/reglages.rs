@@ -432,6 +432,16 @@ impl Ui {
                     x,
                     &mut y,
                     w,
+                    tr("Impr écran ouvre la capture", "Print Screen opens screen capture"),
+                    tr("Choisis une zone de l'écran, comme avec Win + Maj + S.", "Pick an area of the screen, as with Win + Shift + S."),
+                    c.impr_ecran,
+                    Act::Set(Box::new(|c| c.impr_ecran = !c.impr_ecran)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
                     tr("Toujours au-dessus des fenêtres", "Always on top of windows"),
                     tr("Sinon, le rabat reste collé au bureau, sous les fenêtres.", "Otherwise the flap stays on the desktop, under windows."),
                     c.au_dessus,
@@ -646,6 +656,56 @@ impl Ui {
                 for (label, desc, on, f) in toggles {
                     self.toggle(p, x, &mut y, w, label, desc, on, Act::Set(Box::new(f)));
                 }
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Masquer automatiquement", "Hide automatically"),
+                    tr("L'îlot se range en haut et revient quand la souris touche le bord de l'écran.", "The island slides away and returns when the mouse touches the screen edge."),
+                    c.ilot_auto,
+                    Act::Set(Box::new(|c| c.ilot_auto = !c.ilot_auto)),
+                );
+                if c.ilot_auto {
+                    self.toggle(
+                        p,
+                        x,
+                        &mut y,
+                        w,
+                        tr("Seulement si une fenêtre est maximisée", "Only when a window is maximized"),
+                        tr("Sur chaque écran séparément. Sinon, l'îlot se masque tout le temps.", "On each screen separately. Otherwise, the island is always hidden."),
+                        c.ilot_auto_max,
+                        Act::Set(Box::new(|c| c.ilot_auto_max = !c.ilot_auto_max)),
+                    );
+                }
+                self.label(x, y + 6.0 * self.scale, tr("À la place de Windows", "Instead of Windows"), 16.0, p.text);
+                y += 36.0 * self.scale;
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Volume dans l'îlot", "Volume in the island"),
+                    tr("Remplace la barre de son de Windows, en bas de l'écran.", "Replaces the Windows volume bar at the bottom of the screen."),
+                    c.remplace_volume,
+                    Act::Set(Box::new(|c| c.remplace_volume = !c.remplace_volume)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
+                    tr("Bulles de notification dans l'îlot", "Notification pop-ups in the island"),
+                    tr("Les boutons des bulles (répondre, reporter…) ne sont pas repris.", "The buttons of the pop-ups (reply, snooze…) are not carried over."),
+                    c.remplace_bulles,
+                    // L'îlot doit pouvoir les montrer.
+                    Act::Set(Box::new(|c| {
+                        c.remplace_bulles = !c.remplace_bulles;
+                        if c.remplace_bulles {
+                            (c.ilot_notifs, c.ilot_notif_annonce) = (true, true);
+                        }
+                    })),
+                );
                 // Extras du panneau
                 self.label(x, y + 6.0 * self.scale, tr("Panneau de l'îlot", "Island panel"), 16.0, p.text);
                 y += 36.0 * self.scale;

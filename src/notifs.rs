@@ -95,6 +95,11 @@ pub fn retirer(id: u32) {
     envoyer(Cmd::Retirer(vec![id]));
 }
 
+/// Relit la liste tout de suite (une bulle vient d'apparaître), sans rien retirer.
+pub fn relire() {
+    envoyer(Cmd::Retirer(Vec::new()));
+}
+
 pub fn tout_retirer() {
     // Une à une : celle qui arriverait à l'instant, jamais montrée, n'est pas effacée.
     let ids = etat().lock().map(|mut e| e.liste.drain(..).map(|n| n.id).collect()).unwrap_or_default();

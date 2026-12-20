@@ -6,13 +6,13 @@
 //! - les **commandes natives de la fenêtre** (Restaurer, Déplacer, Taille, Réduire,
 //!   Agrandir, Fermer), comme le menu système de Windows, avec les mêmes éléments grisés.
 
-use windows::core::{Interface, HSTRING, IUnknown, PCWSTR};
+use windows::core::{Interface, HSTRING, IUnknown};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::Common::IObjectArray;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY};
-use windows::Win32::UI::Shell::{IApplicationDocumentLists, IShellItem, IShellLinkW, ShellExecuteW, ADLT_RECENT, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY};
+use windows::Win32::UI::Shell::{IApplicationDocumentLists, IShellItem, IShellLinkW, ADLT_RECENT, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::i18n::tr;
@@ -125,11 +125,7 @@ pub fn recents(id: &str, max: u32) -> Vec<Recent> {
 
 /// Ouvre un élément récent.
 pub fn ouvrir(r: &Recent) {
-    let cible: Vec<u16> = r.cible.encode_utf16().chain(std::iter::once(0)).collect();
-    let args: Vec<u16> = r.args.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        ShellExecuteW(HWND::default(), windows::core::w!("open"), PCWSTR(cible.as_ptr()), if r.args.is_empty() { PCWSTR::null() } else { PCWSTR(args.as_ptr()) }, PCWSTR::null(), SW_SHOWNORMAL);
-    }
+    crate::bureau::ouvrir(&r.cible, &r.args);
 }
 
 #[cfg(test)]

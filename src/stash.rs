@@ -279,10 +279,7 @@ pub fn pick_file(hwnd: HWND, title: &str, kind: &str, pattern: &str) -> Option<P
 }
 
 pub fn open(path: &Path) {
-    let p = wide(path.as_os_str());
-    unsafe {
-        ShellExecuteW(HWND::default(), w!("open"), PCWSTR(p.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-    }
+    crate::bureau::ouvrir(&path.to_string_lossy(), "");
 }
 
 pub fn reveal(path: &Path) {

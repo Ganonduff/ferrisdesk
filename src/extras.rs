@@ -458,10 +458,9 @@ pub fn keys(combo: &[u16]) {
     }
 }
 
-/// Lance un programme ; vrai si Windows l'a accepté.
-pub fn run(file: &str) -> bool {
-    let w: Vec<u16> = file.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe { ShellExecuteW(HWND::default(), w!("open"), PCWSTR(w.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize > 32 }
+/// Lance un programme, ou ouvre une adresse.
+pub fn run(file: &str) {
+    crate::bureau::ouvrir(file, "");
 }
 
 pub fn lock_pc() {
