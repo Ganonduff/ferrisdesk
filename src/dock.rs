@@ -1353,20 +1353,17 @@ impl Dock {
 // ---------------------------------------------------------------------------
 // Actions
 
-/// Met une fenêtre devant (petite astuce de la touche Alt : Windows refuse
-/// sinon, car le dock lui-même n'est jamais au premier plan).
+/// Met une fenêtre devant. Windows ne l'accepte que d'un programme qui vient d'agir sur
+/// l'entrée : un événement de souris vide suffit. (Surtout pas la touche Alt : la fenêtre
+/// qui arrive devant la reçoit et ouvre son menu, ou montre les raccourcis d'Office.)
 pub(crate) fn activate(h: HWND) {
     unsafe {
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }
-        let alt = |up: bool| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
-        };
-        SendInput(&[alt(false)], std::mem::size_of::<INPUT>() as i32);
+        let vide = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+        SendInput(&[vide], std::mem::size_of::<INPUT>() as i32);
         let _ = SetForegroundWindow(h);
-        SendInput(&[alt(true)], std::mem::size_of::<INPUT>() as i32);
         // Refusé quand même (fenêtre d'une autre appli au premier plan, jeu...) :
         // on se branche un instant sur le fil de la fenêtre de devant.
         let fg = GetForegroundWindow();
@@ -1966,6 +1963,52 @@ pub(crate) mod tests {
                 println!("{} | {id} | {lien:?}", win_title(h));
                 assert_eq!(lien.and_then(|l| lnk_app_id(&l)), Some(id));
             }
+        }
+    }
+
+    thread_local! {
+        static TOUCHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    unsafe extern "system" fn proc_essai(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if matches!(m, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_SYSCOMMAND) {
+            TOUCHES.with(|t| t.set(t.get() + 1));
+        }
+        DefWindowProcW(h, m, wp, lp)
+    }
+
+    /// Amène une petite fenêtre devant, puis rend la place à celle d'avant, sans qu'aucune
+    /// touche n'arrive : `cargo test --release premier_plan_reel -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn premier_plan_reel() {
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            RegisterClassExW(&WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(proc_essai), hInstance: hinst, lpszClassName: w!("EssaiPremierPlan"), ..Default::default() });
+            let avant = GetForegroundWindow();
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW, w!("EssaiPremierPlan"), w!("essai"), WS_POPUP | WS_VISIBLE, 40, 40, 120, 60, HWND::default(), HMENU::default(), hinst, None).unwrap();
+            let attendre = || {
+                let t = Instant::now();
+                while t.elapsed().as_millis() < 300 {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
+            let mut reussis = 0;
+            for _ in 0..3 {
+                activate(h);
+                attendre();
+                let devant = GetForegroundWindow() == h;
+                activate(avant);
+                attendre();
+                reussis += (devant && GetForegroundWindow() == avant) as u32;
+            }
+            let _ = DestroyWindow(h);
+            println!("aller-retour réussis : {reussis}/3, touches reçues : {}", TOUCHES.with(|t| t.get()));
+            assert_eq!((reussis, TOUCHES.with(|t| t.get())), (3, 0));
         }
     }
 
