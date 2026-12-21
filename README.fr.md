@@ -66,6 +66,7 @@ Configuration requise : **Windows 10 version 2004 ou plus récent** (la fenêtre
 | Déposer des fichiers sur le coin | Ils vont dans la réserve |
 | Double-clic sur un élément | L'ouvre |
 | Glisser un élément hors de la zone sombre | Le pose sur le bureau, dans un enclos, un dossier ou une appli, là où tu le lâches |
+| Ctrl + glisser une appli de l'îlot | La déplace, dans l'onglet Applis ou autour de l'heure |
 | Icône de la zone de notification | Clic gauche : ouvre / ferme le rabat. Clic droit : dossier de la réserve, enclos, îlot, dock, remplacement de la barre des tâches, réglages, quitter |
 
 Les fichiers sont réellement déplacés dans `%LOCALAPPDATA%\Ferrisdesk\Reserve`. Si l'app se ferme, rien n'est perdu.

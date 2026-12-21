@@ -1081,7 +1081,8 @@ impl Dock {
             })
         });
         let fg_win = unsafe { GetForegroundWindow() };
-        let apercu_ouvert = apercu::ouvert();
+        // L'étiquette de l'élément survolé cacherait le bas d'un panneau ou d'un aperçu.
+        let apercu_ouvert = apercu::ouvert() || panneau::ouvert();
         let items = self.items.clone();
         let mut prev_section = 0;
         for (i, it) in items.iter().enumerate() {
@@ -1742,7 +1743,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                             d.hidden_fs = hide;
                             let _ = ShowWindow(d.hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
                         }
-                        if !hide {
+                        if !hide && !extras::menu_ouvert() {
                             let _ = SetWindowPos(d.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                         }
                         // La vraie barre réapparaît parfois (touche Windows...) : on la recache.

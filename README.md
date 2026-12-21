@@ -66,6 +66,7 @@ Requirements: **Windows 10 version 2004 or later** (the window is excluded from 
 | Drop files on the corner | They go into the stash |
 | Double-click an item | Opens it |
 | Drag an item out of the dark area | Puts it on the desktop, in a pen, a folder or an app, right where you drop it |
+| Ctrl + drag an app in the island | Moves it, in the Apps tab or around the clock |
 | Tray icon | Left-click: open / close the flap. Right-click: stash folder, pens, island, dock, taskbar replacement, settings, quit |
 
 Files are really moved to `%LOCALAPPDATA%\Ferrisdesk\Reserve`. If the app closes, nothing is lost.

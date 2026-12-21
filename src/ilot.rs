@@ -43,6 +43,8 @@ const WM_ISLAND_CTRL: u32 = WM_APP + 10;
 const WM_ISLAND_NOTIF: u32 = WM_APP + 11;
 /// Ouvrir les réglages sur le champ de la ville (hors d'un `with`).
 const WM_ISLAND_VILLE: u32 = WM_APP + 12;
+/// Ouvrir les réglages de Ferrisdesk (hors d'un `with`).
+const WM_ISLAND_REGLAGES: u32 = WM_APP + 13;
 const WM_ISLAND_CLOSE: u32 = WM_APP + 20;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const ANIM_TIMER: usize = 1;
@@ -63,9 +65,6 @@ const P_SYSTEME: u8 = 7;
 const P_NOTIFS: u8 = 8;
 const P_CACHEES: u8 = 9;
 const P_HEURE: u8 = 10;
-
-/// Raccourcis système proposés dans l'onglet Applis.
-const SYSTEME: [&str; 7] = ["sys:calc", "sys:taskmgr", "sys:desktop", "sys:explorer", "sys:terminal", "sys:capture", "sys:settings"];
 
 type R4 = (f32, f32, f32, f32);
 
@@ -163,6 +162,23 @@ impl Spring {
     }
 }
 
+/// Appli épinglée qu'on déplace, Ctrl enfoncé.
+#[derive(Clone)]
+struct Deplace {
+    id: String,
+    /// Dans la pilule (autour de l'heure), sinon dans l'onglet Applis.
+    pilule: bool,
+    x: f32,
+    y: f32,
+}
+
+/// Ce que montre la languette sous l'îlot.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Languette {
+    Volume,
+    Annonce,
+}
+
 struct Island {
     hwnd: HWND,
     /// L'écran de cet îlot (voir ecrans.rs).
@@ -227,6 +243,13 @@ struct Island {
     app_icons: std::collections::HashMap<String, stash::Item>,
     /// Applis montrées dans la pilule (à gauche puis à droite de l'heure).
     pill_apps: Vec<String>,
+    deplace: Option<Deplace>,
+    /// Un de nos menus est ouvert : l'îlot ne bouge pas en attendant.
+    menu: bool,
+    /// Languette sous l'îlot (volume, notification) : hauteur et largeur animées.
+    langue_h: Spring,
+    langue_w: Spring,
+    langue: Languette,
 }
 
 thread_local! {
@@ -452,6 +475,11 @@ impl Island {
             last_app: String::new(),
             app_icons: std::collections::HashMap::new(),
             pill_apps: Vec::new(),
+            deplace: None,
+            menu: false,
+            langue_h: Spring::default(),
+            langue_w: Spring::default(),
+            langue: Languette::Volume,
         }
     }
 }
@@ -777,15 +805,9 @@ impl Island {
         let cfg = config::get();
         let k = self.k;
         let mut out = Vec::new();
-        let vol_flash = self.vol_flash.is_some_and(|t| t.elapsed().as_millis() < 1500);
         let clip_flash = self.clip_flash.is_some_and(|t| t.elapsed().as_millis() < 1500);
-        if vol_flash {
-            out.push((4u8, 86.0 * k));
-        } else if let Some((_, n)) = self.annonce.as_ref().filter(|a| a.0.elapsed().as_millis() < ANNONCE_MS) {
-            let t = ligne_annonce(n);
-            out.push((11, 28.0 * k + self.bold.measure(&t, 12.5 * k).min(230.0 * k)));
-        } else if clip_flash {
-            out.push((7, 20.0 * k + self.bold.measure(tr("Copié", "Copied"), 12.5 * k)));
+        if clip_flash {
+            out.push((7u8, 20.0 * k + self.bold.measure(tr("Copié", "Copied"), 12.5 * k)));
         } else if cfg.ilot_media && self.media.present() {
             let max = if self.timer.is_some() { 120.0 } else { 190.0 } * k;
             let tw = self.bold.measure(&self.media.title, 12.5 * k).min(max);
@@ -871,6 +893,115 @@ impl Island {
         (content + 36.0 * k).max(min)
     }
 
+    /// La languette à montrer sous l'îlot replié : contenu, largeur et hauteur.
+    fn langue_voulue(&mut self) -> Option<(Languette, f32, f32)> {
+        let k = self.k;
+        if self.expanded {
+            return None; // le panneau prend la place
+        }
+        if self.drag_vol || self.vol_flash.is_some_and(|t| t.elapsed().as_millis() < 1500) {
+            return Some((Languette::Volume, 210.0 * k, 34.0 * k));
+        }
+        let (_, n) = self.annonce.as_ref().filter(|a| a.0.elapsed().as_millis() < ANNONCE_MS)?;
+        let texte = self.bold.measure(&n.titre, 12.5 * k).max(self.text.measure(&n.texte, 11.5 * k));
+        let h = if n.texte.is_empty() { 36.0 } else { 46.0 };
+        Some((Languette::Annonce, (66.0 * k + texte).clamp(170.0 * k, 330.0 * k), h * k))
+    }
+
+    /// Fond de la languette, accroché sous `bas` et centré en `cx`, puis son contenu.
+    fn draw_langue(&mut self, lk: &Look, cx: f32, bas: f32) {
+        let k = self.k;
+        let (w, h) = (self.langue_w.x, self.langue_h.x);
+        if h < 1.0 {
+            return;
+        }
+        let x = cx - w / 2.0;
+        self.canvas.fill_bas_arrondi(x, bas, w, h, 15.0 * k, lk.bg, lk.alpha);
+        self.ears(x, bas, w, (7.0 * k).min(h), lk.bg, lk.alpha);
+        let pleine = if self.langue == Languette::Volume { 34.0 } else { 36.0 } * k;
+        let op = ((h / pleine - 0.55) / 0.45).clamp(0.0, 1.0);
+        if op <= 0.0 {
+            return;
+        }
+        let cy = bas + h / 2.0;
+        match self.langue {
+            Languette::Volume => {
+                let (v, mute) = self.vol;
+                let v = if mute { 0.0 } else { v };
+                self.glyph(if mute { IC_MUTE } else { IC_VOL }, x + 22.0 * k, cy, 14.0 * k, lk.fg, op);
+                let (tx, tw) = (x + 38.0 * k, w - 90.0 * k);
+                self.slider_bar(lk, tx, cy, tw, v, op);
+                let t = format!("{:.0} %", v * 100.0);
+                let lw = self.bold.measure(&t, 11.5 * k);
+                self.label(true, x + w - 14.0 * k - lw, cy - 11.5 * k * 0.68, &t, 11.5 * k, lk.fg, op);
+                self.buttons.push(((x + 10.0 * k, bas, 26.0 * k, h), Act::Mute));
+                self.vol_track = Some((tx, bas, tw, h));
+            }
+            Languette::Annonce => {
+                let Some((_, n)) = self.annonce.clone() else { return };
+                let r = (x + 4.0 * k, bas, w - 8.0 * k, h - 4.0 * k);
+                if self.hover_act == Some(Act::Ouvrir(P_NOTIFS)) {
+                    self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 12.0 * k, lk.fg, 0.09 * op);
+                }
+                self.icone_notif(&n, x + 14.0 * k, cy - 12.0 * k, 24.0 * k, op, lk);
+                let (tx, tw) = (x + 48.0 * k, w - 62.0 * k);
+                let titre = fit(&mut self.bold, &n.titre, 12.5 * k, tw);
+                if n.texte.is_empty() {
+                    self.label(true, tx, cy - 12.5 * k * 0.68, &titre, 12.5 * k, lk.fg, op);
+                } else {
+                    let texte = fit(&mut self.text, &n.texte.replace(['\r', '\n'], " "), 11.5 * k, tw);
+                    self.label(true, tx, cy - 16.5 * k, &titre, 12.5 * k, lk.fg, op);
+                    self.label(false, tx, cy - 0.5 * k, &texte, 11.5 * k, lk.fg, 0.8 * op);
+                }
+                self.buttons.push((r, Act::Ouvrir(P_NOTIFS)));
+            }
+        }
+    }
+
+    /// L'appli qu'on déplace passe devant une autre, ou de l'autre côté de l'heure : la
+    /// liste des réglages est réordonnée tout de suite.
+    fn deplacer(&mut self, x: f32, y: f32) {
+        let Some(d) = &mut self.deplace else { return };
+        (d.x, d.y) = (x, y);
+        let d = d.clone();
+        let place = |act: Act| self.buttons.iter().find(|b| b.1 == act).map(|b| b.0 .0 + b.0 .2 / 2.0);
+        if d.pilule {
+            let Some(heure) = place(Act::Ouvrir(P_HEURE)) else { return };
+            // Rang parmi les autres applis du même côté de l'heure.
+            let a_gauche = x < heure;
+            let avant = |i: &usize| self.pill_apps[*i] != d.id && place(Act::PillApp(*i)).is_some_and(|c| c < x && (c < heure) == a_gauche);
+            let rang = (0..self.pill_apps.len()).filter(avant).count();
+            let c = config::get();
+            let (g, dr) = (&c.ilot_pilule_gauche, &c.ilot_pilule_droite);
+            if if a_gauche { g } else { dr }.iter().position(|a| *a == d.id) == Some(rang) {
+                return;
+            }
+            config::update(|c| {
+                c.ilot_pilule_gauche.retain(|a| *a != d.id);
+                c.ilot_pilule_droite.retain(|a| *a != d.id);
+                let l = if a_gauche { &mut c.ilot_pilule_gauche } else { &mut c.ilot_pilule_droite };
+                l.insert(rang.min(l.len()), d.id.clone());
+            });
+        } else if let Some(Act::App(j)) = self.button_at(x, y) {
+            config::update(|c| {
+                if let Some(i) = c.ilot_apps.iter().position(|a| *a == d.id).filter(|&i| i != j && j < c.ilot_apps.len()) {
+                    let a = c.ilot_apps.remove(i);
+                    c.ilot_apps.insert(j, a);
+                }
+            });
+        }
+        self.draw(); // les places viennent de changer
+    }
+
+    /// L'icône déplacée suit la souris, par-dessus le reste.
+    fn draw_deplace(&mut self, lk: &Look) {
+        if let Some(d) = self.deplace.clone() {
+            let t = if d.pilule { 22.0 } else { 34.0 } * self.k;
+            let y = if d.pilule { d.y.clamp(t * 0.6, self.collapsed_h()) } else { d.y };
+            self.app_icon(&d.id, d.x - t / 2.0, y - t / 2.0, t, 0.95, lk);
+        }
+    }
+
     /// Taille visée de la forme (pilule/encoche), ou du panneau sous la barre.
     fn target(&mut self) -> (f32, f32) {
         let k = self.k;
@@ -885,7 +1016,13 @@ impl Island {
             self.expanded_size()
         } else {
             let hv = self.hover_t;
-            (self.collapsed_w() + 8.0 * k * hv, self.collapsed_h() + 2.0 * k * hv)
+            // La languette s'accroche au bord droit du bas : il lui faut la place.
+            let langue = match self.langue_voulue() {
+                Some((_, w, _)) => w + 54.0 * k,
+                None if self.langue_h.x > 1.0 => self.langue_w.x + 54.0 * k,
+                None => 0.0,
+            };
+            (self.collapsed_w().max(langue) + 8.0 * k * hv, self.collapsed_h() + 2.0 * k * hv)
         }
     }
 
@@ -915,8 +1052,10 @@ impl Island {
 
     fn tick(&mut self) {
         let cfg = config::get();
+        // Pendant un menu ou un déplacement, rien ne se replie ni ne se range.
+        let occupe = self.menu || self.deplace.is_some();
         // Replier le panneau peu après que la souris le quitte.
-        if let Some(t) = self.left_at {
+        if let Some(t) = self.left_at.filter(|_| !occupe) {
             let ms = Instant::now().saturating_duration_since(t).as_millis();
             let busy = self.drag_vol || self.drag_bright;
             if self.expanded && !busy && ms > 650 {
@@ -936,12 +1075,22 @@ impl Island {
         let mut moving = self.w.step(tw);
         moving |= self.h.step(th);
         moving |= self.open.step(if self.expanded { 100.0 } else { 0.0 });
+        let langue = self.langue_voulue();
+        if let Some((quoi, w, _)) = langue {
+            self.langue = quoi;
+            if self.langue_h.x < 1.0 {
+                self.langue_w = Spring { x: w, v: 0.0 };
+            }
+            moving |= self.langue_w.step(w);
+        }
+        moving |= self.langue_h.step(langue.map(|l| l.2).unwrap_or(0.0));
+        self.langue_h.x = self.langue_h.x.max(0.0);
         let flash = self.vol_flash.is_some_and(|t| t.elapsed().as_millis() < 1600) || self.clip_flash.is_some_and(|t| t.elapsed().as_millis() < 1600);
         let annonce = self.annonce.as_ref().is_some_and(|a| a.0.elapsed().as_millis() < ANNONCE_MS + 100);
         let depuis = self.left_at.map(|t| Instant::now().saturating_duration_since(t).as_millis());
         let waiting = depuis.is_some_and(|ms| ms < 1400) && (self.expanded || cfg.ilot_ligne || cfg.ilot_auto);
         // Rangé en haut de l'écran, sauf s'il a quelque chose à montrer.
-        let ranger = cfg.ilot_auto && (!cfg.ilot_auto_max || self.maximisee) && !self.expanded && !flash && !annonce && depuis.is_some_and(|ms| ms > 700);
+        let ranger = cfg.ilot_auto && (!cfg.ilot_auto_max || self.maximisee) && !self.expanded && !occupe && !flash && !annonce && depuis.is_some_and(|ms| ms > 700);
         let but = if ranger { 1.0 } else { 0.0 };
         self.rentre += (but - self.rentre) * 0.22;
         if (but - self.rentre).abs() < 0.01 {
@@ -975,7 +1124,7 @@ impl Island {
                 let _ = ShowWindow(self.hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
         }
-        if !hide {
+        if !hide && !extras::menu_ouvert() {
             // Reste au-dessus (une autre fenêtre « toujours visible » a pu passer devant).
             unsafe {
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -988,7 +1137,7 @@ impl Island {
         }
         // Windows n'annonce pas toujours le départ de la souris (clic, menu, fenêtre qui
         // passe devant) : on vérifie, sinon l'îlot resterait ouvert ou ne se rangerait plus.
-        if self.hover && !self.drag_vol && !self.drag_bright {
+        if self.hover && !self.drag_vol && !self.drag_bright && !self.menu && self.deplace.is_none() {
             let mut p = POINT::default();
             let dessus = unsafe { GetCursorPos(&mut p).is_ok() && WindowFromPoint(p) == self.hwnd };
             if !dessus {
@@ -1142,7 +1291,12 @@ impl Island {
                 extras::open_uri(w!("ms-screenclip:"));
             }
             Act::Lock => extras::lock_pc(),
-            Act::Settings => extras::open_uri(w!("ms-settings:")),
+            Act::Settings => {
+                self.expanded = false;
+                unsafe {
+                    let _ = PostMessageW(self.hwnd, WM_ISLAND_REGLAGES, WPARAM(0), LPARAM(0));
+                }
+            }
             Act::App(i) => {
                 if let Some(id) = cfg.ilot_apps.get(i) {
                     launch_app(id);
@@ -1220,8 +1374,10 @@ impl Island {
                 self.hit_band((cw - lw) / 2.0 - 30.0 * k, 0.0, lw + 60.0 * k, 16.0 * k);
                 self.canvas.fill_round_rect((cw - lw) / 2.0, 0.0, lw, self.h.x.max(3.0 * k), 2.5 * k, lk.bg, lk.alpha.max(0.6));
             } else {
-                self.canvas.fill_round_rect(0.0, 0.0, cw, bar_h, 0.0, lk.bg, lk.alpha);
+                self.canvas.fill_round_rect(0.0, 0.0, cw, bar_h.round(), 0.0, lk.bg, lk.alpha);
                 self.draw_bar_items(&lk, bar_h);
+                self.draw_langue(&lk, cw / 2.0, bar_h.round());
+                self.draw_deplace(&lk);
                 if self.h.x > 2.0 {
                     let (pw, ph) = (self.w.x, self.h.x);
                     let px = (cw - pw) / 2.0;
@@ -1236,7 +1392,7 @@ impl Island {
             return;
         }
 
-        let (w, h) = (self.w.x.max(1.0), self.h.x.max(1.0));
+        let (w, mut h) = (self.w.x.max(1.0), self.h.x.max(1.0));
         let x = match cfg.ilot_position {
             IlotPosition::Gauche => 0.0,
             IlotPosition::Centre => (cw - w) / 2.0,
@@ -1245,6 +1401,10 @@ impl Island {
         let notch = style == IlotStyle::Encoche;
         let y = if notch { 0.0 } else if self.line { 3.0 * k } else { 6.0 * k };
 
+        let langue = self.langue_h.x >= 1.0;
+        if langue {
+            h = (y + h).round() - y; // bord net, pour que la languette s'y colle sans joint
+        }
         if self.line {
             // Bande presque invisible autour de la ligne, pour l'attraper à la souris.
             self.hit_band(x - 30.0 * k, 0.0, w + 60.0 * k, 18.0 * k);
@@ -1255,7 +1415,7 @@ impl Island {
             // congés qui la raccordent au bord de l'écran.
             self.canvas.fill_round_rect(x, -r, w, h + r, r, lk.bg, lk.alpha);
             if !self.line {
-                self.ears(x, w, 8.0 * k, lk.bg, lk.alpha);
+                self.ears(x, 0.0, w, 8.0 * k, lk.bg, lk.alpha);
             }
         } else {
             self.canvas.fill_round_rect(x, y, w, h, r, lk.bg, lk.alpha);
@@ -1271,6 +1431,10 @@ impl Island {
         if e > 0.05 {
             self.draw_panel(&lk, shape, e);
         }
+        if langue {
+            self.draw_langue(&lk, x + w / 2.0, y + h);
+        }
+        self.draw_deplace(&lk);
         self.present();
     }
 
@@ -1280,7 +1444,9 @@ impl Island {
         self.canvas.fill_round_rect(x, y, w, h, 0.0, [0, 0, 0], 1.5 / 255.0);
     }
 
-    fn ears(&mut self, x: f32, w: f32, e: f32, rgb: [u8; 3], a: f32) {
+    /// Petits congés qui raccordent les côtés d'une forme au bord `y`, au-dessus d'elle.
+    fn ears(&mut self, x: f32, y: f32, w: f32, e: f32, rgb: [u8; 3], a: f32) {
+        let haut = y.round() as i32;
         for (cx, from, to) in [(x - e, x - e, x), (x + w + e, x + w, x + w + e)] {
             for yy in 0..(e.ceil() as i32) {
                 for xx in (from.floor() as i32)..(to.ceil() as i32) {
@@ -1288,7 +1454,7 @@ impl Island {
                     let d = ((px - cx).powi(2) + (py - e).powi(2)).sqrt();
                     let cov = (d - e + 0.5).clamp(0.0, 1.0);
                     if cov > 0.0 {
-                        self.canvas.blend(xx, yy, rgb, a * cov);
+                        self.canvas.blend(xx, haut + yy, rgb, a * cov);
                     }
                 }
             }
@@ -1385,7 +1551,7 @@ impl Island {
         let right: Vec<(u8, f32)> = items.iter().copied().filter(|i| matches!(i.0, 3 | 5 | 6 | 8 | 9)).collect();
         let mut rx = cw - 16.0 * k - right.iter().map(|i| i.1 + 14.0 * k).sum::<f32>() + 14.0 * k;
         self.draw_row(lk, &right, &mut rx, cy, 14.0 * k, 1.0);
-        for it in items.iter().filter(|i| matches!(i.0, 1 | 4 | 7 | 11)) {
+        for it in items.iter().filter(|i| matches!(i.0, 1 | 7)) {
             let mut x = 16.0 * k;
             self.draw_row(lk, &[*it], &mut x, cy, 0.0, 1.0);
         }
@@ -1414,7 +1580,7 @@ impl Island {
                 6 => Some(P_ETAGERE),
                 8 => Some(P_METEO),
                 9 => Some(P_SYSTEME),
-                10 | 11 => Some(P_NOTIFS),
+                10 => Some(P_NOTIFS),
                 _ => None,
             };
             if let Some(p) = onglet.filter(|_| barre || self.open.x < 10.0) {
@@ -1453,17 +1619,6 @@ impl Island {
                         self.label(false, *x + 24.0 * k, cy - 12.0 * k * 0.68, &format!("{p}%"), 12.0 * k, lk.fg, 0.85 * op);
                     }
                 }
-                4 => {
-                    let (v, mute) = self.vol;
-                    self.glyph(if mute { IC_MUTE } else { IC_VOL }, *x + 8.0 * k, cy, 13.0 * k, lk.fg, op);
-                    let tx = *x + 20.0 * k;
-                    let tw = 44.0 * k;
-                    self.canvas.fill_round_rect(tx, cy - 2.0 * k, tw, 4.0 * k, 2.0 * k, lk.fg, 0.25 * op);
-                    let fill = if mute { 0.0 } else { v };
-                    self.canvas.fill_round_rect(tx, cy - 2.0 * k, tw * fill, 4.0 * k, 2.0 * k, lk.fg, op);
-                    let pct = format!("{}", (v * 100.0).round() as i32);
-                    self.label(false, tx + tw + 6.0 * k, cy - 11.5 * k * 0.68, &pct, 11.5 * k, lk.fg, 0.85 * op);
-                }
                 5 => {
                     if let Some(t) = self.timer.clone() {
                         let col = timer_color(&t);
@@ -1501,13 +1656,6 @@ impl Island {
                         self.label(false, *x + 20.0 * k, cy - 12.0 * k * 0.68, &nombre(n), 12.0 * k, lk.fg, 0.85 * op);
                     }
                 }
-                11 => {
-                    if let Some((_, n)) = self.annonce.clone() {
-                        self.icone_notif(&n, *x, cy - 10.0 * k, 20.0 * k, op, lk);
-                        let t = fit(&mut self.bold, &ligne_annonce(&n), 12.5 * k, w - 28.0 * k);
-                        self.label(true, *x + 28.0 * k, cy - 12.5 * k * 0.68, &t, 12.5 * k, lk.fg, op);
-                    }
-                }
                 n if n >= 100 => {
                     let i = (n - 100) as usize;
                     if let Some(id) = self.pill_apps.get(i).cloned() {
@@ -1516,7 +1664,8 @@ impl Island {
                         if self.hover_act == Some(Act::PillApp(i)) {
                             self.canvas.fill_round_rect(r.0 - 3.0 * k, r.1 - 3.0 * k, sz + 6.0 * k, sz + 6.0 * k, 6.0 * k, lk.fg, 0.18 * op);
                         }
-                        self.app_icon(&id, r.0, r.1, sz, op, lk);
+                        let pris = self.deplace.as_ref().is_some_and(|d| d.pilule && d.id == id);
+                        self.app_icon(&id, r.0, r.1, sz, op * if pris { 0.3 } else { 1.0 }, lk);
                         // Cliquables seulement quand l'îlot est replié.
                         if self.open.x < 10.0 {
                             self.buttons.push(((r.0 - 3.0 * k, r.1 - 4.0 * k, sz + 6.0 * k, sz + 8.0 * k), Act::PillApp(i)));
@@ -1895,7 +2044,7 @@ impl Island {
             (Act::Dark, IC_MOON, tr("Mode sombre", "Dark mode"), Some(dark)),
             (Act::Shot, IC_SHOT, tr("Capture", "Screenshot"), None),
             (Act::Lock, IC_LOCK, tr("Verrouiller", "Lock"), None),
-            (Act::Settings, IC_CTRL, tr("Paramètres", "Settings"), None),
+            (Act::Settings, IC_CTRL, tr("Réglages", "Settings"), None),
         ];
         let gap = 8.0 * k;
         let tw = (cw - 2.0 * gap) / 3.0;
@@ -1960,7 +2109,8 @@ impl Island {
                 tr("Ajouter", "Add").into()
             } else {
                 let id = apps[idx].clone();
-                self.app_icon(&id, ix, iy, icon_px, op, lk);
+                let pris = self.deplace.as_ref().is_some_and(|d| !d.pilule && d.id == id);
+                self.app_icon(&id, ix, iy, icon_px, op * if pris { 0.3 } else { 1.0 }, lk);
                 // Petit point : appli aussi épinglée dans la pilule.
                 let c = config::get();
                 if c.ilot_pilule_gauche.contains(&id) || c.ilot_pilule_droite.contains(&id) {
@@ -2225,6 +2375,9 @@ impl Island {
             let v = ((x - t.0) / t.2).clamp(0.0, 1.0);
             media::set_volume(v);
             self.vol = (v, false);
+            if !self.expanded {
+                self.vol_flash = Some(Instant::now());
+            }
         }
     }
 
@@ -2278,11 +2431,6 @@ fn launch_app(id: &str) {
 /// Nombre affiché à côté de la cloche.
 fn nombre(n: usize) -> String {
     if n > 99 { "99+".into() } else { n.to_string() }
-}
-
-/// Une notification en une ligne, pour la pilule.
-fn ligne_annonce(n: &Notif) -> String {
-    if n.texte.is_empty() { n.titre.clone() } else { format!("{} : {}", n.titre, n.texte) }
 }
 
 /// Petit dessin météo : soleil, lune, nuage, pluie, neige, orage, brouillard.
@@ -2362,6 +2510,21 @@ fn fit(t: &mut Text, s: &str, px: f32, max_w: f32) -> String {
 // ---------------------------------------------------------------------------
 // Fenêtre
 
+/// Montre un menu sous la souris ; l'îlot l'attend sans se replier.
+unsafe fn suivre_menu(hwnd: HWND, m: HMENU) -> u32 {
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    with(|i| i.menu = true);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None).0 as u32;
+    with(|i| {
+        i.menu = false;
+        i.left_at = Some(Instant::now()); // la souris qui bouge dessus l'annule
+        i.start_anim();
+    });
+    cmd
+}
+
 fn popup(hwnd: HWND, entries: &[(u32, String, bool)]) -> u32 {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return 0 };
@@ -2374,10 +2537,7 @@ fn popup(hwnd: HWND, entries: &[(u32, String, bool)]) -> u32 {
             let flags = if *checked { MF_STRING | MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(m, flags, *id as usize, windows::core::PCWSTR(wl.as_ptr()));
         }
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None).0 as u32;
+        let cmd = suivre_menu(hwnd, m);
         let _ = DestroyMenu(m);
         cmd
     }
@@ -2387,7 +2547,8 @@ fn popup(hwnd: HWND, entries: &[(u32, String, bool)]) -> u32 {
 fn app_menu(hwnd: HWND, id: &str) {
     let c = config::get();
     let (left, right) = (c.ilot_pilule_gauche.iter().any(|x| x == id), c.ilot_pilule_droite.iter().any(|x| x == id));
-    let in_list = c.ilot_apps.iter().any(|x| x == id);
+    // Les raccourcis système restent toujours dans la liste.
+    let in_list = c.ilot_apps.iter().any(|x| x == id) && !config::APPLIS_SYSTEME.contains(&id);
     let mut e = vec![
         (1, tr("Ouvrir", "Open").to_string(), false),
         (0, String::new(), false),
@@ -2444,41 +2605,15 @@ fn shelf_menu(hwnd: HWND, n: usize, path: &std::path::Path) {
     }
 }
 
-/// Bouton « + » de l'onglet Applis : un programme, ou un raccourci système.
-fn add_menu(hwnd: HWND) {
-    let c = config::get();
-    let mut e = vec![(1, tr("Ajouter un programme…", "Add a program…").to_string(), false), (0, String::new(), false)];
-    for (i, id) in SYSTEME.iter().enumerate() {
-        let name = sys_app(id).unwrap_or("");
-        e.push((10 + i as u32, name.to_string(), c.ilot_apps.iter().any(|x| x == id)));
-    }
-    e.push((0, String::new(), false));
-    e.push((2, tr("Remettre les applis par défaut", "Restore the default apps").to_string(), false));
-    match popup(hwnd, &e) {
-        1 => {
-            let pick = stash::pick_file(hwnd, tr("Ajouter une appli", "Add an app"), tr("Programmes et raccourcis", "Programs and shortcuts"), "*.exe;*.lnk;*.url;*.bat;*.cmd");
-            if let Some(p) = pick {
-                config::update(|c| c.ilot_apps.push(p.display().to_string()));
+/// Bouton « + » de l'onglet Applis : choisir un programme.
+fn ajouter_appli(hwnd: HWND) {
+    let pick = stash::pick_file(hwnd, tr("Ajouter une appli", "Add an app"), tr("Programmes et raccourcis", "Programs and shortcuts"), "*.exe;*.lnk;*.url;*.bat;*.cmd");
+    if let Some(p) = pick.map(|p| p.display().to_string()) {
+        config::update(|c| {
+            if !c.ilot_apps.contains(&p) {
+                c.ilot_apps.push(p);
             }
-        }
-        2 => config::update(|c| {
-            for id in SYSTEME {
-                if !c.ilot_apps.iter().any(|x| x == id) {
-                    c.ilot_apps.push(id.to_string());
-                }
-            }
-        }),
-        n if SYSTEME.get((n as usize).wrapping_sub(10)).is_some() => {
-            let id = SYSTEME[n as usize - 10].to_string();
-            config::update(|c| {
-                if c.ilot_apps.contains(&id) {
-                    c.ilot_apps.retain(|x| *x != id);
-                } else {
-                    c.ilot_apps.push(id.clone());
-                }
-            });
-        }
-        _ => {}
+        });
     }
 }
 
@@ -2500,10 +2635,7 @@ fn island_menu(hwnd: HWND) {
             let flags = if *checked { MF_STRING | MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(m, flags, *id as usize, windows::core::PCWSTR(wl.as_ptr()));
         }
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None).0 as u32;
+        let cmd = suivre_menu(hwnd, m);
         let _ = DestroyMenu(m);
         match cmd {
             3 => {
@@ -2592,6 +2724,10 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 reglages::ouvrir_ville();
                 LRESULT(0)
             }
+            WM_ISLAND_REGLAGES => {
+                reglages::open();
+                LRESULT(0)
+            }
             WM_ISLAND_CTRL => {
                 with(|i| {
                     i.controls = extras::controls();
@@ -2640,6 +2776,11 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     }
                     i.left_at = None;
                     i.line = false;
+                    if i.deplace.is_some() {
+                        i.deplacer(x, y);
+                        i.start_anim();
+                        return;
+                    }
                     if i.drag_vol {
                         i.set_vol_from(x);
                     }
@@ -2662,14 +2803,30 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = pt(lp);
+                // Ctrl enfoncé sur une appli épinglée : on la déplace.
+                let prise = wp.0 & 0x0008 != 0
+                    && with(|i| {
+                        i.deplace = match i.button_at(x, y) {
+                            Some(Act::App(n)) => config::get().ilot_apps.get(n).cloned().map(|id| Deplace { id, pilule: false, x, y }),
+                            Some(Act::PillApp(n)) => i.pill_apps.get(n).cloned().map(|id| Deplace { id, pilule: true, x, y }),
+                            _ => None,
+                        };
+                        i.start_anim();
+                        i.deplace.is_some()
+                    }) == Some(true);
+                if prise {
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
                 if let Some(Act::Notif(n)) = with(|i| i.button_at(x, y)).flatten() {
                     clic_notif(n, false);
                     return LRESULT(0);
                 }
                 if with(|i| i.button_at(x, y) == Some(Act::AppAdd)).unwrap_or(false) {
-                    with(|i| i.hold_open(30));
-                    add_menu(hwnd);
+                    with(|i| i.menu = true);
+                    ajouter_appli(hwnd);
                     with(|i| {
+                        i.menu = false;
                         i.left_at = Some(Instant::now());
                         i.start_anim();
                     });
@@ -2707,6 +2864,11 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             WM_LBUTTONUP => {
                 let (x, y) = pt(lp);
+                if with(|i| i.deplace.take().is_some()) == Some(true) {
+                    let _ = ReleaseCapture();
+                    media::prevenir(); // les îlots des autres écrans suivent
+                    return LRESULT(0);
+                }
                 let open = with(|i| {
                     i.drag_vol = false;
                     i.drag_bright = false;
@@ -2720,6 +2882,14 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if let Some(p) = open {
                     stash::open(&p);
                 }
+                LRESULT(0)
+            }
+            0x0215 /* WM_CAPTURECHANGED */ => {
+                with(|i| {
+                    if i.deplace.take().is_some() {
+                        i.start_anim();
+                    }
+                });
                 LRESULT(0)
             }
             WM_MBUTTONUP => {
@@ -2749,10 +2919,6 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         Some(Act::ShelfItem(n)) => i.shelf.get(n).cloned(),
                         _ => None,
                     };
-                    // Le panneau reste ouvert pendant le menu.
-                    if i.expanded {
-                        i.left_at = Some(Instant::now() + Duration::from_secs(30));
-                    }
                     (a, id, path)
                 });
                 match target {
@@ -2760,12 +2926,6 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     Some((Some(Act::ShelfItem(n)), _, Some(p))) => shelf_menu(hwnd, n, &p),
                     _ => island_menu(hwnd),
                 }
-                with(|i| {
-                    if i.expanded {
-                        i.left_at = Some(Instant::now());
-                    }
-                    i.start_anim();
-                });
                 LRESULT(0)
             }
             // Sur la liste des notifications, la molette la fait défiler.
@@ -2880,6 +3040,9 @@ mod tests {
             }
             let (w, h) = i.target();
             (i.w.x, i.h.x) = (w, h);
+            if let Some((quoi, w, h)) = i.langue_voulue() {
+                (i.langue, i.langue_w.x, i.langue_h.x) = (quoi, w, h);
+            }
             i.draw();
             crate::render::enregistrer(&i.canvas, nom);
             i.buttons
@@ -2928,7 +3091,13 @@ mod tests {
             crate::render::enregistrer(&i.canvas, &format!("perf_ecran{n}"));
         }
         faire("rentre", None, &rien, &|i| i.rentre = 0.6);
-        faire("annonce", None, &rien, &|i| i.annonce = Some((Instant::now(), notifs::liste()[0].clone())));
+        for (nom, style) in [("pilule", IlotStyle::Pilule), ("encoche", IlotStyle::Encoche), ("barre", IlotStyle::Barre)] {
+            let b = faire(&format!("annonce_{nom}"), None, &|c| c.ilot_style = style, &|i| i.annonce = Some((Instant::now(), notifs::liste()[0].clone())));
+            // Sous l'îlot, pas sur sa ligne.
+            assert!(b.iter().any(|b| b.1 == Act::Ouvrir(P_NOTIFS) && b.0 .1 > 30.0));
+            faire(&format!("volume_{nom}"), None, &|c| c.ilot_style = style, &|i| (i.vol, i.vol_flash) = ((0.62, false), Some(Instant::now())));
+        }
+        faire("deplace", Some(P_APPLIS), &rien, &|i| i.deplace = Some(Deplace { id: "sys:explorer".into(), pilule: false, x: 470.0, y: 150.0 }));
     }
 
     /// Fait vivre un îlot sans fenêtre pendant `ms`.
@@ -2937,6 +3106,105 @@ mod tests {
         while t.elapsed() < Duration::from_millis(ms) {
             i.tick();
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Déplacer les applis épinglées, dans l'onglet et de chaque côté de l'heure :
+    /// `cargo test deplacement -- --ignored` (LOCALAPPDATA doit désigner un dossier d'essai.)
+    #[test]
+    #[ignore]
+    fn deplacement() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        config::update(|c| {
+            *c = config::Config::default();
+            c.ilot_pilule_gauche = ids(&["sys:calc"]);
+            c.ilot_pilule_droite = ids(&["sys:desktop", "sys:explorer"]);
+        });
+        let mut i = Island::nouveau(HWND::default(), &ecrans::tous()[0].cle);
+        i.clock = "12:00".into();
+        i.relayout();
+        let poser = |i: &mut Island| {
+            let (w, h) = i.target();
+            (i.w.x, i.h.x) = (w, h);
+            i.draw();
+        };
+        poser(&mut i);
+        let place = |i: &Island, a: Act| i.buttons.iter().find(|b| b.1 == a).map(|b| (b.0 .0 + b.0 .2 / 2.0, b.0 .1 + b.0 .3 / 2.0)).unwrap();
+        let cotes = || (config::get().ilot_pilule_gauche, config::get().ilot_pilule_droite);
+        // L'Explorateur passe avant le Bureau, puis à gauche de l'heure, puis tout au bout.
+        i.deplace = Some(Deplace { id: "sys:explorer".into(), pilule: true, x: 0.0, y: 0.0 });
+        let (x, y) = place(&i, Act::PillApp(1));
+        i.deplacer(x - 1.0, y);
+        assert_eq!(cotes(), (ids(&["sys:calc"]), ids(&["sys:explorer", "sys:desktop"])));
+        let x = place(&i, Act::Ouvrir(P_HEURE)).0;
+        i.deplacer(x - 1.0, y);
+        assert_eq!(cotes(), (ids(&["sys:calc", "sys:explorer"]), ids(&["sys:desktop"])));
+        let stable = cotes();
+        i.deplacer(x - 1.0, y); // immobile : rien ne change
+        assert_eq!(cotes(), stable);
+        i.deplacer(0.0, y);
+        assert_eq!(cotes().0, ids(&["sys:explorer", "sys:calc"]));
+        // Dans l'onglet Applis : la première va à la place de la troisième.
+        (i.page, i.expanded, i.open.x) = (P_APPLIS, true, 100.0);
+        poser(&mut i);
+        let avant = config::get().ilot_apps;
+        i.deplace = Some(Deplace { id: avant[0].clone(), pilule: false, x: 0.0, y: 0.0 });
+        let (x, y) = place(&i, Act::App(2));
+        i.deplacer(x, y);
+        let apres = config::get().ilot_apps;
+        assert_eq!((apres[2].clone(), apres.len()), (avant[0].clone(), avant.len()));
+        // Un raccourci système retiré d'un ancien fichier de réglages revient.
+        assert!(config::APPLIS_SYSTEME.iter().all(|id| apres.iter().any(|a| a == id)));
+    }
+
+    unsafe extern "system" fn proc_menu(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        DefWindowProcW(h, m, wp, lp)
+    }
+
+    /// Le menu clic droit reste devant l'îlot, même après plusieurs rappels « au-dessus » :
+    /// `cargo test menu_devant_reel -- --ignored --nocapture` (visible 3 s)
+    #[test]
+    #[ignore]
+    fn menu_devant_reel() {
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            RegisterClassExW(&WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(proc_menu), hInstance: hinst, lpszClassName: w!("EssaiIlot"), ..Default::default() });
+            let avant = GetForegroundWindow();
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("EssaiIlot"), w!(""), WS_POPUP | WS_VISIBLE, 300, 300, 400, 200, HWND::default(), HMENU::default(), hinst, None).unwrap();
+            let menu = CreatePopupMenu().unwrap();
+            let _ = AppendMenuW(menu, MF_STRING, 1, w!("Essai"));
+            let _ = SetForegroundWindow(h);
+            let brut = h.0 as isize;
+            let temoin = std::thread::spawn(move || {
+                let h = HWND(brut as *mut _);
+                std::thread::sleep(Duration::from_millis(500));
+                let devant = || {
+                    let m = FindWindowW(w!("#32768"), windows::core::PCWSTR::null()).unwrap_or_default();
+                    let mut r = RECT::default();
+                    let _ = GetWindowRect(m, &mut r);
+                    WindowFromPoint(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }) == m
+                };
+                let ouvert = extras::menu_ouvert();
+                let avant = devant();
+                for _ in 0..3 {
+                    if !extras::menu_ouvert() {
+                        let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                let apres = devant();
+                let _ = PostMessageW(h, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                (ouvert, avant, apres)
+            });
+            let _ = TrackPopupMenu(menu, TPM_RETURNCMD, 350, 350, 0, h, None);
+            let r = temoin.join().unwrap();
+            let ferme = !extras::menu_ouvert();
+            let _ = DestroyMenu(menu);
+            let _ = DestroyWindow(h);
+            crate::dock::activate(avant);
+            println!("menu vu, devant avant, devant après : {r:?} ; plus de menu ensuite : {ferme}");
+            assert_eq!((r, ferme), ((true, true, true), true));
         }
     }
 

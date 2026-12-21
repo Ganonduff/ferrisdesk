@@ -218,7 +218,6 @@ pub struct Config {
     pub ilot_apps: Vec<String>,
     /// 0 : réglages d'avant l'arrivée de la Capture dans cette liste (elle y est ajoutée une fois).
     #[serde(default)]
-    pub ilot_apps_version: u32,
     /// Applis épinglées dans la pilule, à gauche / à droite de l'heure (visibles au repos).
     pub ilot_pilule_gauche: Vec<String>,
     pub ilot_pilule_droite: Vec<String>,
@@ -339,8 +338,7 @@ impl Default for Config {
             pomodoro_travail: 25,
             pomodoro_pause: 5,
             ilot_discret: Vec::new(),
-            ilot_apps: ["sys:calc", "sys:taskmgr", "sys:desktop", "sys:explorer", "sys:terminal", "sys:capture", "sys:settings"].iter().map(|s| s.to_string()).collect(),
-            ilot_apps_version: 1,
+            ilot_apps: APPLIS_SYSTEME.iter().map(|s| s.to_string()).collect(),
             ilot_pilule_gauche: Vec::new(),
             ilot_pilule_droite: Vec::new(),
             ilot_perf: false,
@@ -412,6 +410,9 @@ fn load() -> Config {
     c
 }
 
+/// Raccourcis système de l'onglet Applis de l'îlot.
+pub const APPLIS_SYSTEME: [&str; 7] = ["sys:calc", "sys:taskmgr", "sys:desktop", "sys:explorer", "sys:terminal", "sys:capture", "sys:settings"];
+
 impl Config {
     fn clamped(mut self) -> Self {
         self.taille_ouvert = self.taille_ouvert.clamp(OUVERT_MIN, OUVERT_MAX);
@@ -423,10 +424,10 @@ impl Config {
         self.pomodoro_pause = self.pomodoro_pause.clamp(1, 30);
         self.dock_taille = self.dock_taille.clamp(28, 96);
         self.dock_opacite = self.dock_opacite.clamp(30, 100);
-        if self.ilot_apps_version == 0 {
-            self.ilot_apps_version = 1;
-            if !self.ilot_apps.iter().any(|a| a == "sys:capture") {
-                self.ilot_apps.push("sys:capture".into());
+        // Les raccourcis système sont toujours proposés dans l'onglet Applis.
+        for id in APPLIS_SYSTEME {
+            if !self.ilot_apps.iter().any(|a| a == id) {
+                self.ilot_apps.push(id.into());
             }
         }
         self

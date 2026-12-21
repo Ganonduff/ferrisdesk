@@ -129,6 +129,25 @@ impl Canvas {
     }
 
     /// Trait antialiasé d'épaisseur `w`, aux bouts arrondis.
+    /// Rectangle collé par le haut à autre chose : seuls les coins du bas sont arrondis.
+    pub fn fill_bas_arrondi(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, rgb: [u8; 3], a: f32) {
+        let r = r.min(w / 2.0).min(h).max(0.0);
+        for yy in (y.floor() as i32).max(0)..((y + h).ceil() as i32).min(self.h) {
+            for xx in (x.floor() as i32).max(0)..((x + w).ceil() as i32).min(self.w) {
+                let (px, py) = (xx as f32 + 0.5, yy as f32 + 0.5);
+                let mut cov = (px - x + 0.5).min(x + w - px + 0.5).min(py - y + 0.5).min(y + h - py + 0.5).clamp(0.0, 1.0);
+                if r >= 0.5 && py > y + h - r {
+                    let cx = px.max(x + r).min(x + w - r);
+                    let d = ((px - cx).powi(2) + (py - (y + h - r)).powi(2)).sqrt();
+                    cov = cov.min((r - d + 0.5).clamp(0.0, 1.0));
+                }
+                if cov > 0.0 {
+                    self.blend(xx, yy, rgb, a * cov);
+                }
+            }
+        }
+    }
+
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, rgb: [u8; 3], a: f32) {
         let r = w / 2.0;
         let (minx, maxx) = (x0.min(x1) - r - 1.0, x0.max(x1) + r + 1.0);

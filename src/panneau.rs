@@ -4,8 +4,9 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -25,6 +26,8 @@ type R4 = (f32, f32, f32, f32);
 const WM_CONTROLES: u32 = WM_APP + 1;
 const COLS: usize = 6;
 const LUMIERE: usize = 1000;
+/// Minuterie qui surveille le menu d'une icône.
+const SURVEILLER: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Genre {
@@ -44,6 +47,16 @@ enum Act {
     Sombre,
     Mois(i32),
     Lien(u8),
+}
+
+/// Le menu qu'une appli ouvre après un clic droit sur son icône : le panneau reste là en
+/// attendant le choix.
+#[derive(Clone, Copy)]
+struct Menu {
+    pid: u32,
+    clic: Instant,
+    /// Dernière fois où on l'a vu ouvert.
+    vu: Option<Instant>,
 }
 
 struct Panneau {
@@ -68,6 +81,7 @@ struct Panneau {
     controles: Controls,
     reseau: String,
     mois: i32,
+    menu: Option<Menu>,
 }
 
 thread_local! {
@@ -112,6 +126,10 @@ pub fn basculer(genre: Genre, ax: i32, ay: i32) {
         crate::dock::activate(hwnd);
         SetTimer(hwnd, 1, 1000, None);
     }
+}
+
+pub fn ouvert() -> bool {
+    P.with(|p| p.try_borrow().map(|p| p.is_some()).unwrap_or(true))
 }
 
 pub fn fermer() {
@@ -164,6 +182,7 @@ impl Panneau {
             controles: extras::controls(),
             reseau: String::new(),
             mois: 0,
+            menu: None,
         }
     }
 
@@ -454,6 +473,62 @@ impl Panneau {
     }
 }
 
+/// Un menu de ce programme est-il à l'écran ?
+unsafe fn menu_visible(pid: u32) -> bool {
+    let a_lui = |h: HWND| {
+        let mut p = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut p));
+        p == pid
+    };
+    // Les menus classiques de Windows.
+    let mut h = HWND::default();
+    while let Ok(n) = FindWindowExW(HWND::default(), h, w!("#32768"), PCWSTR::null()) {
+        if IsWindowVisible(n).as_bool() && a_lui(n) {
+            return true;
+        }
+        h = n;
+    }
+    // Les applis qui dessinent leur propre menu : une petite fenêtre sans barre de titre,
+    // devant et au-dessus des autres (pas leur fenêtre principale).
+    let fg = GetForegroundWindow();
+    if fg.is_invalid() || !a_lui(fg) || !IsWindowVisible(fg).as_bool() || GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+        return false;
+    }
+    let mut cls = [0u16; 32];
+    let n = GetClassNameW(fg, &mut cls).max(0) as usize;
+    let c = String::from_utf16_lossy(&cls[..n]);
+    let mut r = RECT::default();
+    let _ = GetWindowRect(fg, &mut r);
+    let (l, h) = (r.right - r.left, r.bottom - r.top);
+    let flottante = GetWindowLongW(fg, GWL_EXSTYLE) as u32 & (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) != 0;
+    flottante && (20..800).contains(&l) && (20..1000).contains(&h) && c != "Progman" && c != "WorkerW" && !c.starts_with("Ferrisdesk")
+}
+
+/// Le menu de l'icône est-il encore ouvert ? Une fois refermé, le panneau se ferme aussi,
+/// sauf si on vient de cliquer dedans.
+unsafe fn surveiller(hwnd: HWND) {
+    let Some(mut m) = with(|p| p.menu).flatten() else {
+        let _ = KillTimer(hwnd, SURVEILLER);
+        return;
+    };
+    if menu_visible(m.pid) {
+        m.vu = Some(Instant::now());
+        with(|p| p.menu = Some(m));
+        return;
+    }
+    let fini = match m.vu {
+        Some(t) => t.elapsed().as_millis() > 200,
+        None => m.clic.elapsed().as_millis() > 1500, // l'appli n'a rien ouvert
+    };
+    if fini {
+        let _ = KillTimer(hwnd, SURVEILLER);
+        with(|p| p.menu = None);
+        if GetForegroundWindow() != hwnd {
+            fermer();
+        }
+    }
+}
+
 fn agir(a: Act) {
     match a {
         Act::Icone(_) => {}
@@ -503,14 +578,21 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
     unsafe {
         match msg {
             WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-                // Clic ailleurs : le panneau se ferme (après le message en cours).
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                // Clic ailleurs : le panneau se ferme (après le message en cours). Si c'est le
+                // menu d'une icône qui passe devant, il attend (voir `surveiller`).
+                if with(|p| p.menu.is_some()) != Some(true) {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
                 LRESULT(0)
             }
             WM_CLOSE => {
                 if with(|p| p.hwnd) == Some(hwnd) {
                     fermer();
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == SURVEILLER => {
+                surveiller(hwnd);
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -563,6 +645,12 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                         let cible = with(|p| p.icones.get(i).cloned().map(|ic| (ic, p.pos.0 + (r.0 + r.2 / 2.0) as i32, p.pos.1 + (r.1 + r.3 / 2.0) as i32))).flatten();
                         if let Some((ic, sx, sy)) = cible {
                             let droit = msg == WM_RBUTTONUP;
+                            if droit {
+                                let mut pid = 0u32;
+                                GetWindowThreadProcessId(ic.owner, Some(&mut pid));
+                                with(|p| p.menu = Some(Menu { pid, clic: Instant::now(), vu: None }));
+                                SetTimer(hwnd, SURVEILLER, 60, None);
+                            }
                             trayhost::click(&ic, droit, msg == WM_LBUTTONDBLCLK, sx, sy);
                             if !droit {
                                 fermer();
@@ -607,6 +695,70 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Une « appli » dont l'icône ouvre un menu classique au clic droit.
+    unsafe extern "system" fn proc_appli(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if m == WM_APP + 9 && lp.0 as u32 == WM_RBUTTONUP {
+            let menu = CreatePopupMenu().unwrap();
+            let _ = AppendMenuW(menu, MF_STRING, 1, w!("Essai"));
+            let _ = SetForegroundWindow(h);
+            let _ = TrackPopupMenu(menu, TPM_RETURNCMD, 300, 300, 0, h, None);
+            let _ = DestroyMenu(menu);
+            return LRESULT(0);
+        }
+        DefWindowProcW(h, m, wp, lp)
+    }
+
+    /// Clic droit sur une icône : le panneau reste ouvert tant que le menu l'est.
+    /// `cargo test --release menu_icone_reel -- --ignored --nocapture` (visible 4 s)
+    #[test]
+    #[ignore]
+    fn menu_icone_reel() {
+        use std::time::Duration;
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            RegisterClassExW(&WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(proc_appli), hInstance: hinst, lpszClassName: w!("EssaiAppli"), ..Default::default() });
+            let avant = GetForegroundWindow();
+            let appli = CreateWindowExW(WS_EX_TOOLWINDOW, w!("EssaiAppli"), w!(""), WS_POPUP, 0, 0, 0, 0, HWND::default(), HMENU::default(), hinst, None).unwrap();
+            let pomper = |ms: u128| {
+                let t = Instant::now();
+                while t.elapsed().as_millis() < ms {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            basculer(Genre::Icones, 500, 500);
+            pomper(200);
+            let (hp, x, y) = with(|p| {
+                p.icones = vec![TrayIcon { owner: appli, id: 1, guid: None, callback: WM_APP + 9, version: 0, tip: "Essai".into(), hidden: false, icon: None }];
+                p.dessiner();
+                let r = p.zones.iter().find(|z| z.1 == Act::Icone(0)).unwrap().0;
+                (p.hwnd, (r.0 + r.2 / 2.0) as isize, (r.1 + r.3 / 2.0) as isize)
+            })
+            .unwrap();
+            // Pendant que le menu bloque ce fil, un autre regarde puis referme le menu.
+            let (p, a) = (hp.0 as isize, appli.0 as isize);
+            let temoin = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(2000)); // plus long que le délai de grâce
+                let menu = FindWindowW(w!("#32768"), PCWSTR::null()).is_ok_and(|m| IsWindowVisible(m).as_bool());
+                let panneau = IsWindowVisible(HWND(p as *mut _)).as_bool();
+                let _ = PostMessageW(HWND(a as *mut _), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                (menu, panneau)
+            });
+            let _ = PostMessageW(hp, WM_RBUTTONUP, WPARAM(0), LPARAM(y << 16 | x));
+            pomper(2600);
+            let (menu, pendant) = temoin.join().unwrap();
+            let apres = ouvert();
+            fermer();
+            let _ = DestroyWindow(appli);
+            crate::dock::activate(avant);
+            println!("menu ouvert : {menu}, panneau pendant le menu : {pendant}, panneau après : {apres}");
+            assert_eq!((menu, pendant, apres), (true, true, false));
+        }
+    }
 
     /// Dessine chaque panneau hors écran (voir dock.rs, `rendu_dock`).
     #[test]

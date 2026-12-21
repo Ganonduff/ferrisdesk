@@ -440,6 +440,21 @@ pub fn toggle_dark_mode() {
 }
 
 /// Appuie sur une combinaison de touches (ex. Win + D), comme au clavier.
+/// Un menu est-il ouvert à l'écran (le nôtre ou celui d'une appli) ? L'îlot et le dock ne
+/// doivent alors pas repasser au-dessus de tout : ils le cacheraient.
+pub fn menu_ouvert() -> bool {
+    let mut h = HWND::default();
+    unsafe {
+        while let Ok(n) = FindWindowExW(HWND::default(), h, w!("#32768"), PCWSTR::null()) {
+            if IsWindowVisible(n).as_bool() {
+                return true;
+            }
+            h = n;
+        }
+    }
+    false
+}
+
 pub fn keys(combo: &[u16]) {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     let mut v: Vec<INPUT> = Vec::new();
