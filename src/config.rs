@@ -128,6 +128,12 @@ pub enum IlotPosition {
 pub struct Config {
     pub langue: Langue,
     pub au_dessus: bool,
+    /// Le coin replié du bureau est affiché.
+    pub rabat: bool,
+    /// La fenêtre d'accueil a été vue. (Absent d'un fichier d'avant son arrivée : utilisateur
+    /// existant, on ne la lui montre pas.)
+    #[serde(default = "vrai")]
+    pub accueil_fait: bool,
     pub coin: Coin,
     /// Taille du rabat ouvert, en pixels à 100 % (mesurée le long d'un bord).
     pub taille_ouvert: u32,
@@ -216,8 +222,6 @@ pub struct Config {
     pub ilot_discret: Vec<String>,
     /// Applis épinglées dans l'onglet Applis de l'îlot (« sys:calc »... ou un chemin).
     pub ilot_apps: Vec<String>,
-    /// 0 : réglages d'avant l'arrivée de la Capture dans cette liste (elle y est ajoutée une fois).
-    #[serde(default)]
     /// Applis épinglées dans la pilule, à gauche / à droite de l'heure (visibles au repos).
     pub ilot_pilule_gauche: Vec<String>,
     pub ilot_pilule_droite: Vec<String>,
@@ -295,6 +299,8 @@ impl Default for Config {
         Self {
             langue: Langue::Auto,
             au_dessus: false,
+            rabat: true,
+            accueil_fait: false,
             coin: Coin::HautDroite,
             taille_ouvert: 616,
             taille_ferme: 30,
@@ -387,15 +393,27 @@ fn path() -> std::path::PathBuf {
     stash::app_dir().join("reglages.json")
 }
 
+fn vrai() -> bool {
+    true
+}
+
+/// Réglages d'un nouvel utilisateur. Ce qui surprend ou garde des données privées ne
+/// s'active que s'il le demande (fenêtre d'accueil).
+fn neuf() -> Config {
+    Config { enclos_double_clic: false, ilot_presse: false, ..Config::default() }
+}
+
 fn load() -> Config {
+    let mut c = neuf();
     if let Ok(txt) = std::fs::read_to_string(path()) {
+        c.accueil_fait = true; // fichier illisible : pas un nouvel utilisateur pour autant
         if let Ok(c) = serde_json::from_str::<Config>(&txt) {
             return c.clamped();
         }
     }
     // Première fois : on reprend l'ancien reglages.txt s'il existe.
-    let mut c = Config::default();
     if let Some(v) = stash::load_setting("au_dessus") {
+        c.accueil_fait = true;
         c.au_dessus = v == "1";
     }
     if let Some(v) = stash::load_setting("coin") {
@@ -462,5 +480,31 @@ pub fn update(f: impl FnOnce(&mut Config)) {
 
 /// Remet tous les réglages par défaut.
 pub fn reset() {
-    update(|c| *c = Config::default());
+    update(|c| *c = Config { accueil_fait: true, ..neuf() });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nouvel utilisateur, utilisateur d'avant l'accueil, fichier illisible. Lancé avec un
+    /// LOCALAPPDATA d'essai : `cargo test premier_lancement -- --ignored`
+    #[test]
+    #[ignore]
+    fn premier_lancement() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        let _ = std::fs::remove_file(path());
+        let c = load();
+        assert!(!c.accueil_fait && c.rabat && c.ilot && c.dock);
+        assert!(!c.enclos_double_clic && !c.ilot_presse && !c.dock_barre);
+        // Pas encore validé : l'accueil revient au lancement suivant.
+        assert!(!load().accueil_fait);
+        // Un fichier d'une version précédente : pas d'accueil, et ses choix sont gardés.
+        std::fs::write(path(), r#"{"ilot_presse": true, "enclos_double_clic": true, "dock_barre": true}"#).unwrap();
+        let c = load();
+        assert!(c.accueil_fait && c.rabat && c.ilot_presse && c.enclos_double_clic && c.dock_barre);
+        std::fs::write(path(), "pas du json").unwrap();
+        assert!(load().accueil_fait);
+        let _ = std::fs::remove_file(path());
+    }
 }

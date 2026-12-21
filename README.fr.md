@@ -37,6 +37,7 @@ Ferrisdesk est une boîte à outils de bureau pour **Windows 10 / 11**, écrite 
 | **Îlot** | Une pilule, une encoche ou une barre en haut de l'écran : notifications, heure, morceau en cours, batterie, minuteur. Un clic ouvre des onglets : Heure (calendrier et agenda), Lecture (média + volume), Applis, Notifications (celles de Windows : lire, ouvrir, effacer), Minuteur (compte à rebours, Pomodoro, chronomètre), Étagère (fichiers déposés dessus), Presse-papiers, Contrôles (Wi-Fi, Bluetooth, mode sombre, luminosité, capture, verrouillage). Météo et performances du PC en option. Il peut remplacer la barre de volume et les bulles de notification de Windows, et se masquer quand une fenêtre est maximisée. |
 | **Dock** | Un dock à la macOS : applis gardées, Téléchargements et Corbeille, puis applis ouvertes avec un point (dans l'ordre d'ouverture, comme la barre des tâches), icônes déplaçables à la souris, effet loupe, aperçu des fenêtres au survol, pastilles (non lus, attention), un dock par écran. Clic droit sur une appli : ses éléments récents et les commandes natives de la fenêtre ; la Corbeille montre sa vraie icône vide ou pleine et peut être vidée, restaurée ou cachée du bureau. Il peut se masquer toujours, ou seulement si une fenêtre est maximisée. Il peut **remplacer la barre des tâches** de Windows — il héberge alors lui-même la **zone de notification** (icônes des applis, réseau, volume, heure). |
 | **Widgets** | Horloge analogique ou numérique, calendrier avec les événements d'un fichier ou lien `.ics`, mémo à cocher, performances du PC. |
+| **Mises à jour de tes applis** | Un onglet de l'îlot liste les mises à jour de tes applis installées (par winget), à installer une par une ou toutes ensemble, et dit si Windows Update en a en attente. Il ne cherche que quand tu l'ouvres. |
 | **Performances** | CPU, GPU, RAM, VRAM, températures (celle du CPU, si la carte mère ne la donne pas à Windows, est lue dans LibreHardwareMonitor, Core Temp, HWiNFO ou MSI Afterburner quand l'un d'eux est ouvert), vitesses de téléchargement et d'envoi, avec de petites icônes animées — dans le dock, l'îlot ou un widget. Tu choisis quoi afficher. |
 | **Réglages** | Une fenêtre en verre dépoli avec des onglets, en français et en anglais. |
 | **Mises à jour** | Cherche les releases GitHub au démarrage puis toutes les 6 heures (désactivable), et installe une nouvelle version en un clic après avoir vérifié sa somme SHA-256. |
@@ -66,6 +67,7 @@ Configuration requise : **Windows 10 version 2004 ou plus récent** (la fenêtre
 | Déposer des fichiers sur le coin | Ils vont dans la réserve |
 | Double-clic sur un élément | L'ouvre |
 | Glisser un élément hors de la zone sombre | Le pose sur le bureau, dans un enclos, un dossier ou une appli, là où tu le lâches |
+| Premier lancement | Une fenêtre d'accueil demande quoi activer. `ferrisdesk.exe --accueil` la rouvre |
 | Ctrl + glisser une appli de l'îlot | La déplace, dans l'onglet Applis ou autour de l'heure |
 | Icône de la zone de notification | Clic gauche : ouvre / ferme le rabat. Clic droit : dossier de la réserve, enclos, îlot, dock, remplacement de la barre des tâches, réglages, quitter |
 

@@ -37,6 +37,7 @@ with most animated wallpapers**: the folded corner shows your live wallpaper on 
 | **Island** (*Îlot*) | A pill, a notch or a bar at the top of the screen: notifications, clock, now playing, battery, timer. Click it for tabs: Clock (calendar and agenda), Player (media + volume), Apps, Notifications (the Windows ones: read, open, clear), Timer (countdown, Pomodoro, stopwatch), Shelf (files you drop on it), Clipboard history, Controls (Wi-Fi, Bluetooth, dark mode, brightness, screenshot, lock). Optional weather and system performance. It can replace the Windows volume bar and notification pop-ups, and hide when a window is maximized. |
 | **Dock** | A macOS-style dock: pinned apps, Downloads and Recycle Bin, then running apps with a dot (in the order you opened them, like the taskbar), drag icons to reorder them, magnification, window previews on hover, badges (unread, attention), one dock per screen. Right-click an app for its recent items and the native window commands; the Recycle Bin shows its real empty/full icon and can be emptied, restored, or hidden from the desktop. It can hide itself always, or only when a window is maximized. It can **replace the Windows taskbar** — it then hosts the **notification area** itself (app tray icons, network, volume, clock). |
 | **Widgets** | Analog or digital clock, calendar with the events of an `.ics` file or link, checklist memo, system performance. |
+| **Updates of your apps** | An island tab lists the updates of your installed apps (through winget), to install one by one or all at once, and tells if Windows Update has something waiting. It only checks when you open the tab. |
 | **Performance** | CPU, GPU, RAM, VRAM, temperatures (if the motherboard does not give the CPU's to Windows, it is read from LibreHardwareMonitor, Core Temp, HWiNFO or MSI Afterburner while one of them is open), download and upload speed, with small animated icons — in the dock, the island or a widget. You choose what to show. |
 | **Settings** | One frosted-glass window with tabs, French and English. |
 | **Updates** | Checks the GitHub releases at startup and every 6 hours (you can turn it off), and installs a new version with one click after checking its SHA-256. |
@@ -66,6 +67,7 @@ Requirements: **Windows 10 version 2004 or later** (the window is excluded from 
 | Drop files on the corner | They go into the stash |
 | Double-click an item | Opens it |
 | Drag an item out of the dark area | Puts it on the desktop, in a pen, a folder or an app, right where you drop it |
+| First start | A welcome window asks what to turn on. `ferrisdesk.exe --accueil` opens it again |
 | Ctrl + drag an app in the island | Moves it, in the Apps tab or around the clock |
 | Tray icon | Left-click: open / close the flap. Right-click: stash folder, pens, island, dock, taskbar replacement, settings, quit |
 

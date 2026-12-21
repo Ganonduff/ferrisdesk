@@ -156,6 +156,8 @@ enum Act {
     MajInstaller,
     MajPage,
     PageCapteurs,
+    /// « C'est parti » : ferme la fenêtre d'accueil.
+    AccueilFini,
 }
 
 struct Hit {
@@ -186,6 +188,8 @@ struct Ui {
 const W: f32 = 820.0;
 const H: f32 = 680.0;
 const SIDE: f32 = 210.0;
+/// Numéro d'« onglet » de la fenêtre d'accueil (premier lancement) : elle remplace tout.
+const ACCUEIL: usize = 99;
 
 fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     UI.with(|u| u.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
@@ -216,6 +220,18 @@ pub fn open_tab(tab: usize) {
     }) {
         unsafe {
             let _ = InvalidateRect(h, None, false);
+        }
+    }
+}
+
+/// Premier lancement : la même fenêtre, avec les choix essentiels. Ils s'appliquent tout de
+/// suite, comme dans les réglages : on voit ce qu'on choisit.
+pub fn ouvrir_accueil() {
+    open_tab(ACCUEIL);
+    if let Some(h) = with_ui(|u| u.hwnd) {
+        let t = wide(&format!("Ferrisdesk — {}", tr("Bienvenue", "Welcome")));
+        unsafe {
+            let _ = SetWindowTextW(h, PCWSTR(t.as_ptr()));
         }
     }
 }
@@ -371,6 +387,9 @@ impl Ui {
     }
 
     fn draw_sidebar(&mut self, p: &Pal) {
+        if self.tab == ACCUEIL {
+            return;
+        }
         let s = self.scale;
         // Bande latérale un peu plus marquée que le contenu.
         let (c, a) = p.card;
@@ -398,13 +417,17 @@ impl Ui {
 
     fn draw_content(&mut self, p: &Pal) {
         let s = self.scale;
-        let x = (SIDE + 32.0) * s;
-        let w = self.canvas.w as f32 - x - 32.0 * s;
+        let (x, w) = if self.tab == ACCUEIL {
+            (90.0 * s, self.canvas.w as f32 - 180.0 * s)
+        } else {
+            ((SIDE + 32.0) * s, self.canvas.w as f32 - (SIDE + 64.0) * s)
+        };
         let mut y = 24.0 * s - self.scroll;
         let y_start = y;
         let c = config::get();
 
         match self.tab {
+            ACCUEIL => self.accueil(p, x, &mut y, w, &c),
             0 => {
                 self.title(p, x, &mut y, tr("Général", "General"));
                 let lang = match c.langue {
@@ -450,6 +473,7 @@ impl Ui {
             }
             1 => {
                 self.title(p, x, &mut y, tr("Rabat", "Flap"));
+                self.toggle_rabat(p, x, &mut y, w, &c);
                 let coin = match c.coin {
                     Coin::HautGauche => 0,
                     Coin::HautDroite => 1,
@@ -743,7 +767,7 @@ impl Ui {
                     &mut y,
                     w,
                     tr("Performances dans la pilule", "Performance in the pill"),
-                    tr("Mesures à choisir dans l'onglet Performances. Le détail est dans l'onglet Système de l'îlot.", "Choose the readings in the Performance tab. Details are in the island's System tab."),
+                    tr("Mesures à choisir dans l'onglet Performances. Un clic dessus ouvre le Gestionnaire des tâches.", "Choose the readings in the Performance tab. Clicking them opens Task Manager."),
                     c.ilot_perf,
                     Act::Set(Box::new(|c| c.ilot_perf = !c.ilot_perf)),
                 );
@@ -1168,6 +1192,99 @@ impl Ui {
         }
     }
 
+    fn toggle_rabat(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        self.toggle(
+            p,
+            x,
+            y,
+            w,
+            tr("Rabat", "Flap"),
+            tr("Un coin du bureau qui se replie, pour ranger des fichiers dessous.", "A corner of the desktop that folds back, to keep files under it."),
+            c.rabat,
+            Act::Set(Box::new(|c| c.rabat = !c.rabat)),
+        );
+    }
+
+    /// La fenêtre d'accueil : l'essentiel, et rien d'inattendu sans l'avoir choisi.
+    fn accueil(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        let s = self.scale;
+        let all = |_: i32, _: i32| true;
+        if let Some(i) = unsafe { stash::icon_to_image(stash::app_icon(false)) } {
+            self.canvas.draw_image(&i, x as i32, *y as i32, (56.0 * s) as i32, 1.0, &all);
+        }
+        self.label(x + 72.0 * s, *y, tr("Bienvenue dans Ferrisdesk", "Welcome to Ferrisdesk"), 26.0, p.text);
+        let sous = tr("Choisis ce que tu veux : tout s'applique aussitôt, et se change plus tard dans les réglages.", "Pick what you want: it applies right away, and you can change it later in the settings.");
+        self.label(x + 72.0 * s, *y + 35.0 * s, sous, 12.5, p.sub);
+        *y += 76.0 * s;
+        self.toggle_rabat(p, x, y, w, c);
+        self.toggle(
+            p,
+            x,
+            y,
+            w,
+            tr("Îlot", "Island"),
+            tr("En haut de l'écran : heure, musique, notifications, minuteur, applis.", "At the top of the screen: time, music, notifications, timer, apps."),
+            c.ilot,
+            Act::Set(Box::new(|c| c.ilot = !c.ilot)),
+        );
+        self.toggle(
+            p,
+            x,
+            y,
+            w,
+            "Dock",
+            tr("En bas de l'écran : tes applis gardées et celles qui sont ouvertes.", "At the bottom of the screen: the apps you keep and the open ones."),
+            c.dock,
+            Act::Set(Box::new(|c| c.dock = !c.dock)),
+        );
+        if c.dock {
+            self.toggle(
+                p,
+                x,
+                y,
+                w,
+                tr("Le dock remplace la barre des tâches", "The dock replaces the taskbar"),
+                tr("Celle de Windows est cachée, et revient quand Ferrisdesk se ferme.", "The Windows one is hidden, and comes back when Ferrisdesk closes."),
+                c.dock_barre,
+                Act::Set(Box::new(|c| c.dock_barre = !c.dock_barre)),
+            );
+        }
+        let auto = stash::autostart_enabled();
+        self.toggle(p, x, y, w, tr("Démarrer avec Windows", "Start with Windows"), tr("Ferrisdesk se lance à l'ouverture de session.", "Ferrisdesk starts when you sign in."), auto, Act::Autostart(!auto));
+        self.toggle(
+            p,
+            x,
+            y,
+            w,
+            tr("Double-clic pour vider le bureau", "Double-click to clear the desktop"),
+            tr("Sur le bureau vide : cache les icônes, un autre double-clic les ramène.", "On the empty desktop: hides the icons, another double-click brings them back."),
+            c.enclos_double_clic,
+            Act::Set(Box::new(|c| c.enclos_double_clic = !c.enclos_double_clic)),
+        );
+        if c.ilot {
+            self.toggle(
+                p,
+                x,
+                y,
+                w,
+                tr("Historique du presse-papiers", "Clipboard history"),
+                tr("Garde ce que tu copies, mots de passe compris. Jamais sur le disque.", "Keeps what you copy, passwords included. Never written to disk."),
+                c.ilot_presse,
+                Act::Set(Box::new(|c| c.ilot_presse = !c.ilot_presse)),
+            );
+        }
+        let t = tr("C'est parti", "Get started");
+        let r = (x + w - 150.0 * s, *y + 2.0 * s, 150.0 * s, 40.0 * s);
+        let hot = self.hot(r);
+        self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 9.0 * s, p.accent, if hot { 1.0 } else { 0.9 });
+        let tw = self.text.measure(t, 14.0 * s);
+        self.text.draw(&mut self.canvas, r.0 + (r.2 - tw) / 2.0, r.1 + 10.0 * s, t, 14.0 * s, [255, 255, 255], 1.0, &all);
+        self.hits.push(Hit { r, act: Act::AccueilFini });
+        self.label(x, *y + 5.0 * s, tr("Les réglages : clic droit sur l'icône de Ferrisdesk,", "Settings: right-click the Ferrisdesk icon,"), 12.0, p.sub);
+        self.label(x, *y + 21.0 * s, tr("près de l'horloge de Windows.", "near the Windows clock."), 12.0, p.sub);
+        *y += 44.0 * s;
+    }
+
     fn title(&mut self, p: &Pal, x: f32, y: &mut f32, t: &str) {
         self.label(x, *y, t, 26.0, p.text);
         *y += 58.0 * self.scale;
@@ -1427,6 +1544,12 @@ impl Ui {
                 stash::open(&stash::stash_dir());
                 false
             }
+            Act::AccueilFini => {
+                unsafe {
+                    let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                false
+            }
             Act::Reset => {
                 config::reset();
                 true
@@ -1602,6 +1725,10 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 LRESULT(0)
             }
             WM_DESTROY => {
+                // Fermée par la croix ou par le bouton : l'accueil ne revient plus.
+                if with_ui(|u| u.tab) == Some(ACCUEIL) {
+                    config::update(|c| c.accueil_fait = true);
+                }
                 UI.with(|u| {
                     if let Ok(mut g) = u.try_borrow_mut() {
                         *g = None;
@@ -1627,7 +1754,7 @@ mod tests {
     fn rendu_reglages() {
         crate::sysinfo::start_perf();
         std::thread::sleep(std::time::Duration::from_millis(1500));
-        for tab in 0..9 {
+        for tab in (0..9).chain([ACCUEIL]) {
             let mut u = Ui {
                 hwnd: HWND::default(),
                 scale: 1.0,

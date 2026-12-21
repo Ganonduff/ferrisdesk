@@ -28,6 +28,7 @@ mod i18n;
 mod glisser;
 mod ilot;
 mod journal;
+mod logiciels;
 mod media;
 mod menu_shell;
 mod notifs;
@@ -72,6 +73,8 @@ use render::{Canvas, Text};
 const WM_TRAY: u32 = WM_APP + 1;
 /// Envoyé par une 2e copie de Ferrisdesk lancée : on ouvre les réglages.
 const WM_OPEN_SETTINGS: u32 = WM_APP + 3;
+/// Premier lancement : la fenêtre d'accueil.
+const WM_ACCUEIL: u32 = WM_APP + 9;
 const TIMER_ID: usize = 1;
 /// Minuterie lente : relit les dossiers des enclos, range le bureau.
 const POLL_TIMER: usize = 2;
@@ -494,11 +497,16 @@ impl App {
     /// Les enclos et widgets sous le rabat sont découpés : le coin de la page
     /// (le carré de côté d) se replie avec tout ce qui est posé dessus.
     fn clip_desktop_items(&mut self) {
-        let d = self.d.round() as i32;
+        // Rabat désactivé : plus rien n'est découpé.
+        let d = if config::get().rabat { self.d.round() as i32 } else { 0 };
         if d == self.clip_d {
             return;
         }
         self.clip_d = d;
+        if d == 0 {
+            enclos::corner_clip(None);
+            return;
+        }
         let (left, bottom) = flips();
         let (x0, y0, s) = (self.pos.0, self.pos.1, self.size);
         let x = if left { x0 } else { x0 + s - d };
@@ -630,7 +638,19 @@ fn move_and_refresh(hwnd: HWND, items: &[PathBuf], dest: &std::path::Path) {
     });
 }
 
+/// Affiche le rabat, ou le cache s'il est désactivé.
+fn montrer_rabat(hwnd: HWND) {
+    let on = config::get().rabat;
+    if !on {
+        with_app(|a| a.set_open(false));
+    }
+    unsafe {
+        let _ = ShowWindow(hwnd, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+}
+
 fn tray_menu(hwnd: HWND) {
+    let rabat = config::get().rabat;
     let open = with_app(|a| a.open).unwrap_or(false);
     let maj = match update::etat() {
         update::Etat::Disponible(r) => Some(format!("{} {}…", tr("Mettre à jour vers", "Update to"), r.version)),
@@ -642,7 +662,7 @@ fn tray_menu(hwnd: HWND) {
         entrees.push((0, "", false));
     }
     entrees.extend_from_slice(&[
-            (1, if open { tr("Fermer le rabat", "Close the flap") } else { tr("Ouvrir le rabat", "Open the flap") }, false),
+            (1, if !rabat { tr("Afficher le rabat", "Show the flap") } else if open { tr("Fermer le rabat", "Close the flap") } else { tr("Ouvrir le rabat", "Open the flap") }, false),
             (2, tr("Ouvrir le dossier de la réserve", "Open the stash folder"), false),
             (0, "", false),
             (6, tr("Nouvel enclos", "New pen"), false),
@@ -661,6 +681,11 @@ fn tray_menu(hwnd: HWND) {
     ]);
     let cmd = menu(hwnd, &entrees);
     match cmd {
+        1 if !rabat => {
+            config::update(|c| c.rabat = true);
+            montrer_rabat(hwnd);
+            with_app(|a| a.set_open(true));
+        }
         1 => {
             with_app(|a| a.set_open(!a.open));
         }
@@ -1046,6 +1071,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
             WM_TRAY => {
                 match (lp.0 & 0xFFFF) as u32 {
+                    WM_LBUTTONUP if !config::get().rabat => reglages::open(),
                     WM_LBUTTONUP => {
                         with_app(|a| a.set_open(!a.open));
                     }
@@ -1057,6 +1083,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
 
+            WM_ACCUEIL => {
+                reglages::ouvrir_accueil();
+                LRESULT(0)
+            }
             WM_OPEN_SETTINGS => {
                 reglages::open();
                 LRESULT(0)
@@ -1094,6 +1124,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     a.relayout();
                     a.set_open(a.open);
                 });
+                montrer_rabat(hwnd);
                 LRESULT(0)
             }
 
@@ -1216,10 +1247,11 @@ fn main() {
         // Une seule instance à la fois.
         let _mutex = CreateMutexW(None, true, gardien::INSTANCE);
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Déjà lancé : relancer Ferrisdesk ouvre ses réglages.
+            // Déjà lancé : relancer Ferrisdesk ouvre ses réglages (ou l'accueil, sur demande).
+            let quoi = if args.iter().any(|a| a == "--accueil") { WM_ACCUEIL } else { WM_OPEN_SETTINGS };
             if let Ok(h) = FindWindowW(w!("FerrisdeskWindow"), PCWSTR::null()) {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
-                let _ = PostMessageW(h, WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(h, quoi, WPARAM(0), LPARAM(0));
             }
             return;
         }
@@ -1263,7 +1295,7 @@ fn main() {
         let app = App::new(hwnd);
         APP.with(|a| *a.borrow_mut() = Some(app));
         add_tray(hwnd);
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        montrer_rabat(hwnd);
         gardien::reprendre();
         enclos::init(hwnd);
         widgets::init(hwnd);
@@ -1273,6 +1305,9 @@ fn main() {
         touche_capture(hwnd);
         SetTimer(hwnd, POLL_TIMER, 2000, None);
         stash::menu_bureau(config::get().menu_bureau);
+        if !config::get().accueil_fait || args.iter().any(|a| a == "--accueil") {
+            let _ = PostMessageW(hwnd, WM_ACCUEIL, WPARAM(0), LPARAM(0));
+        }
         // Lancé depuis le menu du bureau alors que Ferrisdesk ne tournait pas.
         if args.iter().any(|a| a == "--reglages") {
             let _ = PostMessageW(hwnd, WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));

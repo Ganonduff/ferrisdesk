@@ -31,6 +31,7 @@ use crate::config::{self, IlotCouleur, IlotPosition, IlotStyle};
 use crate::extras::{self, Controls, Mode, Timer, TimerEvent};
 use crate::i18n::{langue, tr};
 use crate::media::{self, Cmd, Media};
+use crate::logiciels::{self, Statut};
 use crate::notifs::{self, Notif};
 use crate::render::{Canvas, Text};
 use crate::{ecrans, reglages, stash, trayhost, Surface};
@@ -45,6 +46,8 @@ const WM_ISLAND_NOTIF: u32 = WM_APP + 11;
 const WM_ISLAND_VILLE: u32 = WM_APP + 12;
 /// Ouvrir les réglages de Ferrisdesk (hors d'un `with`).
 const WM_ISLAND_REGLAGES: u32 = WM_APP + 13;
+/// L'état des mises à jour a changé.
+const WM_ISLAND_MAJ: u32 = WM_APP + 14;
 const WM_ISLAND_CLOSE: u32 = WM_APP + 20;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const ANIM_TIMER: usize = 1;
@@ -61,7 +64,7 @@ const P_PRESSE: u8 = 3;
 const P_CONTROLES: u8 = 4;
 const P_APPLIS: u8 = 5;
 const P_METEO: u8 = 6;
-const P_SYSTEME: u8 = 7;
+const P_MAJ: u8 = 7;
 const P_NOTIFS: u8 = 8;
 const P_CACHEES: u8 = 9;
 const P_HEURE: u8 = 10;
@@ -92,7 +95,7 @@ const IC_SUN: char = '\u{E706}';
 const IC_COPY: char = '\u{E8C8}';
 const IC_APPS: char = '\u{E71D}';
 const IC_CLOUD: char = '\u{E753}';
-const IC_SYS: char = '\u{E9D9}';
+const IC_MAJ: char = '\u{E895}';
 const IC_NOTIF: char = '\u{EA8F}';
 const IC_HEURE: char = '\u{E787}';
 const IC_CACHEES: char = '\u{E70E}';
@@ -140,6 +143,13 @@ enum Act {
     NotifsVider,
     NotifsAcces,
     Ville,
+    /// Mesures de performances de la pilule : ouvre le Gestionnaire des tâches.
+    Taches,
+    /// Mises à jour : une appli (voir `Appli::cle`), toutes, chercher, ouvrir Windows Update.
+    MajUne(u32),
+    MajTout,
+    MajChercher,
+    MajWindows,
 }
 
 /// Valeur animée par un ressort (léger rebond à l'arrivée).
@@ -210,6 +220,8 @@ struct Island {
     annonce: Option<(Instant, Notif)>,
     /// Première notification affichée dans l'onglet (défilement à la molette).
     notif_defil: usize,
+    /// Idem pour les mises à jour.
+    maj_defil: usize,
     /// Mois affiché par le calendrier (0 = actuel).
     mois: i32,
     vol: (f32, bool),
@@ -386,6 +398,7 @@ pub fn config_changed() {
     if let Some(h) = chef {
         media::start(h, WM_ISLAND_MEDIA);
         notifs::start(h, WM_ISLAND_NOTIF);
+        logiciels::ecouter(h, WM_ISLAND_MAJ);
         crate::sysinfo::start_perf();
         crate::sysinfo::start_meteo();
     }
@@ -449,6 +462,7 @@ impl Island {
             clip_flash: None,
             annonce: None,
             notif_defil: 0,
+            maj_defil: 0,
             mois: 0,
             vol: media::volume().unwrap_or((0.5, false)),
             media: media::current(),
@@ -724,7 +738,7 @@ impl Island {
         if trayhost::running() && !(cfg.dock && cfg.dock_zone) {
             v.push((P_CACHEES, IC_CACHEES));
         }
-        v.push((P_SYSTEME, IC_SYS));
+        v.push((P_MAJ, IC_MAJ));
         v.push((P_CONTROLES, IC_CTRL));
         v
     }
@@ -796,7 +810,7 @@ impl Island {
 
     fn expanded_size(&self) -> (f32, f32) {
         // Le calendrier et la liste des notifications demandent plus de hauteur.
-        let h = if matches!(self.page, P_HEURE | P_NOTIFS) { 300.0 } else { 236.0 };
+        let h = if matches!(self.page, P_HEURE | P_NOTIFS | P_MAJ) { 300.0 } else { 236.0 };
         (440.0 * self.k, h * self.k)
     }
 
@@ -1191,8 +1205,10 @@ impl Island {
         self.vol = media::volume().unwrap_or(self.vol);
         self.mois = 0;
         self.notif_defil = 0;
+        self.maj_defil = 0;
         match self.page {
             P_CONTROLES => extras::controls_refresh(self.hwnd, WM_ISLAND_CTRL),
+            P_MAJ => logiciels::chercher(false),
             P_HEURE => crate::agenda::refresh(false, self.hwnd, WM_ISLAND_MEDIA),
             _ => {}
         }
@@ -1215,6 +1231,14 @@ impl Island {
                     self.annonce = None;
                     self.preparer();
                 }
+            }
+            Act::Taches => launch_app("sys:taskmgr"),
+            Act::MajUne(c) => logiciels::installer(Some(c)),
+            Act::MajTout => logiciels::installer(None),
+            Act::MajChercher => logiciels::chercher(true),
+            Act::MajWindows => {
+                self.expanded = false;
+                extras::open_uri(w!("ms-settings:windowsupdate"));
             }
             Act::Mois(m) => self.mois = if m == 0 { 0 } else { self.mois + m },
             Act::EpinglerMedia => {
@@ -1579,7 +1603,6 @@ impl Island {
                 5 => Some(P_MINUTEUR),
                 6 => Some(P_ETAGERE),
                 8 => Some(P_METEO),
-                9 => Some(P_SYSTEME),
                 10 => Some(P_NOTIFS),
                 _ => None,
             };
@@ -1644,6 +1667,13 @@ impl Island {
                     let p = crate::sysinfo::perf();
                     crate::perf::avancer(&p);
                     let t = self.tuiles_perf();
+                    if barre || self.open.x < 10.0 {
+                        let r = (*x - 6.0 * k, cy - 13.0 * k, w + 12.0 * k, 26.0 * k);
+                        if self.hover_act == Some(Act::Taches) {
+                            self.canvas.fill_round_rect(r.0, r.1 + 1.0 * k, r.2, r.3 - 2.0 * k, 12.0 * k, lk.fg, 0.10 * op);
+                        }
+                        self.buttons.push((r, Act::Taches));
+                    }
                     crate::perf::ligne(&mut self.canvas, &mut self.text, &t, *x, cy, k, lk.fg, op);
                 }
                 10 => {
@@ -1739,7 +1769,7 @@ impl Island {
             P_CONTROLES => self.page_controls(lk, content, op, e),
             P_APPLIS => self.page_apps(lk, content, op, e),
             P_METEO => self.page_weather(lk, content, op, e),
-            P_SYSTEME => self.page_system(lk, content, op, e),
+            P_MAJ => self.page_maj(lk, content, op, e),
             P_NOTIFS => self.page_notifs(lk, content, op, e),
             P_CACHEES => self.page_cachees(lk, content, op, e),
             _ => self.page_heure(lk, content, op, e),
@@ -2326,11 +2356,103 @@ impl Island {
         }
     }
 
-    fn page_system(&mut self, lk: &Look, c: R4, op: f32, _e: f32) {
-        let p = crate::sysinfo::perf();
-        crate::perf::avancer(&p);
-        let t = crate::perf::tuiles(&config::get().perf_mesures, &p);
-        crate::perf::rangees(&mut self.canvas, &mut self.text, &mut self.bold, &t, c, self.k, lk.fg, op);
+    /// Applis à mettre à jour (winget), et l'état de Windows Update en bas.
+    fn page_maj(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
+        let k = self.k;
+        let (x, y0, w, h) = c;
+        let etat = logiciels::etat();
+        let n = etat.applis.len();
+        // En-tête : titre, « Tout mettre à jour », chercher de nouveau.
+        let titre = if n > 0 { format!("{} ({n})", tr("Applications", "Apps")) } else { tr("Applications", "Apps").to_string() };
+        self.label(true, x, y0 + 3.0 * k, &titre, 13.0 * k, lk.fg, op);
+        let b = 26.0 * k;
+        let r = (x + w - b, y0, b, b);
+        self.icon_button(Act::MajChercher, r, IC_MAJ, 13.0 * k, lk, op * if etat.cherche_applis { 0.4 } else { 1.0 }, e);
+        if etat.a_faire() > 0 {
+            let t = tr("Tout mettre à jour", "Update all");
+            let tw = self.text.measure(t, 12.0 * k) + 24.0 * k;
+            self.chip(Act::MajTout, (r.0 - tw - 8.0 * k, y0, tw, b), t, lk, op, e, Some(lk.accent));
+        }
+        // Liste
+        let bas = 40.0 * k;
+        let (ly, lh) = (y0 + b + 8.0 * k, h - b - bas - 16.0 * k);
+        let rh = 38.0 * k;
+        let visibles = ((lh / rh) as usize).max(1);
+        let reste = n.saturating_sub(visibles);
+        self.maj_defil = self.maj_defil.min(reste);
+        if n == 0 {
+            let (t, o) = match (&etat.erreur_applis, etat.cherche_applis) {
+                (_, true) => (tr("Recherche des mises à jour…", "Checking for updates…").to_string(), 0.7),
+                (Some(m), _) => (m.clone(), 0.8),
+                _ => (tr("Toutes les applis connues de winget sont à jour.", "All apps known to winget are up to date.").to_string(), 0.7),
+            };
+            let lignes = self.text.wrap2(&t, 12.0 * k, w - 20.0 * k);
+            for (i, l) in lignes.iter().enumerate() {
+                let tw = self.text.measure(l, 12.0 * k);
+                self.label(false, x + (w - tw) / 2.0, ly + lh / 2.0 + (i as f32 * 16.0 - 14.0) * k, l, 12.0 * k, lk.fg, o * op);
+            }
+        }
+        for (i, a) in etat.applis.iter().skip(self.maj_defil).take(visibles).enumerate() {
+            let r = (x, ly + rh * i as f32, w - if reste > 0 { 10.0 * k } else { 0.0 }, rh - 4.0 * k);
+            self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 9.0 * k, lk.fg, 0.07 * op);
+            let (etiquette, act, coul) = match etat.statuts.get(&a.id) {
+                Some(Statut::EnCours) => (tr("Installation…", "Installing…"), None, lk.fg),
+                Some(Statut::EnFile) => (tr("En attente", "Waiting"), None, lk.fg),
+                Some(Statut::Echec(_)) => (tr("Réessayer", "Retry"), Some(Act::MajUne(a.cle())), [255, 159, 10]),
+                None => (tr("Mettre à jour", "Update"), Some(Act::MajUne(a.cle())), lk.fg),
+            };
+            let bw = self.text.measure(etiquette, 11.5 * k) + 20.0 * k;
+            let br = (r.0 + r.2 - bw - 6.0 * k, r.1 + (r.3 - 23.0 * k) / 2.0, bw, 23.0 * k);
+            if let Some(act) = act {
+                let hot = self.hover_act == Some(act);
+                self.canvas.fill_round_rect(br.0, br.1, br.2, br.3, br.3 / 2.0, lk.fg, (if hot { 0.24 } else { 0.13 }) * op);
+                if e > 0.9 {
+                    self.buttons.push((br, act));
+                }
+            }
+            self.label(false, br.0 + 10.0 * k, br.1 + br.3 / 2.0 - 11.5 * k * 0.7, etiquette, 11.5 * k, coul, op * if act.is_some() { 1.0 } else { 0.6 });
+            let place = br.0 - r.0 - 20.0 * k;
+            let nom = fit(&mut self.bold, &a.nom, 12.0 * k, place);
+            self.label(true, r.0 + 11.0 * k, r.1 + 2.5 * k, &nom, 12.0 * k, lk.fg, op);
+            let detail = match etat.statuts.get(&a.id) {
+                Some(Statut::Echec(m)) => m.clone(),
+                _ => format!("{}  →  {}", a.version, a.disponible),
+            };
+            let detail = fit(&mut self.text, &detail, 10.5 * k, place);
+            self.label(false, r.0 + 11.0 * k, r.1 + 17.5 * k, &detail, 10.5 * k, lk.fg, 0.65 * op);
+        }
+        if reste > 0 {
+            let total = visibles as f32 * rh - 4.0 * k;
+            let t = total * visibles as f32 / n as f32;
+            let y = ly + (total - t) * self.maj_defil as f32 / reste as f32;
+            self.canvas.fill_round_rect(x + w - 4.0 * k, y, 3.0 * k, t, 1.5 * k, lk.fg, 0.35 * op);
+        }
+        // Windows Update : son état, et un clic ouvre sa page dans les Paramètres.
+        let r = (x, y0 + h - bas, w, bas);
+        let hot = self.hover_act == Some(Act::MajWindows);
+        self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 11.0 * k, lk.fg, (if hot { 0.17 } else { 0.09 }) * op);
+        let q = 7.0 * k;
+        for (i, j) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            self.canvas.fill_round_rect(r.0 + 13.0 * k + i * (q + 1.4 * k), r.1 + bas / 2.0 - q - 0.7 * k + j * (q + 1.4 * k), q, q, 1.0 * k, [60, 150, 245], op);
+        }
+        let texte = match &etat.windows {
+            _ if etat.redemarrage => tr("Redémarrage nécessaire pour finir", "Restart needed to finish").to_string(),
+            Some(v) if v.len() > 1 => format!("{} {}", v.len(), tr("mises à jour disponibles", "updates available")),
+            Some(v) if v.len() == 1 => tr("1 mise à jour disponible", "1 update available").to_string(),
+            _ if etat.cherche_windows => tr("Recherche en cours…", "Checking…").to_string(),
+            Some(_) => tr("À jour", "Up to date").to_string(),
+            None if etat.erreur_windows => tr("Recherche impossible", "Could not check").to_string(),
+            None => "—".to_string(),
+        };
+        self.label(true, r.0 + 40.0 * k, r.1 + 5.0 * k, "Windows Update", 12.0 * k, lk.fg, op);
+        let texte = fit(&mut self.text, &texte, 11.0 * k, w - 120.0 * k);
+        self.label(false, r.0 + 40.0 * k, r.1 + 21.0 * k, &texte, 11.0 * k, lk.fg, 0.7 * op);
+        let o = tr("Ouvrir", "Open");
+        let ow = self.text.measure(o, 11.5 * k);
+        self.label(false, r.0 + w - 14.0 * k - ow, r.1 + bas / 2.0 - 11.5 * k * 0.7, o, 11.5 * k, lk.fg, 0.9 * op);
+        if e > 0.9 {
+            self.buttons.push((r, Act::MajWindows));
+        }
     }
 
     fn present(&mut self) {
@@ -2724,6 +2846,14 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 reglages::ouvrir_ville();
                 LRESULT(0)
             }
+            WM_ISLAND_MAJ => {
+                chacun(|i| {
+                    if i.expanded && i.page == P_MAJ {
+                        i.start_anim();
+                    }
+                });
+                LRESULT(0)
+            }
             WM_ISLAND_REGLAGES => {
                 reglages::open();
                 LRESULT(0)
@@ -2937,6 +3067,14 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 });
                 LRESULT(0)
             }
+            WM_MOUSEWHEEL if with(|i| i.expanded && i.page == P_MAJ) == Some(true) => {
+                let haut = ((wp.0 >> 16) & 0xFFFF) as i16 > 0;
+                with(|i| {
+                    i.maj_defil = if haut { i.maj_defil.saturating_sub(1) } else { i.maj_defil + 1 };
+                    i.start_anim();
+                });
+                LRESULT(0)
+            }
             WM_MOUSEWHEEL => {
                 if config::get().ilot_molette {
                     let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
@@ -3055,6 +3193,12 @@ mod tests {
         for (nom, p) in [("lecture", P_LECTURE), ("applis", P_APPLIS), ("meteo", P_METEO), ("controles", P_CONTROLES), ("minuteur", P_MINUTEUR)] {
             faire(&format!("onglet_{nom}"), Some(p), &rien, &|_| {});
         }
+        logiciels::tests::exemples();
+        let b = faire("onglet_maj", Some(P_MAJ), &rien, &|i| i.hover_act = Some(Act::MajWindows));
+        // Celles en cours ou en attente n'ont plus de bouton.
+        assert_eq!(b.iter().filter(|b| matches!(b.1, Act::MajUne(_))).count(), 2, "visibles : une en cours, une en attente, une à faire, une à réessayer");
+        assert!([Act::MajTout, Act::MajChercher, Act::MajWindows].iter().all(|a| b.iter().any(|b| b.1 == *a)));
+        faire("onglet_maj_fin", Some(P_MAJ), &|c| c.ilot_taille = 100, &|i| i.maj_defil = 9);
         crate::sysinfo::exemple_meteo();
         faire("onglet_meteo2", Some(P_METEO), &rien, &|_| {});
         faire("onglet_meteo_petit", Some(P_METEO), &|c| c.ilot_taille = 100, &|_| {});
