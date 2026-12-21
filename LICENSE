@@ -1,0 +1,81 @@
+Ferrisdesk License
+Copyright (c) 2026 Ganonduff. All rights reserved.
+
+(Version française plus bas.)
+
+1. What you may do, free of charge
+   - Use Ferrisdesk for your own personal, non-commercial purposes, on as many
+     of your computers as you like. This covers the versions downloaded from the
+     official GitHub page and copies you build yourself from the unmodified
+     source code.
+   - Read the source code.
+
+2. What you may not do without written permission from the author
+   - Sell, rent, share or redistribute Ferrisdesk, in source or compiled form,
+     modified or not, including on an app store. (You may share a link to the
+     official page.)
+   - Publish or distribute a modified version, or reuse the source code in
+     another project.
+   - Use Ferrisdesk for commercial purposes, or deploy it in an organization.
+
+   Nothing here limits the rights that the law or the GitHub Terms of Service
+   give you, such as viewing and forking the repository on GitHub.
+
+3. Other versions
+   This license covers the versions published with it, and the earlier versions
+   published on the official GitHub page. The author may publish other versions,
+   free or paid, under different terms.
+
+4. Third-party components
+   Ferrisdesk uses open-source libraries. They remain under their own licenses,
+   which this license does not change.
+
+5. No warranty
+   Ferrisdesk is provided "as is", without warranty of any kind, express or
+   implied. To the extent permitted by law, the author is not liable for any
+   damage or loss, including loss of data, arising from its use.
+
+To ask for permission, open an issue: https://github.com/Ganonduff/ferrisdesk/issues
+
+--------------------------------------------------------------------------------
+
+Licence de Ferrisdesk
+Copyright (c) 2026 Ganonduff. Tous droits réservés.
+
+1. Ce que tu peux faire, gratuitement
+   - Utiliser Ferrisdesk pour ton usage personnel et non commercial, sur autant
+     de tes ordinateurs que tu veux. Cela comprend les versions téléchargées
+     depuis la page GitHub officielle et les copies que tu compiles toi-même à
+     partir du code source non modifié.
+   - Lire le code source.
+
+2. Ce que tu ne peux pas faire sans l'accord écrit de l'auteur
+   - Vendre, louer, partager ou redistribuer Ferrisdesk, sous forme de code ou
+     de programme, modifié ou non, y compris sur une boutique d'applications.
+     (Tu peux partager un lien vers la page officielle.)
+   - Publier ou distribuer une version modifiée, ou réutiliser le code source
+     dans un autre projet.
+   - Utiliser Ferrisdesk à des fins commerciales, ou le déployer dans une
+     organisation.
+
+   Rien ici ne limite les droits que te donnent la loi ou les conditions
+   d'utilisation de GitHub, comme consulter et dupliquer (« fork ») le dépôt sur
+   GitHub.
+
+3. Autres versions
+   Cette licence couvre les versions publiées avec elle, et les versions
+   précédentes publiées sur la page GitHub officielle. L'auteur peut publier
+   d'autres versions, gratuites ou payantes, sous d'autres conditions.
+
+4. Composants tiers
+   Ferrisdesk utilise des bibliothèques libres. Elles restent sous leurs propres
+   licences, que celle-ci ne modifie pas.
+
+5. Aucune garantie
+   Ferrisdesk est fourni « tel quel », sans garantie d'aucune sorte, expresse ou
+   implicite. Dans les limites permises par la loi, l'auteur n'est pas
+   responsable des dommages ou des pertes, y compris de données, liés à son
+   utilisation.
+
+Pour demander une permission, ouvre un ticket :
+https://github.com/Ganonduff/ferrisdesk/issues

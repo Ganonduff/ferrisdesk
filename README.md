@@ -129,5 +129,6 @@ reads what Windows shows on screen.
 
 ## License
 
-There is no license yet: the source is published so you can read it and follow the project, but **all rights are reserved**.
-Please don't reuse or redistribute the code for now. A license may be added later.
+**Free for personal, non-commercial use. All other rights are reserved.** You can use the versions published here, read the
+source and build it for yourself, but not sell or redistribute Ferrisdesk, or reuse its code, without permission.
+The full terms are in [LICENSE](LICENSE).

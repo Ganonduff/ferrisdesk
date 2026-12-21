@@ -128,5 +128,6 @@ indépendant, **sans lien avec le projet Rust ni la Rust Foundation**. Ferrisdes
 
 ## Licence
 
-Il n'y a pas encore de licence : le code est publié pour qu'on puisse le lire et suivre le projet, mais **tous les droits sont réservés**.
-Merci de ne pas réutiliser ni redistribuer le code pour le moment. Une licence pourra être ajoutée plus tard.
+**Gratuit pour un usage personnel et non commercial. Tous les autres droits sont réservés.** Tu peux utiliser les versions
+publiées ici, lire le code et le compiler pour toi, mais pas vendre ni redistribuer Ferrisdesk, ni réutiliser son code,
+sans permission. Le texte complet est dans [LICENSE](LICENSE).
