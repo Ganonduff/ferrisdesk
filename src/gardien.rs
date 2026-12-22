@@ -9,6 +9,7 @@
 //! Un programme qui plante ne peut rien ranger. Un deuxième Ferrisdesk, sans fenêtre
 //! (`--gardien`), attend donc la fin du premier et remet tout à sa place.
 
+use std::collections::BTreeMap;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -115,7 +116,7 @@ fn sortir(enclos: &Path, bureau: &Path, liste: &Path) -> (usize, usize) {
 
 /// Remet dans leur enclos les fichiers sortis. Ceux que l'utilisateur a déplacés ou supprimés
 /// entre-temps, ou dont l'enclos n'existe plus (`connus`), restent où ils sont.
-fn rentrer(enclos: &Path, liste: &Path, connus: &[String]) -> (usize, usize) {
+pub(crate) fn rentrer(enclos: &Path, liste: &Path, connus: &[String]) -> (usize, usize) {
     let mut reg = lire(liste);
     let (mut faits, mut rates) = (0, 0);
     reg.sorties.retain(|s| {
@@ -138,6 +139,45 @@ fn rentrer(enclos: &Path, liste: &Path, connus: &[String]) -> (usize, usize) {
         ecrire(liste, &reg);
     }
     (faits, rates)
+}
+
+/// Restauration d'une sauvegarde : tout passe par le bureau, `changer` remplace les enclos,
+/// puis chaque fichier est promis à l'enclos où il était (`reprendre` l'y mettra).
+pub fn redistribuer(app: &Path, bureau: &Path, contenu: &BTreeMap<String, Vec<String>>, memes: &[String], changer: impl FnOnce()) -> (usize, usize) {
+    let _v = Verrou::prendre();
+    let liste = app.join("sorties.json");
+    let (_, rates) = sortir(&app.join("Enclos"), bureau, &liste);
+    changer();
+    (attribuer(bureau, &liste, contenu, memes), rates)
+}
+
+/// Choisit l'enclos de chaque fichier du bureau. `contenu` : les noms que chaque enclos avait ;
+/// `memes` : les enclos qui n'ont pas changé, où les fichiers arrivés depuis peuvent rester.
+fn attribuer(bureau: &Path, liste: &Path, contenu: &BTreeMap<String, Vec<String>>, memes: &[String]) -> usize {
+    let pareil = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    let mut reg = lire(liste);
+    let mut sortis = std::mem::take(&mut reg.sorties);
+    let mut voulus: Vec<(&String, &String)> = contenu.iter().flat_map(|(e, noms)| noms.iter().map(move |n| (e, n))).collect();
+    // D'abord ceux qui étaient déjà au bon endroit, puis ceux qui ont changé d'enclos.
+    for meme_enclos in [true, false] {
+        voulus.retain(|(e, n)| {
+            let i = sortis.iter().position(|s| (!meme_enclos || s.enclos == **e) && pareil(&s.nom, n));
+            i.map(|i| reg.sorties.push(Sortie { enclos: e.to_string(), ..sortis.swap_remove(i) })).is_none()
+        });
+    }
+    // Puis ceux qui sont simplement sur le bureau (autre PC, réinstallation).
+    let connus = |p: &PathBuf| sortis.iter().chain(&reg.sorties).any(|s| s.bureau == *p);
+    let mut autres: Vec<PathBuf> = stash::list_dir(bureau).into_iter().filter(|p| !connus(p)).collect();
+    let nom = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    for (e, n) in voulus {
+        if let Some(i) = autres.iter().position(|p| pareil(&nom(p), n)) {
+            let p = autres.swap_remove(i);
+            reg.sorties.push(Sortie { enclos: e.clone(), nom: nom(&p), bureau: p });
+        }
+    }
+    reg.sorties.extend(sortis.into_iter().filter(|s| memes.contains(&s.enclos)));
+    ecrire(liste, &reg);
+    reg.sorties.len()
 }
 
 fn liste() -> PathBuf {

@@ -24,11 +24,19 @@ use crate::enclos;
 use crate::i18n::tr;
 use crate::raccourcis::{self, Action, Touches};
 use crate::render::{Canvas, Text};
+use crate::sauvegarde::{self, Sauvegarde};
 use crate::{stash, Surface};
 
 const WM_REDESSINER: u32 = WM_APP + 40;
 /// Remettre les réglages par défaut, après confirmation.
 const WM_REMETTRE: u32 = WM_APP + 41;
+/// Sauvegarde des réglages (wparam : `SAUVER`, `RESTAURER` ou `REVENIR`).
+const WM_SAUVEGARDE: u32 = WM_APP + 42;
+/// Choisir un dossier à garder dans le dock.
+const WM_DOSSIER_DOCK: u32 = WM_APP + 43;
+const SAUVER: usize = 0;
+const RESTAURER: usize = 1;
+const REVENIR: usize = 2;
 
 /// Les onglets, et leur ordre : le bureau d'abord, puis les bords de l'écran.
 pub mod onglet {
@@ -181,6 +189,8 @@ enum Act {
     Autostart(bool),
     OpenStash,
     Reset,
+    /// Enregistrer ou restaurer une sauvegarde (voir `WM_SAUVEGARDE`).
+    Sauvegarde(usize),
     /// Commande d'enclos, exécutée par la fenêtre principale.
     Enclos(usize),
     /// Nouveau widget (0 horloge, 1 calendrier, 2 mémo), créé par la fenêtre principale.
@@ -194,6 +204,8 @@ enum Act {
     MajInstaller,
     MajPage,
     PageCapteurs,
+    /// Choisir un dossier à garder dans le dock.
+    DossierDock,
     /// Choisir les touches de cette action : on attend qu'elles soient enfoncées.
     Raccourci(Action),
     RaccourcisOrigine,
@@ -227,6 +239,12 @@ struct Ui {
     /// L'action dont on choisit les touches, et ce qu'il y a à en dire (touches déjà
     /// enfoncées, ou combinaison refusée).
     capture: Option<(Action, Saisie)>,
+    /// Date de l'état d'avant la dernière restauration, s'il est encore là.
+    retour: Option<String>,
+    /// Ce que vient de faire la sauvegarde, affiché sous ses boutons.
+    avis: Option<String>,
+    /// Amener cet avis à l'écran.
+    viser_avis: bool,
 }
 
 #[derive(Default)]
@@ -274,6 +292,13 @@ pub fn open_tab(tab: usize) {
             let _ = InvalidateRect(h, None, false);
         }
     }
+}
+
+/// Une sauvegarde vient d'être restaurée : on le dit là où on l'a demandé.
+pub fn ouvrir_restaure() {
+    open();
+    with_ui(|u| (u.avis, u.viser_avis) = (Some(tr("C'est fait : la sauvegarde est restaurée.", "Done: the backup is restored.").into()), true));
+    open_tab(onglet::GENERAL);
 }
 
 /// Premier lancement : la même fenêtre, avec les choix essentiels. Ils s'appliquent tout de
@@ -347,6 +372,9 @@ pub fn open() {
             saisie: None,
             viser_ville: false,
             capture: None,
+            retour: sauvegarde::avant().map(|s| s.date()),
+            avis: None,
+            viser_avis: false,
         };
         UI.with(|u| *u.borrow_mut() = Some(ui));
         fit_to_dpi(hwnd, GetDpiForWindow(hwnd), None);
@@ -527,6 +555,33 @@ impl Ui {
             c.impr_ecran,
             |c| c.impr_ecran = !c.impr_ecran,
         );
+        self.section(p, x, y, tr("Sauvegarde", "Backup"));
+        self.note(
+            p, x, y, w,
+            tr(
+                "Tes réglages, tes enclos, tes widgets et ton dock dans un seul fichier, pour les retrouver après une réinstallation ou sur un autre PC. Tes fichiers n'y sont pas : copie-les à part.",
+                "Your settings, pens, widgets and dock in a single file, to get them back after a reinstall or on another PC. Your files are not in it: copy them separately.",
+            ),
+        );
+        self.button_row(
+            p, x, y,
+            vec![
+                (tr("Enregistrer une sauvegarde…", "Save a backup…"), Act::Sauvegarde(SAUVER)),
+                (tr("Restaurer une sauvegarde…", "Restore a backup…"), Act::Sauvegarde(RESTAURER)),
+            ],
+        );
+        if let Some(d) = self.retour.clone() {
+            self.button(p, x, y, &format!("{} {d}…", tr("Revenir à l'état du", "Go back to")), Act::Sauvegarde(REVENIR));
+        }
+        if let Some(t) = self.avis.clone() {
+            if std::mem::take(&mut self.viser_avis) {
+                self.scroll = (self.scroll + *y - self.canvas.h as f32 + 60.0 * self.scale).max(0.0);
+                unsafe {
+                    let _ = PostMessageW(self.hwnd, WM_REDESSINER, WPARAM(0), LPARAM(0));
+                }
+            }
+            self.note(&Pal { sub: p.text, ..*p }, x, y, w, &t);
+        }
         self.section(p, x, y, tr("Réinitialiser", "Reset"));
         self.note(p, x, y, w, tr("Tes enclos, tes widgets, tes fichiers et tes applis gardées ne changent pas.", "Your pens, widgets, files and kept apps do not change."));
         self.button(p, x, y, tr("Remettre les réglages par défaut…", "Reset all settings…"), Act::Reset);
@@ -808,7 +863,7 @@ impl Ui {
         self.option(p, x, y, w, tr("Sur chaque écran", "On every screen"), tr("Sinon, seulement sur l'écran principal.", "Otherwise, only on the main screen."), c.dock_tous_ecrans, |c| c.dock_tous_ecrans = !c.dock_tous_ecrans);
         if c.dock_tous_ecrans {
             self.option(p, x, y, w, tr("Fenêtres de son écran seulement", "Its own screen's windows only"), tr("Chaque dock montre ce qui est ouvert sur son écran.", "Each dock shows what is open on its screen."), c.dock_fenetres_ecran, |c| c.dock_fenetres_ecran = !c.dock_fenetres_ecran);
-            self.option(p, x, y, w, tr("Applis gardées propres à chaque écran", "Kept apps separate for each screen"), tr("Garder ou retirer une appli ne change que ce dock.", "Keeping or removing an app only changes that dock."), c.dock_par_ecran, |c| c.dock_par_ecran = !c.dock_par_ecran);
+            self.option(p, x, y, w, tr("Applis et dossiers propres à chaque écran", "Kept apps and folders separate for each screen"), tr("Garder ou retirer une appli ou un dossier ne change que ce dock.", "Keeping or removing an app or a folder only changes that dock."), c.dock_par_ecran, |c| c.dock_par_ecran = !c.dock_par_ecran);
         }
 
         self.section(p, x, y, tr("Apparence", "Appearance"));
@@ -831,9 +886,14 @@ impl Ui {
         self.option(p, x, y, w, tr("Heure", "Clock"), tr("Si le dock remplace la barre des tâches. Sinon, elle est dans l'îlot.", "If the dock replaces the taskbar. Otherwise, it is in the island."), c.dock_heure, |c| c.dock_heure = !c.dock_heure);
         self.button(p, x, y, tr("Performances du PC…", "PC performance…"), Act::Tab(onglet::PERF));
 
+        self.section(p, x, y, tr("Dossiers", "Folders"));
+        self.option(p, x, y, w, tr("Montrer le contenu au clic", "Show the contents on click"), tr("Au-dessus du dock. Sinon, le dossier s'ouvre dans l'Explorateur.", "Above the dock. Otherwise, the folder opens in File Explorer."), c.dock_pile, |c| c.dock_pile = !c.dock_pile);
+        self.option(p, x, y, w, tr("Téléchargements", "Downloads"), tr("Ce dossier est dans le dock, à gauche de la Corbeille.", "This folder is in the dock, left of the Recycle Bin."), c.dock_telechargements, |c| c.dock_telechargements = !c.dock_telechargements);
+        self.button(p, x, y, tr("Ajouter un dossier…", "Add a folder…"), Act::DossierDock);
+
         self.section(p, x, y, tr("Quand le cacher", "When to hide it"));
         self.masquer(p, x, y, w, c.dock_auto, c.dock_auto_max, tr("Le dock revient quand la souris touche le bas de l'écran.", "The dock comes back when the mouse touches the bottom of the screen."), |c| c.dock_auto = !c.dock_auto, |c| c.dock_auto_max = !c.dock_auto_max);
-        self.note(p, x, y, w, tr("Pour garder une appli : clic droit sur son icône → Garder dans le dock, ou dépose son raccourci sur le dock.", "To keep an app: right-click its icon → Keep in dock, or drop its shortcut on the dock."));
+        self.note(p, x, y, w, tr("Pour garder une appli : clic droit sur son icône → Garder dans le dock, ou dépose son raccourci sur le dock. Un dossier peut aussi y être déposé.", "To keep an app: right-click its icon → Keep in dock, or drop its shortcut on the dock. You can also drop a folder there."));
     }
 
     fn onglet_perf(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
@@ -1179,6 +1239,14 @@ impl Ui {
         let tw = self.text.measure(t, 14.0 * s);
         self.text.draw(&mut self.canvas, r.0 + (r.2 - tw) / 2.0, r.1 + 10.0 * s, t, 14.0 * s, [255, 255, 255], 1.0, &all);
         self.hits.push(Hit { r, act: Act::AccueilFini });
+        // Après une réinstallation : tout retrouver d'un coup.
+        let t = tr("J'ai une sauvegarde…", "I have a backup…");
+        let tw = self.text.measure(t, 13.0 * s);
+        let r = (r.0 - tw - 46.0 * s, r.1, tw + 34.0 * s, r.3);
+        let hot = self.hot(r);
+        self.card(p, r, hot);
+        self.text.draw(&mut self.canvas, r.0 + 17.0 * s, r.1 + 11.0 * s, t, 13.0 * s, p.text, 1.0, &all);
+        self.hits.push(Hit { r, act: Act::Sauvegarde(RESTAURER) });
         self.label(x, *y + 5.0 * s, tr("Les réglages : clic droit sur l'icône de Ferrisdesk,", "Settings: right-click the Ferrisdesk icon,"), 12.0, p.sub);
         self.label(x, *y + 21.0 * s, tr("près de l'horloge de Windows.", "near the Windows clock."), 12.0, p.sub);
         *y += 44.0 * s;
@@ -1455,6 +1523,7 @@ impl Ui {
                 self.tab = *t;
                 self.scroll = 0.0;
                 self.saisie = None;
+                self.avis = None;
                 false
             }
             Act::Set(f) => {
@@ -1498,6 +1567,18 @@ impl Ui {
                 // Hors de cet emprunt : la question ouvre une fenêtre.
                 unsafe {
                     let _ = PostMessageW(self.hwnd, WM_REMETTRE, WPARAM(0), LPARAM(0));
+                }
+                false
+            }
+            Act::Sauvegarde(quoi) => {
+                unsafe {
+                    let _ = PostMessageW(self.hwnd, WM_SAUVEGARDE, WPARAM(*quoi), LPARAM(0));
+                }
+                false
+            }
+            Act::DossierDock => {
+                unsafe {
+                    let _ = PostMessageW(self.hwnd, WM_DOSSIER_DOCK, WPARAM(0), LPARAM(0));
                 }
                 false
             }
@@ -1566,6 +1647,61 @@ fn changed(hwnd: HWND) {
     }
 }
 
+/// Les boutons de la sauvegarde. Hors de tout emprunt : ils ouvrent des fenêtres.
+fn sauvegarde_demandee(hwnd: HWND, quoi: usize) {
+    let dire = |t: &str| unsafe {
+        let m = wide(t);
+        MessageBoxW(hwnd, PCWSTR(m.as_ptr()), w!("Ferrisdesk"), MB_OK | MB_ICONWARNING);
+    };
+    let sorte = tr("Sauvegarde de Ferrisdesk", "Ferrisdesk backup");
+    if quoi == SAUVER {
+        let titre = tr("Enregistrer la sauvegarde", "Save the backup");
+        let Some(f) = stash::pick_save(hwnd, titre, sorte, "json", &sauvegarde::nom_propose()) else { return };
+        if !Sauvegarde::creer().enregistrer(&f) {
+            return dire(tr("La sauvegarde n'a pas pu être enregistrée à cet endroit.", "The backup could not be saved there."));
+        }
+        let nom = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let t = format!(
+            "{} {nom}. {}",
+            tr("Sauvegarde enregistrée :", "Backup saved:"),
+            tr("Garde-la pour toi : elle contient aussi ta ville, le lien de ton agenda et le texte de tes mémos.", "Keep it to yourself: it also holds your city, your calendar link and the text of your memos."),
+        );
+        with_ui(|u| (u.avis, u.viser_avis) = (Some(t), true));
+        return refresh();
+    }
+    let s = if quoi == REVENIR {
+        sauvegarde::avant().ok_or_else(|| tr("L'état d'avant n'est plus là.", "The previous state is gone.").to_string())
+    } else {
+        let Some(f) = stash::pick_file(hwnd, tr("Restaurer une sauvegarde", "Restore a backup"), sorte, "*.json") else { return };
+        Sauvegarde::lire(&f)
+    };
+    let s = match s {
+        Ok(s) => s,
+        Err(e) => return dire(&e),
+    };
+    let q = format!(
+        "{} {} ?\n\n{}{}.\n\n{}\n\n{}",
+        if quoi == REVENIR { tr("Revenir à l'état du", "Go back to the state of") } else { tr("Restaurer la sauvegarde du", "Restore the backup of") },
+        s.date(),
+        tr("Contenu : tes réglages, ", "Contents: your settings, "),
+        s.resume(),
+        tr(
+            "Ils remplacent ceux que tu as maintenant. Tes fichiers restent : ceux qui n'ont plus d'enclos reviennent sur le bureau.",
+            "They replace the ones you have now. Your files stay: those left without a pen go back to the desktop.",
+        ),
+        tr("Ferrisdesk redémarre. Tu pourras revenir en arrière au même endroit.", "Ferrisdesk restarts. You can undo this from the same place."),
+    );
+    let q = wide(&q);
+    unsafe {
+        if MessageBoxW(hwnd, PCWSTR(q.as_ptr()), w!("Ferrisdesk"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+            return;
+        }
+    }
+    if let Err(e) = sauvegarde::restaurer(&s, HWND(MAIN.load(Ordering::Relaxed) as *mut c_void)) {
+        dire(&e);
+    }
+}
+
 fn mouse(lp: LPARAM) -> (f32, f32) {
     ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
 }
@@ -1588,6 +1724,14 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     changed(hwnd);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
+                LRESULT(0)
+            }
+            WM_DOSSIER_DOCK => {
+                crate::dock::ajouter_dossier(hwnd);
+                LRESULT(0)
+            }
+            WM_SAUVEGARDE => {
+                sauvegarde_demandee(hwnd, wp.0);
                 LRESULT(0)
             }
             // Choix d'un raccourci : toutes les touches vont à lui, même Alt + F4.
@@ -1738,6 +1882,9 @@ mod tests {
             saisie: None,
             viser_ville: false,
             capture: None,
+            retour: None,
+            avis: None,
+            viser_avis: false,
         }
     }
 
@@ -1750,6 +1897,9 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1500));
         for tab in onglet::ORDRE.into_iter().chain([ACCUEIL]) {
             let mut u = essai(tab);
+            if tab == onglet::GENERAL {
+                (u.retour, u.avis) = (Some("22/12/2026 à 12:10".into()), Some(tr("C'est fait : la sauvegarde est restaurée.", "Done: the backup is restored.").into()));
+            }
             let pal = palette();
             let [r, g, b] = pal.solid;
             u.canvas.px.fill(0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32);
@@ -1762,6 +1912,95 @@ mod tests {
             u.draw_content(&pal);
             crate::render::enregistrer(&u.canvas, &format!("reglages{tab}"));
         }
+    }
+
+    /// Les vraies boîtes de Windows, ouvertes sur un bureau invisible : enregistrer une
+    /// sauvegarde, puis demander à la restaurer et répondre « Non ». (Dossier d'essai.)
+    /// `cargo test --release sauvegarde_reelle -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn sauvegarde_reelle() {
+        use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateDesktopW(nom: PCWSTR, a: *const c_void, b: *const c_void, c: u32, acces: u32, d: *const c_void) -> isize;
+            fn SetThreadDesktop(h: isize) -> i32;
+        }
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        config::update(|c| *c = Config::default());
+        let cible = stash::app_dir().join("essai sauvegarde.json");
+        let _ = std::fs::remove_file(&cible);
+        let bureau = unsafe { CreateDesktopW(w!("FerrisdeskEssai"), std::ptr::null(), std::ptr::null(), 0, 0x1000_0000, std::ptr::null()) };
+        assert!(bureau != 0);
+        let chemin = cible.display().to_string();
+        let fenetres = std::thread::spawn(move || unsafe {
+            assert!(SetThreadDesktop(bureau) != 0);
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            UI.with(|u| *u.borrow_mut() = Some(essai(onglet::GENERAL)));
+            sauvegarde_demandee(HWND::default(), SAUVER);
+            let avis = with_ui(|u| u.avis.clone()).flatten();
+            sauvegarde_demandee(HWND::default(), RESTAURER);
+            (avis, GetCurrentThreadId())
+        });
+        let main = std::thread::spawn(move || unsafe {
+            assert!(SetThreadDesktop(bureau) != 0);
+            let texte = |h: HWND| {
+                let mut b = [0u16; 1024];
+                let n = SendMessageW(h, WM_GETTEXT, WPARAM(b.len()), LPARAM(b.as_mut_ptr() as isize)).0 as usize;
+                String::from_utf16_lossy(&b[..n])
+            };
+            unsafe extern "system" fn chaque(h: HWND, lp: LPARAM) -> BOOL {
+                (*(lp.0 as *mut Vec<HWND>)).push(h);
+                TRUE
+            }
+            let enfants = |h: HWND, classe: &str| {
+                let mut v: Vec<HWND> = Vec::new();
+                let _ = EnumChildWindows(h, Some(chaque), LPARAM(&mut v as *mut _ as isize));
+                v.retain(|h| {
+                    let mut b = [0u16; 64];
+                    let n = GetClassNameW(*h, &mut b) as usize;
+                    String::from_utf16_lossy(&b[..n]) == classe
+                });
+                v
+            };
+            // La prochaine boîte, une fois prête.
+            let boite = |classe: &str| {
+                for _ in 0..200 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let h = FindWindowW(w!("#32770"), PCWSTR::null()).unwrap_or_default();
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(h, Some(&mut pid));
+                    if pid == GetCurrentProcessId() && IsWindowVisible(h).as_bool() && !enfants(h, classe).is_empty() {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        return h;
+                    }
+                }
+                panic!("aucune boîte");
+            };
+            let mut vu = Vec::new();
+            for _ in 0..2 {
+                let h = boite("Edit");
+                let champ = enfants(h, "Edit")[0];
+                vu.push(format!("{} | {}", texte(h), texte(champ)));
+                let t = wide(&chemin);
+                SendMessageW(champ, WM_SETTEXT, WPARAM(0), LPARAM(t.as_ptr() as isize));
+                let _ = PostMessageW(h, WM_COMMAND, WPARAM(1), LPARAM(0));
+                while IsWindow(h).as_bool() {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            let h = boite("Static");
+            vu.push(enfants(h, "Static").into_iter().map(texte).collect::<String>());
+            let _ = PostMessageW(h, WM_COMMAND, WPARAM(7), LPARAM(0));
+            vu
+        });
+        let vu = main.join().unwrap();
+        let (avis, _) = fenetres.join().unwrap();
+        println!("{}\n{avis:?}", vu.join("\n---\n"));
+        assert!(vu[0].contains(&sauvegarde::nom_propose()[..20]) && vu[2].contains("0 enclos") | vu[2].contains("0 pens"));
+        assert!(avis.unwrap().contains("essai sauvegarde.json") && Sauvegarde::lire(&cible).is_ok());
+        // Répondu « Non » : rien n'attend le prochain démarrage.
+        assert!(sauvegarde::avant().is_none() && !stash::app_dir().join("restauration.json").exists());
     }
 
     /// Choisir un raccourci au clavier (l'état des touches n'est changé que pour ce test) :

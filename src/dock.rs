@@ -1,8 +1,10 @@
 //! Le dock : une rangée d'icônes en bas de l'écran, comme sur macOS, qui peut
 //! remplacer la barre des tâches de Windows.
 //!
-//! - Démarrer, les applis gardées, les Téléchargements et la Corbeille, puis les applis
-//!   seulement ouvertes (un point dessous) ;
+//! - Démarrer, les applis gardées, les dossiers gardés, les Téléchargements et la Corbeille,
+//!   puis les applis seulement ouvertes (un point dessous) ;
+//! - un clic sur un dossier montre son contenu au-dessus (pile.rs) ; un fichier lâché sur
+//!   un dossier y est rangé ;
 //! - les fenêtres réduites, à droite (comme sur macOS) ;
 //! - la zone de notification (réseau, volume, heure, icônes
 //!   cachées) et un coin « afficher le bureau » quand le dock remplace la barre ;
@@ -22,7 +24,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -32,6 +34,7 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_LINK, DROPEFFECT_MOVE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -42,6 +45,7 @@ use crate::config;
 use crate::i18n::tr;
 use crate::render::{Canvas, Image, Text};
 use crate::panneau::{self, Genre};
+use crate::pile;
 use crate::pastilles::{self, Pastille};
 use crate::enclos::{show_menu_bas_en, Entry};
 
@@ -120,6 +124,8 @@ enum Kind {
     Trash,
     /// Raccourci vers le dossier Téléchargements (à gauche de la Corbeille).
     Downloads,
+    /// Dossier gardé. `commun` : il a l'icône jaune de tout le monde, on y écrit son initiale.
+    Dossier { key: String, path: PathBuf, commun: bool },
     /// Performances du PC : rang dans `Dock::tuiles`, et largeur.
     Perf(usize, f32),
     /// Zone de notification (quand le dock remplace la barre des tâches).
@@ -142,9 +148,19 @@ impl Kind {
         }
     }
 
+    /// La rangée où cette icône peut être déplacée à la souris.
+    fn rangee(&self) -> Option<u8> {
+        match self {
+            Kind::App { pinned: true, .. } => Some(0),
+            Kind::Dossier { .. } => Some(1),
+            Kind::App { .. } => Some(2),
+            _ => None,
+        }
+    }
+
     /// Les icônes d'applis grossissent sous la souris ; pas la zone de notification.
     fn magnifies(&self) -> bool {
-        matches!(self, Kind::Start | Kind::App { .. } | Kind::Minimized(_) | Kind::Trash | Kind::Downloads)
+        matches!(self, Kind::Start | Kind::App { .. } | Kind::Minimized(_) | Kind::Trash | Kind::Downloads | Kind::Dossier { .. })
     }
 }
 
@@ -171,6 +187,16 @@ struct Glisse {
     x: f32,
     /// Écart entre la souris et le bord gauche de l'icône au moment de la saisir.
     dx: f32,
+}
+
+/// Des fichiers sont glissés au-dessus du dock.
+#[derive(Clone, Copy, PartialEq)]
+enum Depot {
+    Non,
+    /// Lâchés là, ils seront gardés dans le dock.
+    Garder,
+    /// Au milieu d'un dossier : ils y seront rangés.
+    Dossier(usize),
 }
 
 struct Dock {
@@ -219,6 +245,9 @@ struct Dock {
     /// Bouton enfoncé sur une appli (indice, x) : devient un glissement après quelques pixels.
     appui: Option<(usize, f32)>,
     glisse: Option<Glisse>,
+    depot: Depot,
+    /// Dossiers gardés : nom, icône, et si c'est l'icône commune.
+    dossiers: HashMap<String, (String, Option<Arc<Image>>, bool)>,
 }
 
 thread_local! {
@@ -297,6 +326,64 @@ fn changer_epingles(ecran: &str, f: impl FnOnce(&mut Vec<String>)) {
             f(&mut c.dock_apps);
         }
     });
+}
+
+/// Un dossier gardé finit par « \ » dans les réglages : on le reconnaît sans toucher au
+/// disque, qui peut être un serveur qui ne répond pas.
+fn est_dossier(p: &str) -> bool {
+    p.ends_with('\\')
+}
+
+/// Le chemin d'un dossier gardé, sans la barre de la fin (sauf « D:\ »).
+fn chemin_dossier(p: &str) -> PathBuf {
+    PathBuf::from(if p.len() > 3 { p.trim_end_matches('\\') } else { p })
+}
+
+/// Ce chemin, comme on l'écrit dans les réglages.
+fn epingle(p: &Path) -> String {
+    let t = p.display().to_string();
+    if !est_dossier(&t) && p.is_dir() { format!("{t}\\") } else { t }
+}
+
+/// Garde ces applis, fichiers ou dossiers dans le dock de cet écran.
+fn garder(ecran: &str, chemins: &[PathBuf]) {
+    let neufs: Vec<String> = chemins.iter().map(|p| epingle(p)).collect();
+    changer_epingles(ecran, |v| {
+        for p in neufs {
+            if !v.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                v.push(p);
+            }
+        }
+    });
+}
+
+/// Jusqu'à la 0.2.8, un dossier déposé sur le dock était gardé comme une appli.
+fn reconnaitre_dossiers() {
+    let c = config::get();
+    let ancien = |p: &String| !est_dossier(p) && !["lnk", "exe", "url"].iter().any(|e| Path::new(p).extension().is_some_and(|x| x.eq_ignore_ascii_case(e))) && Path::new(p).is_dir();
+    let trouves: Vec<String> = c.dock_apps.iter().chain(c.dock_apps_ecran.values().flatten()).filter(|p| ancien(p)).cloned().collect();
+    if !trouves.is_empty() {
+        config::update(|c| {
+            for p in c.dock_apps.iter_mut().chain(c.dock_apps_ecran.values_mut().flatten()).filter(|p| trouves.contains(p)) {
+                p.push('\\');
+            }
+        });
+    }
+}
+
+/// Choisir un dossier à garder dans le dock de cet écran.
+fn choisir_dossier(hwnd: HWND, ecran: &str) {
+    if let Some(p) = stash::pick_folder(hwnd, tr("Dossier à garder dans le dock", "Folder to keep in the dock")) {
+        garder(ecran, &[p]);
+        recomposer();
+    }
+}
+
+/// Depuis les réglages : le dock de l'écran où est leur fenêtre.
+pub fn ajouter_dossier(hwnd: HWND) {
+    let ici = ecrans::de_fenetre(hwnd);
+    let ecran = ecrans::tous().into_iter().find(|e| e.hmon == ici).map(|e| e.cle).unwrap_or_default();
+    choisir_dossier(hwnd, &ecran);
 }
 
 /// L'heure et la zone de notification : dans le dock, sauf si l'îlot s'en charge.
@@ -384,6 +471,8 @@ fn replacing() -> bool {
 // Démarrage
 
 pub fn config_changed() {
+    static DOSSIERS: std::sync::Once = std::sync::Once::new();
+    DOSSIERS.call_once(reconnaitre_dossiers);
     let cfg = config::get();
     let voulus = if cfg.dock { ecrans::choisis(cfg.dock_tous_ecrans) } else { Vec::new() };
     let presents: Vec<(HWND, String)> = D.with(|s| s.borrow().iter().map(|d| (d.hwnd, d.ecran.clone())).collect());
@@ -529,7 +618,7 @@ fn create(ecran: &str) {
         let Ok(hwnd) = CreateWindowExW(ex, w!("FerrisdeskDock"), w!("Ferrisdesk Dock"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None) else {
             return;
         };
-        crate::glisser::accepter(hwnd, windows::Win32::System::Ole::DROPEFFECT_LINK, None);
+        crate::glisser::accepter(hwnd, DROPEFFECT_LINK, Some(survol_depot));
         let d = Dock::nouveau(hwnd, ecran);
         D.with(|s| s.borrow_mut().push(d));
         let _p = pour(hwnd);
@@ -722,6 +811,8 @@ impl Dock {
             ordre: Vec::new(),
             appui: None,
             glisse: None,
+            depot: Depot::Non,
+            dossiers: HashMap::new(),
             menu: false,
             maximisee: false,
             tuiles: Vec::new(),
@@ -792,7 +883,21 @@ impl Dock {
         let mut used = vec![false; running.len()];
         // Applis gardées : (chemin, identité du programme visé).
         let mut pins: Vec<(String, String)> = Vec::new();
+        let mut dossiers: Vec<Item> = Vec::new();
         for p in &epingles(&self.ecran) {
+            if est_dossier(p) {
+                let (key, path) = (p.to_lowercase(), chemin_dossier(p));
+                let (nom, icone, commun) = self
+                    .dossiers
+                    .entry(key.clone())
+                    .or_insert_with(|| {
+                        let (i, commun) = stash::icone_dossier(&path);
+                        (stash::nom_dossier(&path), i.map(Arc::new), commun)
+                    })
+                    .clone();
+                dossiers.push(Item::new(Kind::Dossier { key, path, commun }, nom, icone));
+                continue;
+            }
             let mut p = p.clone();
             // L'appli a changé de dossier en se mettant à jour : on corrige l'épingle.
             if !std::path::Path::new(&p).exists() {
@@ -850,12 +955,13 @@ impl Dock {
         }
         self.ordre.retain(|k| groups.iter().any(|g| g.0 == *k));
         groups.sort_by_key(|g| self.ordre.iter().position(|k| *k == g.0).unwrap_or(usize::MAX));
-        // Téléchargements et Corbeille : des repères fixes entre les applis gardées et
+        // Les dossiers et la Corbeille : des repères fixes entre les applis gardées et
         // celles qui ne sont qu'ouvertes.
+        items.extend(dossiers);
         // La vraie icône de la Corbeille de Windows, vide ou pleine (elle change quand on la remplit).
         let pleine = pastilles::corbeille_pleine();
         let icone_corbeille = self.icon_cache.entry(if pleine { "corbeille:pleine" } else { "corbeille:vide" }.to_string()).or_insert_with(|| corbeille::icone(pleine).map(Arc::new)).clone();
-        if let Some(dossier) = stash::telechargements_dir() {
+        if let Some(dossier) = stash::telechargements_dir().filter(|_| cfg.dock_telechargements) {
             let icone = self.icon_cache.entry("dossier:telechargements".to_string()).or_insert_with(|| stash::load_item(dossier).icon.map(Arc::new)).clone();
             items.push(Item::new(Kind::Downloads, tr("Téléchargements", "Downloads"), icone));
         }
@@ -1118,7 +1224,7 @@ impl Dock {
             // Séparateurs entre les sections (gardées | corbeille | ouvertes | réduites | mesures | notification).
             let section = match it.kind {
                 Kind::Start | Kind::App { pinned: true, .. } => 0,
-                Kind::Trash | Kind::Downloads => 1,
+                Kind::Trash | Kind::Downloads | Kind::Dossier { .. } => 1,
                 Kind::App { .. } => 2,
                 Kind::Minimized(_) => 3,
                 Kind::Perf(..) => 4,
@@ -1132,8 +1238,13 @@ impl Dock {
                 self.canvas.fill_round_rect(x - 3.0 * s, bg_y + pad * 0.6, sz + 6.0 * s, bg_h - pad * 1.2, 8.0 * s, lk.fg, 0.12);
             }
             let dragged = self.glisse.as_ref().is_some_and(|g| g.idx == i);
+            if self.depot == Depot::Dossier(i) {
+                // Les fichiers glissés iront dans ce dossier.
+                let m = 4.0 * s;
+                self.canvas.fill_round_rect(x - m, y - m, sz + 2.0 * m, sz + 2.0 * m, sz * 0.2, accent, 0.75);
+            }
             match &it.kind {
-                Kind::App { .. } if dragged => {
+                Kind::App { .. } | Kind::Dossier { .. } if dragged => {
                     // Place laissée libre : l'icône suit la souris (dessinée plus bas, par-dessus).
                     self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, lk.fg, 0.10);
                 }
@@ -1154,6 +1265,7 @@ impl Dock {
                         self.glyph('\u{E896}', x + sz / 2.0, y + sz / 2.0, sz * 0.46, white, 1.0);
                     }
                 }
+                Kind::Dossier { .. } => self.app_icon(it, x, y, sz),
                 Kind::Trash if it.icon.is_some() => self.app_icon(it, x, y, sz),
                 Kind::Trash => {
                     self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, if clair { pastille } else { [58, 58, 66] }, 0.9);
@@ -1219,6 +1331,11 @@ impl Dock {
             if hover_i == Some(i) && self.hover_t > 0.5 && !it.name.is_empty() && !apercu_ouvert && self.glisse.is_none() {
                 let fs = 12.0 * s;
                 let name = if it.name.chars().count() > 60 { format!("{}…", it.name.chars().take(60).collect::<String>()) } else { it.name.clone() };
+                let name = match self.depot {
+                    Depot::Non => name,
+                    Depot::Garder => tr("Garder dans le dock", "Keep in dock").to_string(),
+                    Depot::Dossier(_) => format!("{} {name}", tr("Ranger dans", "Move to")),
+                };
                 let tw = self.text.measure(&name, fs);
                 let lx = (x + sz / 2.0 - tw / 2.0 - 9.0 * s).clamp(4.0, (cw - tw - 22.0 * s).max(4.0));
                 let ly = y.min(bg_y) - 30.0 * s;
@@ -1257,16 +1374,16 @@ impl Dock {
         }
         let Some(mut g) = self.glisse.clone() else { return false };
         g.x = x;
-        let gardee = matches!(self.items.get(g.idx).map(|it| &it.kind), Some(Kind::App { pinned: true, .. }));
+        let rangee = self.items.get(g.idx).and_then(|it| it.kind.rangee());
         let largeur = self.rects.get(g.idx).map(|r| r.2).unwrap_or(0.0);
         let centre = x - g.dx + largeur / 2.0;
         // L'icône voisine dont le centre est le plus proche de l'icône déplacée, dans la même rangée.
         let mut cible = g.idx;
         let mut dist = f32::MAX;
         for (j, it) in self.items.iter().enumerate() {
-            if let (Kind::App { pinned, .. }, Some(r)) = (&it.kind, self.rects.get(j)) {
+            if let (true, Some(r)) = (it.kind.rangee() == rangee, self.rects.get(j)) {
                 let d = (r.0 + r.2 / 2.0 - centre).abs();
-                if *pinned == gardee && d < dist {
+                if d < dist {
                     dist = d;
                     cible = j;
                 }
@@ -1283,7 +1400,7 @@ impl Dock {
     }
 
     /// Le bouton est relâché. Si une icône était déplacée : mémorise le nouvel ordre
-    /// (écran, clés des applis gardées dans l'ordre) ; l'ordre des applis ouvertes
+    /// (écran, clés des applis et dossiers gardés dans l'ordre) ; l'ordre des applis ouvertes
     /// reste en mémoire pour la session.
     fn relacher(&mut self) -> Option<(String, Vec<String>)> {
         self.appui = None;
@@ -1291,12 +1408,10 @@ impl Dock {
         let mut gardees = Vec::new();
         let mut ouvertes = Vec::new();
         for it in &self.items {
-            if let Kind::App { key, pinned, .. } = &it.kind {
-                if *pinned {
-                    gardees.push(key.clone());
-                } else {
-                    ouvertes.push(key.clone());
-                }
+            match &it.kind {
+                Kind::App { key, pinned: false, .. } => ouvertes.push(key.clone()),
+                Kind::App { key, .. } | Kind::Dossier { key, .. } => gardees.push(key.clone()),
+                _ => {}
             }
         }
         self.ordre = ouvertes;
@@ -1345,7 +1460,15 @@ impl Dock {
     fn app_icon(&mut self, it: &Item, x: f32, y: f32, sz: f32) {
         let all = |_: i32, _: i32| true;
         match &it.icon {
-            Some(img) => self.canvas.draw_image(img, x as i32, y as i32, sz as i32, 1.0, &all),
+            Some(img) => {
+                self.canvas.draw_image(img, x as i32, y as i32, sz as i32, 1.0, &all);
+                if let (Kind::Dossier { commun: true, .. }, Some(c)) = (&it.kind, it.name.chars().find(|c| c.is_alphanumeric())) {
+                    // Deux dossiers jaunes se ressemblent : l'initiale les distingue.
+                    let (l, fs) = (c.to_uppercase().to_string(), sz * 0.36);
+                    let lw = self.text.measure(&l, fs);
+                    self.text.draw(&mut self.canvas, x + (sz - lw) / 2.0, y + sz * 0.33, &l, fs, [122, 82, 8], 0.85, &all);
+                }
+            }
             None => {
                 self.canvas.fill_round_rect(x, y, sz, sz, sz * 0.24, [70, 70, 80], 0.9);
                 let l = it.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
@@ -1406,6 +1529,24 @@ impl Dock {
         }
     }
 
+    /// Le dossier d'une icône du dock.
+    fn dossier_de(&self, i: usize) -> Option<PathBuf> {
+        match &self.items.get(i)?.kind {
+            Kind::Dossier { path, .. } => Some(path.clone()),
+            Kind::Downloads => stash::telechargements_dir(),
+            _ => None,
+        }
+    }
+
+    /// Le dossier où irait un fichier lâché ici : il faut viser le milieu de son icône, les
+    /// bords servent à poser quelque chose à côté.
+    fn dossier_vise(&self, x: f32, y: f32) -> Option<usize> {
+        let i = self.item_at(x, y)?;
+        let r = self.rects.get(i)?;
+        let dedans = x >= r.0 + r.2 * 0.12 && x < r.0 + r.2 * 0.88;
+        (dedans && matches!(self.items[i].kind, Kind::Dossier { .. } | Kind::Downloads)).then_some(i)
+    }
+
     fn item_at(&self, x: f32, y: f32) -> Option<usize> {
         self.rects.iter().position(|r| x >= r.0 - 4.0 && x < r.0 + r.2 + 4.0 && y >= r.1 - 6.0 && y < r.1 + r.3 + 14.0)
     }
@@ -1442,6 +1583,31 @@ pub(crate) fn activate(h: HWND) {
     }
 }
 
+/// Le nom d'un dossier dans les réglages (pour son tri).
+fn cle_dossier(k: &Kind) -> String {
+    match k {
+        Kind::Dossier { path, .. } if !est_dossier(&path.to_string_lossy()) => format!("{}\\", path.display()),
+        Kind::Dossier { path, .. } => path.display().to_string(),
+        _ => pile::TELECHARGEMENTS.to_string(),
+    }
+}
+
+/// Des fichiers passent au-dessus du dock : il se montre, et indique ce qu'il en ferait.
+fn survol_depot(hwnd: HWND, p: Option<(i32, i32)>) -> Option<DROPEFFECT> {
+    let _p = pour(hwnd);
+    with(|d| {
+        d.depot = match p {
+            None => Depot::Non,
+            Some((x, y)) => d.dossier_vise(x as f32, y as f32).map_or(Depot::Garder, Depot::Dossier),
+        };
+        d.mouse = p.map(|p| p.0 as f32);
+        d.left_at = p.is_none().then(Instant::now);
+        d.start_anim();
+        matches!(d.depot, Depot::Dossier(_)).then_some(DROPEFFECT_MOVE)
+    })
+    .flatten()
+}
+
 fn click(hwnd: HWND, i: usize) {
     let Some(it) = with(|d| d.items.get(i).cloned()).flatten() else { return };
     apercu::fermer();
@@ -1453,8 +1619,13 @@ fn click(hwnd: HWND, i: usize) {
         Kind::Trash => {
             extras::run("shell:RecycleBinFolder");
         }
-        Kind::Downloads => {
-            extras::run("shell:Downloads");
+        Kind::Dossier { .. } | Kind::Downloads => {
+            let Some((path, ancre)) = with(|d| d.dossier_de(i).zip(d.ancre(i))).flatten() else { return };
+            if config::get().dock_pile {
+                panneau::basculer_dossier(&path, &cle_dossier(&it.kind), &it.name, ancre.0, ancre.1);
+            } else {
+                stash::open(&path);
+            }
         }
         Kind::Perf(..) => {
             extras::run("taskmgr.exe");
@@ -1631,12 +1802,30 @@ fn menu(hwnd: HWND, i: usize) {
                 _ => {}
             }
         }
-        Kind::Downloads => {
-            let m = vec![Entry::Item(1, tr("Ouvrir Téléchargements", "Open Downloads"), false), Entry::Sep, Entry::Item(9, tr("Réglages du dock…", "Dock settings…"), false)];
+        Kind::Dossier { .. } | Kind::Downloads => {
+            let Some(path) = with(|d| d.dossier_de(i)).flatten() else { return };
+            let cle = cle_dossier(&it.kind);
+            let date = pile::par_date(&cle);
+            let m = vec![
+                Entry::Item(1, tr("Ouvrir dans l'Explorateur", "Open in File Explorer"), false),
+                Entry::Sub(tr("Trier", "Sort"), vec![Entry::Item(3, tr("Par nom", "By name"), !date), Entry::Item(4, tr("Du plus récent au plus ancien", "Newest first"), date)]),
+                Entry::Sep,
+                Entry::Item(2, tr("Retirer du dock", "Remove from dock"), false),
+                Entry::Item(8, tr("Ajouter un dossier…", "Add a folder…"), false),
+                Entry::Sep,
+                Entry::Item(9, tr("Réglages du dock…", "Dock settings…"), false),
+            ];
             match show_menu_bas(hwnd, &m) {
-                1 => {
-                    extras::run("shell:Downloads");
+                1 => stash::open(&path),
+                2 if matches!(it.kind, Kind::Downloads) => {
+                    config::update(|c| c.dock_telechargements = false);
+                    reglages::refresh();
                 }
+                2 => {
+                    changer_epingles(&ecran, |v| v.retain(|x| !x.eq_ignore_ascii_case(&cle)));
+                }
+                n @ (3 | 4) => pile::trier(&cle, n == 4),
+                8 => choisir_dossier(hwnd, &ecran),
                 9 => reglages::open_tab(reglages::onglet::DOCK),
                 _ => {}
             }
@@ -1835,7 +2024,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             WM_LBUTTONDOWN => {
                 // Bouton enfoncé sur une appli : clic, ou début d'un glissement pour la déplacer.
                 let (x, y) = pt(lp);
-                if let Some(i) = with(|d| d.item_at(x, y).filter(|&i| matches!(d.items.get(i).map(|it| &it.kind), Some(Kind::App { .. })))).flatten() {
+                if let Some(i) = with(|d| d.item_at(x, y).filter(|&i| d.items.get(i).is_some_and(|it| it.kind.rangee().is_some()))).flatten() {
                     with(|d| d.appui = Some((i, x)));
                     SetCapture(hwnd);
                 }
@@ -1899,7 +2088,10 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
             WM_MBUTTONUP => {
                 let (x, y) = pt(lp);
-                if let Some(Kind::App { path, .. }) = with(|d| d.item_at(x, y).and_then(|i| d.items.get(i).map(|it| it.kind.clone()))).flatten() {
+                let i = with(|d| d.item_at(x, y)).flatten();
+                if let Some(Kind::App { path, .. }) = i.and_then(|i| with(|d| d.items.get(i).map(|it| it.kind.clone())).flatten()) {
+                    stash::open(&path);
+                } else if let Some(path) = i.and_then(|i| with(|d| d.dossier_de(i)).flatten()) {
                     stash::open(&path);
                 }
                 LRESULT(0)
@@ -1910,9 +2102,14 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 match i {
                     Some(i) => menu(hwnd, i),
                     None => {
-                        let e = vec![(9, tr("Réglages du dock…", "Dock settings…").to_string(), false)];
-                        if show_checked(hwnd, &e) == 9 {
-                            reglages::open_tab(reglages::onglet::DOCK);
+                        let e = vec![(8, tr("Ajouter un dossier…", "Add a folder…").to_string(), false), (0, String::new(), false), (9, tr("Réglages du dock…", "Dock settings…").to_string(), false)];
+                        match show_checked(hwnd, &e) {
+                            8 => {
+                                let ecran = with(|d| d.ecran.clone()).unwrap_or_default();
+                                choisir_dossier(hwnd, &ecran);
+                            }
+                            9 => reglages::open_tab(reglages::onglet::DOCK),
+                            _ => {}
                         }
                     }
                 }
@@ -1942,17 +2139,16 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     let len = DragQueryFileW(hdrop, i, None) as usize;
                     let mut buf = vec![0u16; len + 1];
                     DragQueryFileW(hdrop, i, Some(&mut buf));
-                    paths.push(String::from_utf16_lossy(&buf[..len]));
+                    paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
                 }
+                let mut p = POINT::default();
+                let _ = DragQueryPoint(hdrop, &mut p);
                 DragFinish(hdrop);
-                let ecran = with(|d| d.ecran.clone()).unwrap_or_default();
-                changer_epingles(&ecran, |v| {
-                    for p in paths {
-                        if !v.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
-                            v.push(p);
-                        }
-                    }
-                });
+                let dossier = with(|d| d.dossier_vise(p.x as f32, p.y as f32).and_then(|i| d.dossier_de(i))).flatten();
+                match dossier {
+                    Some(dossier) => stash::deposer(hwnd, &paths, &dossier),
+                    None => garder(&with(|d| d.ecran.clone()).unwrap_or_default(), &paths),
+                }
                 recomposer();
                 LRESULT(0)
             }
@@ -2196,6 +2392,174 @@ pub(crate) mod tests {
         println!("dont corbeille : {:.2} ms", chrono(&mut || { std::hint::black_box((pastilles::corbeille_pleine(), stash::telechargements_dir(), media::volume())); }));
         println!("îlot, plein écran et maximisée : {:.2} ms", chrono(&mut || { std::hint::black_box((crate::ilot::fullscreen_app(&d.mon), fenetre_maximisee(d.hmon), taskbars())); }));
         println!("enclos, relecture du bureau (toutes les 2 s) : {:.2} ms", chrono(&mut || crate::enclos::poll()));
+    }
+
+    #[test]
+    fn dossiers_gardes() {
+        assert!(est_dossier("C:\\Projets\\") && est_dossier("D:\\") && !est_dossier("C:\\Appli.lnk"));
+        assert_eq!(chemin_dossier("C:\\Projets\\"), Path::new("C:\\Projets"));
+        assert_eq!(chemin_dossier("D:\\").to_string_lossy(), "D:\\");
+        // Le nom dans les réglages est le même dans les deux sens.
+        for p in ["C:\\Windows\\", "C:\\"] {
+            let k = Kind::Dossier { key: p.to_lowercase(), path: chemin_dossier(p), commun: true };
+            assert_eq!(cle_dossier(&k), p);
+            assert_eq!(epingle(&chemin_dossier(p)), p);
+        }
+        assert_eq!(epingle(Path::new("C:\\Windows\\explorer.exe")), "C:\\Windows\\explorer.exe");
+        assert_eq!(stash::nom_dossier(Path::new("\\\\serveur\\commun")), "commun");
+        assert!(stash::sur_le_reseau(Path::new("\\\\serveur\\commun")) && !stash::sur_le_reseau(Path::new("C:\\Windows")));
+    }
+
+    /// Des dossiers gardés dans le dock : ancien réglage reconnu, rangées, dépôt de fichiers.
+    /// `FERRISDESK_RENDU=dossier cargo test --release rendu_dossiers_dock -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn rendu_dossiers_dock() {
+        use pile::tests::Essai;
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        let e = Essai::neuf("dock", &["Projets", "Factures"], &["a.txt"]);
+        let (projets, factures) = (e.0.join("Projets"), e.0.join("Factures"));
+        let images = PathBuf::from(std::env::var("USERPROFILE").unwrap()).join("Pictures");
+        config::update(|c| (c.dock, c.dock_apps, c.dock_par_ecran) = (true, vec!["C:\\Windows\\explorer.exe".into(), projets.display().to_string(), images.display().to_string()], false));
+        reconnaitre_dossiers();
+        assert_eq!(config::get().dock_apps[1..], [format!("{}\\", projets.display()), format!("{}\\", images.display())]);
+        let ecran = ecrans::tous()[0].cle.clone();
+        garder(&ecran, &[factures.clone(), projets.clone()]);
+        assert_eq!(config::get().dock_apps.len(), 4, "un dossier déjà là n'est pas ajouté deux fois");
+        let mut d = Dock::nouveau(HWND::default(), &ecran);
+        d.relayout();
+        d.refresh();
+        d.draw();
+        let i = d.items.iter().position(|x| x.name == "Projets").unwrap();
+        let noms = |d: &Dock| d.items.iter().skip(i).take(5).map(|x| x.name.clone()).collect::<Vec<_>>();
+        println!("{:?}", noms(&d));
+        assert_eq!(noms(&d)[2], "Factures");
+        assert!(matches!(d.items[i + 3].kind, Kind::Downloads));
+        // Au milieu de l'icône : ranger ; sur le bord : poser à côté.
+        let r = d.rects[i];
+        assert_eq!(d.dossier_vise(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0), Some(i));
+        assert_eq!(d.dossier_vise(r.0 + 1.0, r.1 + r.3 / 2.0), None);
+        assert_eq!(d.dossier_de(i), Some(projets.clone()));
+        (d.mouse, d.hover_t, d.depot) = (Some(r.0 + r.2 / 2.0), 1.0, Depot::Dossier(i));
+        d.draw();
+        crate::render::enregistrer(&d.canvas, "docksurvol");
+        (d.mouse, d.hover_t, d.depot) = (None, 0.0, Depot::Non);
+        d.draw();
+        crate::render::enregistrer(&d.canvas, "dockdossiers");
+        // Déplacer « Projets » vers la droite : il passe après les autres dossiers, pas plus loin.
+        d.appui = Some((i, r.0 + 5.0));
+        assert!(d.glisser(r.0 + 900.0));
+        let (_, gardees) = d.relacher().unwrap();
+        assert_eq!(noms(&d)[2], "Projets");
+        changer_epingles(&ecran, |v| v.sort_by_key(|p| gardees.iter().position(|k| *k == p.to_lowercase()).unwrap_or(usize::MAX)));
+        assert!(config::get().dock_apps[3].ends_with("Projets\\"));
+        // Un fichier rangé dans un dossier est déplacé ; déjà dedans, il ne bouge pas.
+        stash::deposer(HWND::default(), &[e.0.join("a.txt")], &projets);
+        assert!(projets.join("a.txt").exists() && !e.0.join("a.txt").exists());
+        stash::deposer(HWND::default(), &[projets.join("a.txt"), projets.clone()], &projets);
+        assert!(projets.join("a.txt").exists());
+        config::update(|c| c.dock_apps.clear());
+    }
+
+    /// Un vrai dock sur un bureau invisible, et un fichier glissé dessus comme le fait
+    /// l'Explorateur : rangé dans le dossier visé, ou gardé dans le dock.
+    /// `cargo test --release depot_reel -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn depot_reel() {
+        use pile::tests::Essai;
+        use windows::Win32::System::Ole::{IDropTarget, DROPEFFECT_COPY, DROPEFFECT_NONE};
+        use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateDesktopW(nom: PCWSTR, a: *const c_void, b: *const c_void, c: u32, acces: u32, d: *const c_void) -> isize;
+            fn SetThreadDesktop(h: isize) -> i32;
+        }
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        std::thread::spawn(|| unsafe {
+            let bureau = CreateDesktopW(w!("FerrisdeskEssaiDepot"), std::ptr::null(), std::ptr::null(), 0, 0x1000_0000, std::ptr::null());
+            assert!(bureau != 0 && SetThreadDesktop(bureau) != 0);
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let e = Essai::neuf("depot", &["Projets"], &["a.txt", "b.txt"]);
+            let projets = e.0.join("Projets");
+            config::update(|c| (c.dock, c.dock_barre, c.dock_auto, c.dock_par_ecran, c.dock_apps) = (true, false, true, false, vec![epingle(&projets)]));
+            create(&ecrans::tous()[0].cle);
+            let h = docks()[0];
+            let _p = pour(h);
+            with(|d| d.start_anim()); // comme le fait `config_changed`
+            let pomper = |ms: u128| {
+                let t = Instant::now();
+                while t.elapsed().as_millis() < ms {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            pomper(1500);
+            assert!(with(|d| d.hide_t).unwrap() > 0.9, "le dock devrait être caché");
+            let t: IDropTarget = crate::glisser::cible(h, DROPEFFECT_LINK, Some(survol_depot));
+            let tous = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
+            let cles = MODIFIERKEYS_FLAGS(1);
+            // Vers le milieu de l'icône n° i, là où elle est à ce moment.
+            let vers = |i: usize| with(|d| POINTL { x: d.win.0 + (d.rects[i].0 + d.rects[i].2 / 2.0) as i32, y: d.win.1 + d.win.3 - 20 }).unwrap();
+            let glisser = |fichier: &str, i: usize| {
+                let data = stash::donnees(&[e.0.join(fichier)]).unwrap();
+                // Par le bas de l'écran : le dock se montre.
+                let bas = with(|d| POINTL { x: d.win.0 + d.win.2 / 2, y: d.win.1 + d.win.3 - 2 }).unwrap();
+                let mut ef = tous;
+                t.DragEnter(&data, cles, bas, &mut ef).unwrap();
+                pomper(600);
+                assert!(with(|d| d.hide_t).unwrap() < 0.1, "le dock devrait être revenu");
+                for _ in 0..30 {
+                    ef = tous;
+                    t.DragOver(cles, vers(i), &mut ef).unwrap();
+                    pomper(15);
+                }
+                let (annonce, p) = (ef, vers(i));
+                ef = tous;
+                t.Drop(&data, cles, p, &mut ef).unwrap();
+                assert_eq!(ef, DROPEFFECT_NONE, "la source ne doit rien effacer elle-même");
+                pomper(700);
+                assert!(with(|d| d.depot == Depot::Non && d.mouse.is_none()).unwrap());
+                annonce
+            };
+            assert_eq!(glisser("a.txt", 1), DROPEFFECT_MOVE);
+            assert!(projets.join("a.txt").exists() && !e.0.join("a.txt").exists());
+            assert_eq!(config::get().dock_apps.len(), 1);
+            // Sur Démarrer (pas un dossier) : gardé dans le dock, et le fichier ne bouge pas.
+            assert_eq!(glisser("b.txt", 0), DROPEFFECT_LINK);
+            assert!(e.0.join("b.txt").exists());
+            // (Windows peut rendre la forme longue d'un chemin donné en forme courte.)
+            assert!(config::get().dock_apps[1].ends_with("\\b.txt") && config::get().dock_apps.len() == 2);
+            // Un clic montre le contenu, un second le referme.
+            let clic = |i: usize| {
+                // La souris vient de passer : le dock, qui se masque tout seul, est là.
+                with(|d| {
+                    d.left_at = Some(Instant::now());
+                    d.start_anim();
+                });
+                pomper(400);
+                let r = with(|d| d.rects[i]).unwrap();
+                let l = LPARAM(((r.1 + r.3 / 2.0) as isize) << 16 | (r.0 + r.2 / 2.0) as isize);
+                let _ = PostMessageW(h, WM_LBUTTONDOWN, WPARAM(1), l);
+                let _ = PostMessageW(h, WM_LBUTTONUP, WPARAM(0), l);
+                pomper(300);
+            };
+            let dossier = with(|d| d.items.iter().position(|i| i.name == "Projets").unwrap()).unwrap();
+            clic(dossier);
+            assert!(panneau::ouvert());
+            clic(dossier);
+            assert!(!panneau::ouvert());
+            destroy(h);
+            config::update(|c| c.dock_apps.clear());
+        })
+        .join()
+        .unwrap();
     }
 
     /// Dessine le dock de chaque écran hors écran :

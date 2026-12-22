@@ -52,6 +52,7 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 ### Dock
 
 - Montre les applis que tu gardes et celles qui sont ouvertes, sur chaque écran, avec un aperçu des fenêtres et le nombre de messages non lus.
+- Garde aussi des dossiers. Un clic montre ce qu'il y a dedans, au-dessus du dock. Dépose un fichier sur un dossier pour l'y déplacer.
 - Peut remplacer la barre des tâches de Windows. Il affiche alors la zone de notification et l'heure.
 - Peut se cacher tout le temps, ou seulement si une fenêtre est maximisée.
 
@@ -89,6 +90,15 @@ Ils marchent dans toutes les applis. Tu peux changer ou enlever chacun d'eux dan
 
 - Processeur, carte graphique, mémoire, températures et vitesse du réseau, dans le dock, l'îlot ou un widget.
 - Si Windows ne peut pas lire la température du processeur, Ferrisdesk la prend dans LibreHardwareMonitor, Core Temp, HWiNFO ou MSI Afterburner quand l'un d'eux est ouvert.
+
+### Sauvegarde
+
+Réglages → Général enregistre tes réglages, tes enclos, tes widgets et ton dock dans un seul fichier. Tu peux le restaurer après une réinstallation ou sur un autre PC ; sur un PC neuf, la fenêtre d'accueil le propose aussi.
+
+- Tes fichiers n'y sont pas. Copie-les à part, y compris ceux des enclos et du rabat.
+- Après une restauration, les fichiers du bureau retournent dans l'enclos où ils étaient, s'ils ont le même nom.
+- L'état d'avant la restauration est gardé : tu peux y revenir.
+- Le fichier contient aussi ta ville, le lien de ton agenda et le texte de tes mémos : garde-le pour toi.
 
 Toute l'appli est en français et en anglais.
 
@@ -144,12 +154,12 @@ Ferrisdesk utilise directement l'API Win32, sans bibliothèque d'interface. Les 
 |---|---|
 | `main.rs`, `capture.rs`, `stash.rs` | rabat, capture en direct, fichiers de la réserve |
 | `enclos.rs`, `titre.rs`, `devant.rs` | enclos |
-| `dock.rs`, `trayhost.rs`, `panneau.rs` | dock, zone de notification, ses panneaux |
+| `dock.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs` | dock, zone de notification, ses panneaux et ses dossiers |
 | `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs` | îlot, notifications, volume |
 | `widgets.rs`, `agenda.rs` | widgets, agenda |
 | `sysinfo.rs`, `capteurs.rs`, `perf.rs` | mesures du PC et météo |
 | `logiciels.rs`, `update.rs` | mises à jour des applis et de Ferrisdesk |
-| `reglages.rs`, `config.rs`, `raccourcis.rs` | réglages, raccourcis clavier |
+| `reglages.rs`, `config.rs`, `raccourcis.rs`, `sauvegarde.rs` | réglages, raccourcis clavier, sauvegarde |
 | `gardien.rs` | remet Windows comme avant |
 | `render.rs` | dessin : formes, images, texte |
 

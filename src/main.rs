@@ -37,10 +37,12 @@ mod notifs;
 mod panneau;
 mod pastilles;
 mod perf;
+mod pile;
 mod places;
 mod raccourcis;
 mod reglages;
 mod render;
+mod sauvegarde;
 mod stash;
 mod sysinfo;
 mod titre;
@@ -61,7 +63,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Ole::{OleInitialize, DROPEFFECT_MOVE};
+use windows::Win32::System::Ole::{OleInitialize, DROPEFFECT, DROPEFFECT_MOVE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -867,7 +869,7 @@ fn remove_tray(hwnd: HWND) {
 // Procédure de fenêtre
 
 /// Des fichiers passent au-dessus du rabat : montre la case où ils iront.
-fn survol_reserve(p: Option<(i32, i32)>) {
+fn survol_reserve(_: HWND, p: Option<(i32, i32)>) -> Option<DROPEFFECT> {
     with_app(|a| {
         // Un élément de la réserve peut prendre une case occupée (échange), pas un nouveau.
         let libre = a.glisse.is_none();
@@ -877,6 +879,7 @@ fn survol_reserve(p: Option<(i32, i32)>) {
             a.redraw();
         }
     });
+    None
 }
 
 fn mouse_pos(lp: LPARAM) -> (i32, i32) {
@@ -1185,7 +1188,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_OPEN_SETTINGS => {
-                reglages::open();
+                match wp.0 {
+                    1 => reglages::ouvrir_restaure(),
+                    _ => reglages::open(),
+                }
                 LRESULT(0)
             }
 
@@ -1377,6 +1383,7 @@ fn main() {
         let _ = OleInitialize(None);
         stash::migrer_demarrage();
         gardien::lancer();
+        let restaure = sauvegarde::au_demarrage();
         let _ = config::get(); // charge (ou crée) reglages.json
         TASKBAR_CREATED = RegisterWindowMessageW(w!("TaskbarCreated"));
 
@@ -1424,6 +1431,9 @@ fn main() {
         stash::menu_bureau(config::get().menu_bureau);
         if !config::get().accueil_fait || args.iter().any(|a| a == "--accueil") {
             let _ = PostMessageW(hwnd, WM_ACCUEIL, WPARAM(0), LPARAM(0));
+        }
+        if restaure {
+            let _ = PostMessageW(hwnd, WM_OPEN_SETTINGS, WPARAM(1), LPARAM(0));
         }
         // Lancé depuis le menu du bureau alors que Ferrisdesk ne tournait pas.
         if args.iter().any(|a| a == "--reglages") {

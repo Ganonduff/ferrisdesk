@@ -109,7 +109,7 @@ struct GhAsset {
 }
 
 /// « v0.2.1 » → (0, 2, 1). Un suffixe (« -beta ») est ignoré.
-fn version(s: &str) -> Option<(u32, u32, u32)> {
+pub fn version(s: &str) -> Option<(u32, u32, u32)> {
     let s = s.trim().trim_start_matches(['v', 'V']);
     let s = s.split(['-', '+']).next()?;
     let mut it = s.split('.').map(|p| p.parse::<u32>().ok());
@@ -291,6 +291,13 @@ fn relancer(exe: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// Ferme Ferrisdesk et le relance (sans repasser par le bureau d'avant).
+pub fn redemarrer(main: HWND) -> Result<(), String> {
+    relancer(&std::env::current_exe().map_err(|e| e.to_string())?)?;
+    prevenir(main.0 as isize, 2);
+    Ok(())
 }
 
 /// Au démarrage après une mise à jour : attend que l'ancien programme ait fini de

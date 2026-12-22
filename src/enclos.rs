@@ -164,7 +164,7 @@ impl EnclosData {
         self.titre.barre() * scale
     }
 
-    fn is_group(&self) -> bool {
+    pub fn is_group(&self) -> bool {
         self.dossier.is_none()
     }
 }
@@ -284,6 +284,11 @@ fn save_state(st: &State) {
 
 fn save() {
     with(|st| save_state(st));
+}
+
+/// Écrit l'état actuel dans enclos.json (pour une sauvegarde).
+pub fn enregistrer() {
+    save();
 }
 
 // ---------------------------------------------------------------------------
@@ -1496,7 +1501,7 @@ fn item_menu(hwnd: HWND, idx: usize) {
         e.push((3, tr("Remettre sur le bureau", "Put back on the desktop")));
     }
     e.push((4, tr("Options de l'enclos…", "Pen options…")));
-    match menu_shell::montrer(&path, &e) {
+    match menu_shell::montrer(&path, &e, true) {
         Choix::Windows => refresh_all(), // supprimé, coupé... (sinon vu dans les 2 secondes)
         Choix::Renommer => renommer_element(hwnd, &path),
         Choix::Notre(2) => stash::reveal(&path),

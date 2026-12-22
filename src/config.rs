@@ -304,8 +304,15 @@ pub struct Config {
     pub dock_perf: bool,
     /// Mesures affichées (dock, îlot et widget).
     pub perf_mesures: Vec<crate::perf::Mesure>,
-    /// Applis gardées dans le dock (chemins).
+    /// Applis et dossiers gardés dans le dock (chemins ; un dossier finit par « \ »).
     pub dock_apps: Vec<String>,
+    /// Un clic sur un dossier du dock montre son contenu au-dessus ; sinon il s'ouvre dans l'Explorateur.
+    pub dock_pile: bool,
+    /// Le dossier Téléchargements est dans le dock.
+    pub dock_telechargements: bool,
+    /// Dossiers triés dans l'autre ordre : du plus récent au plus ancien, ou par nom pour les
+    /// Téléchargements (« telechargements »).
+    pub dock_tri_inverse: Vec<String>,
     /// Le dock remplace la barre des tâches de Windows (cachée tant que Ferrisdesk tourne).
     pub dock_barre: bool,
     /// État d'origine de la barre des tâches (pour la remettre exactement), 0 = inconnu.
@@ -426,6 +433,9 @@ impl Default for Config {
             dock_perf: false,
             perf_mesures: crate::perf::MESURES.to_vec(),
             dock_apps: Vec::new(),
+            dock_pile: true,
+            dock_telechargements: true,
+            dock_tri_inverse: Vec::new(),
             dock_barre: false,
             barre_etat_origine: 0,
             corbeille_cachee: false,
@@ -491,15 +501,21 @@ fn migrer(mut v: serde_json::Value) -> serde_json::Value {
     v
 }
 
+/// Des réglages écrits par n'importe quelle version jusqu'à celle-ci.
+pub fn depuis(v: serde_json::Value) -> Option<Config> {
+    serde_json::from_value::<Config>(migrer(v)).ok().map(Config::clamped)
+}
+
+pub fn lire(p: &std::path::Path) -> Option<Config> {
+    depuis(serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?)
+}
+
 fn load() -> Config {
-    let mut c = neuf();
-    if let Ok(txt) = std::fs::read_to_string(path()) {
-        c.accueil_fait = true; // fichier illisible : pas un nouvel utilisateur pour autant
-        let lu = serde_json::from_str(&txt).map(migrer);
-        if let Ok(c) = lu.and_then(serde_json::from_value::<Config>) {
-            return c.clamped();
-        }
+    if let Some(c) = lire(&path()) {
+        return c;
     }
+    let mut c = neuf();
+    c.accueil_fait = path().exists(); // fichier illisible : pas un nouvel utilisateur pour autant
     // Première fois : on reprend l'ancien reglages.txt s'il existe.
     if let Some(v) = stash::load_setting("au_dessus") {
         c.accueil_fait = true;
@@ -559,6 +575,14 @@ pub fn get() -> Arc<Config> {
     cell().lock().map(|c| c.clone()).unwrap_or_default()
 }
 
+/// Relit le fichier (une sauvegarde vient de le remplacer).
+pub fn recharger() {
+    let n = Arc::new(load());
+    if let Ok(mut c) = cell().lock() {
+        *c = n;
+    }
+}
+
 /// Change les réglages et les enregistre.
 pub fn update(f: impl FnOnce(&mut Config)) {
     if let Ok(mut c) = cell().lock() {
@@ -580,6 +604,7 @@ pub fn reset() {
             barre_etat_origine: a.barre_etat_origine,
             corbeille_cachee: a.corbeille_cachee,
             dock_apps: a.dock_apps,
+            dock_tri_inverse: a.dock_tri_inverse,
             dock_apps_ecran: a.dock_apps_ecran,
             dock_par_ecran: a.dock_par_ecran,
             ilot_apps: a.ilot_apps,

@@ -160,6 +160,11 @@ fn save() {
     });
 }
 
+/// Écrit l'état actuel dans widgets.json (pour une sauvegarde).
+pub fn enregistrer() {
+    save();
+}
+
 /// Fenêtres des widgets (pour l'aimantation des enclos).
 pub fn hwnds() -> Vec<HWND> {
     with(|st| st.list.iter().map(|w| w.hwnd).collect()).unwrap_or_default()

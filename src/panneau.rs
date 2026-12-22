@@ -1,8 +1,9 @@
 //! Panneaux du dock, ouverts juste au-dessus du bouton cliqué :
-//! icônes de notification, volume (avec un mélangeur par appli), réseau, agenda.
+//! icônes de notification, volume (avec un mélangeur par appli), réseau, agenda, et le
+//! contenu d'un dossier (pile.rs).
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -17,6 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::apercu::raccourcir;
 use crate::extras::{self, Controls};
 use crate::i18n::tr;
+use crate::menu_shell::{self, Choix};
+use crate::pile::{Etat, Pile};
 use crate::render::{Canvas, Image, Text};
 use crate::trayhost::{self, TrayIcon};
 use crate::{appid, ecrans, media, reglages, stash, widgets, Surface};
@@ -24,10 +27,19 @@ use crate::{appid, ecrans, media, reglages, stash, widgets, Surface};
 type R4 = (f32, f32, f32, f32);
 
 const WM_CONTROLES: u32 = WM_APP + 1;
+/// Le dossier montré a changé, ou ses icônes arrivent.
+const WM_DOSSIER: u32 = WM_APP + 2;
 const COLS: usize = 6;
 const LUMIERE: usize = 1000;
 /// Minuterie qui surveille le menu d'une icône.
 const SURVEILLER: usize = 2;
+/// Fichier ouvert : le panneau reste un instant, il reçoit le second clic d'un double-clic
+/// (sinon c'est la fenêtre derrière qui le prend).
+const PARTIR: usize = 3;
+/// Panneau d'un dossier : une case, l'en-tête, le bas.
+const CASE: f32 = 92.0;
+const TETE: f32 = 54.0;
+const PIED: f32 = 46.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Genre {
@@ -35,11 +47,17 @@ pub enum Genre {
     Volume,
     Reseau,
     Agenda,
+    Dossier,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
     Icone(usize),
+    /// Fichier ou dossier du dossier montré.
+    Element(usize),
+    /// Revenir au dossier d'avant.
+    Retour,
+    Tri,
     /// Couper / remettre le son : 0 = général, n = appli n-1.
     Muet(usize),
     Wifi,
@@ -82,6 +100,11 @@ struct Panneau {
     reseau: String,
     mois: i32,
     menu: Option<Menu>,
+    pile: Option<Pile>,
+    /// Bouton enfoncé sur un élément du dossier : clic, ou fichier qu'on emporte ailleurs.
+    appui: Option<(usize, f32, f32)>,
+    /// Menu de Windows ouvert, ou fichier en train d'être glissé : le panneau reste là.
+    occupe: bool,
 }
 
 thread_local! {
@@ -99,6 +122,21 @@ pub fn basculer(genre: Genre, ax: i32, ay: i32) {
     if avant.is_some_and(|(g, a)| g == genre && (a.0 - ax).abs() < 60 && a.1 == ay) {
         return;
     }
+    ouvrir(genre, ax, ay, |_| None);
+}
+
+/// Montre le contenu d'un dossier du dock, ou le referme. `cle` : son nom dans les réglages.
+pub fn basculer_dossier(dossier: &Path, cle: &str, nom: &str, ax: i32, ay: i32) {
+    let avant = with(|p| p.pile.as_ref().map(|d| (d.racine.clone(), p.ancre))).flatten();
+    fermer();
+    // (La loupe déplace un peu l'icône : son dossier et son écran suffisent à la reconnaître.)
+    if avant.is_some_and(|(d, a)| d == dossier && (a.0 - ax).abs() < 200 && (a.1 - ay).abs() < 200) {
+        return;
+    }
+    ouvrir(Genre::Dossier, ax, ay, |h| Some(Pile::nouvelle(dossier.to_path_buf(), cle, nom, h, WM_DOSSIER)));
+}
+
+fn ouvrir(genre: Genre, ax: i32, ay: i32, pile: impl FnOnce(HWND) -> Option<Pile>) {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class = WNDCLASSEXW {
@@ -117,7 +155,9 @@ pub fn basculer(genre: Genre, ax: i32, ay: i32) {
         };
         let hmon = MonitorFromPoint(POINT { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST);
         let s = ecrans::tous().into_iter().find(|e| e.hmon == hmon).map(|e| e.echelle).unwrap_or(1.0);
-        P.with(|p| *p.borrow_mut() = Some(Panneau::nouveau(hwnd, genre, s, (ax, ay))));
+        let mut p = Panneau::nouveau(hwnd, genre, s, (ax, ay));
+        p.pile = pile(hwnd);
+        P.with(|g| *g.borrow_mut() = Some(p));
         if genre == Genre::Reseau {
             extras::controls_refresh(hwnd, WM_CONTROLES);
         }
@@ -147,7 +187,7 @@ pub fn actualiser() {
             Genre::Icones => p.icones = trayhost::icons(),
             Genre::Volume => p.lire_sons(),
             Genre::Reseau => p.reseau = nom_du_reseau(),
-            Genre::Agenda => {}
+            Genre::Agenda | Genre::Dossier => {}
         }
         p.dessiner();
     });
@@ -183,6 +223,9 @@ impl Panneau {
             reseau: String::new(),
             mois: 0,
             menu: None,
+            pile: None,
+            appui: None,
+            occupe: false,
         }
     }
 
@@ -251,6 +294,14 @@ impl Panneau {
             Genre::Volume => (330.0, 124.0 + if self.applis.is_empty() { 0.0 } else { 34.0 + self.applis.len() as f32 * 44.0 }),
             Genre::Reseau => (330.0, if self.controles.brightness.is_some() { 212.0 } else { 172.0 }),
             Genre::Agenda => (320.0, 452.0),
+            Genre::Dossier => {
+                let m = self.moniteur();
+                let libre = (self.ancre.1 - m.top) as f32 / s - TETE - PIED - 18.0;
+                self.pile.as_mut().map(|d| {
+                    d.limiter(((libre / CASE) as usize).min(5));
+                    (d.cols as f32 * CASE + 20.0, d.lignes as f32 * CASE + TETE + PIED)
+                }).unwrap_or((300.0, 100.0))
+            }
         };
         let (w, h) = ((w * s) as i32, (h * s) as i32);
         if self.canvas.w != w || self.canvas.h != h {
@@ -268,16 +319,107 @@ impl Panneau {
             Genre::Volume => self.page_volume(wf, hf),
             Genre::Reseau => self.page_reseau(wf, hf),
             Genre::Agenda => self.page_agenda(wf, hf),
+            Genre::Dossier => {
+                if let Some(d) = self.pile.take() {
+                    self.page_dossier(&d, wf, hf);
+                    self.pile = Some(d);
+                }
+            }
         }
         // Au-dessus du bouton, sans dépasser de son écran.
+        let m = self.moniteur();
+        self.pos = ((self.ancre.0 - w / 2).min(m.right - w - 8).max(m.left + 8), (self.ancre.1 - h - (10.0 * s) as i32).max(m.top + 8));
+        self.presenter();
+    }
+
+    /// L'écran du bouton.
+    fn moniteur(&self) -> RECT {
         unsafe {
             let hmon = MonitorFromPoint(POINT { x: self.ancre.0, y: self.ancre.1 }, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(hmon, &mut mi);
-            let m = mi.rcMonitor;
-            self.pos = ((self.ancre.0 - w / 2).min(m.right - w - 8).max(m.left + 8), (self.ancre.1 - h - (10.0 * s) as i32).max(m.top + 8));
+            mi.rcMonitor
         }
-        self.presenter();
+    }
+
+    /// Le contenu d'un dossier : son nom et son tri en haut, les fichiers en grille.
+    fn page_dossier(&mut self, d: &Pile, wf: f32, hf: f32) {
+        let s = self.s;
+        let all = |_: i32, _: i32| true;
+        let survole = |a: Act| self.survol == Some(a);
+        let (chaud, retour_chaud) = (survole(Act::Tri), survole(Act::Retour));
+        // Le tri, à droite : un clic passe à l'autre.
+        let tri = if d.par_date() { tr("Récents", "Recent") } else { tr("Par nom", "By name") };
+        let tw = self.text.measure(tri, 11.5 * s);
+        let r = (wf - tw - 44.0 * s, 13.0 * s, tw + 34.0 * s, 26.0 * s);
+        self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 7.0 * s, [255, 255, 255], if chaud { 0.16 } else { 0.07 });
+        self.glyphe('\u{E8CB}', r.0 + 14.0 * s, r.1 + r.3 / 2.0, 11.0 * s, 0.85);
+        self.texte(false, r.0 + 24.0 * s, r.1 + 5.5 * s, tri, 11.5 * s, 0.9);
+        self.zones.push((r, Act::Tri));
+        let mut x = 16.0 * s;
+        if d.dans_un_sous_dossier() {
+            let b = (10.0 * s, 13.0 * s, 28.0 * s, 26.0 * s);
+            self.canvas.fill_round_rect(b.0, b.1, b.2, b.3, 7.0 * s, [255, 255, 255], if retour_chaud { 0.16 } else { 0.07 });
+            self.glyphe('\u{E72B}', b.0 + b.2 / 2.0, b.1 + b.3 / 2.0, 12.0 * s, 0.95);
+            self.zones.push((b, Act::Retour));
+            x = 48.0 * s;
+        }
+        let place = r.0 - x - 10.0 * s;
+        let titre = raccourcir(&mut self.bold, &d.titre(), 13.0 * s, place);
+        self.texte(true, x, 10.0 * s, &titre, 13.0 * s, 1.0);
+        // Sous le nom : le nom entier du fichier survolé, sinon combien il y en a.
+        let vise = match self.survol {
+            Some(Act::Element(i)) => d.elements.get(i),
+            _ => d.choix.and_then(|i| d.elements.get(i)),
+        };
+        let sous = match (vise, d.total) {
+            (Some(e), _) => e.nom.clone(),
+            (None, 0) => String::new(),
+            (None, 1) => tr("1 élément", "1 item").into(),
+            (None, n) if n > d.elements.len() => format!("{} {} {} {n}", tr("Les", "First"), d.elements.len(), tr("premiers sur", "of")),
+            (None, n) => format!("{n} {}", tr("éléments", "items")),
+        };
+        let sous = raccourcir(&mut self.text, &sous, 11.5 * s, place);
+        self.texte(false, x, 29.0 * s, &sous, 11.5 * s, 0.6);
+
+        let vide = match d.etat {
+            Etat::Lecture => tr("Lecture du dossier…", "Reading the folder…"),
+            Etat::Introuvable => tr("Ce dossier est introuvable.", "This folder cannot be found."),
+            Etat::Refuse => tr("Windows refuse l'accès à ce dossier.", "Windows denies access to this folder."),
+            Etat::Pret if d.elements.is_empty() => tr("Ce dossier est vide.", "This folder is empty."),
+            Etat::Pret => "",
+        };
+        if !vide.is_empty() {
+            let lw = self.text.measure(vide, 12.0 * s);
+            self.texte(false, (wf - lw) / 2.0, (TETE - 8.0) * s + (hf - (TETE + PIED) * s) / 2.0, vide, 12.0 * s, 0.75);
+        }
+        let case = CASE * s;
+        let visibles = d.visibles();
+        for (k, i) in visibles.clone().enumerate() {
+            let e = &d.elements[i];
+            let (x, y) = (10.0 * s + (k % d.cols) as f32 * case, TETE * s + (k / d.cols) as f32 * case);
+            if self.survol == Some(Act::Element(i)) || d.choix == Some(i) {
+                self.canvas.fill_round_rect(x + 2.0 * s, y + 2.0 * s, case - 4.0 * s, case - 4.0 * s, 8.0 * s, [255, 255, 255], 0.12);
+            }
+            let t = 40.0 * s;
+            match d.icone(e) {
+                Some(img) => self.canvas.draw_image(&img, (x + (case - t) / 2.0) as i32, (y + 9.0 * s) as i32, t as i32, 1.0, &all),
+                None => self.glyphe(if e.dossier { '\u{E8B7}' } else { '\u{E8A5}' }, x + case / 2.0, y + 29.0 * s, 26.0 * s, 0.35),
+            }
+            let fs = 11.0 * s;
+            for (n, l) in self.text.wrap2(&e.nom, fs, case - 12.0 * s).iter().enumerate() {
+                let lw = self.text.measure(l, fs);
+                self.texte(false, x + (case - lw) / 2.0, y + (54.0 + n as f32 * 14.0) * s, l, fs, 0.95);
+            }
+            self.zones.push(((x, y, case, case), Act::Element(i)));
+        }
+        if d.defilable() {
+            // Où on en est dans la liste.
+            let (y, h) = (TETE * s + 4.0 * s, d.lignes as f32 * case - 8.0 * s);
+            let lignes = d.elements.len().div_ceil(d.cols) as f32;
+            self.canvas.fill_round_rect(wf - 7.0 * s, y + h * d.debut as f32 / lignes, 3.0 * s, h * d.lignes as f32 / lignes, 1.5 * s, [255, 255, 255], 0.35);
+        }
+        self.lien(4, hf - 38.0 * s, wf, tr("Ouvrir dans l'Explorateur", "Open in File Explorer"));
     }
 
     fn page_icones(&mut self, wf: f32, hf: f32) {
@@ -529,9 +671,95 @@ unsafe fn surveiller(hwnd: HWND) {
     }
 }
 
+/// Un clic sur un élément du dossier : on y entre, ou on l'ouvre.
+fn ouvrir_element(i: usize) {
+    let e = with(|p| {
+        let d = p.pile.as_mut()?;
+        let e = d.elements.get(i)?.clone();
+        if e.dossier {
+            d.entrer(e.chemin.clone());
+            p.survol = None;
+            p.dessiner();
+        }
+        Some(e)
+    })
+    .flatten();
+    if let Some(e) = e.filter(|e| !e.dossier) {
+        stash::open(&e.chemin);
+        if let Some(h) = with(|p| p.hwnd) {
+            unsafe { SetTimer(h, PARTIR, 350, None) };
+        }
+    }
+}
+
+/// Le menu de Windows d'un fichier du dossier.
+fn menu_element(hwnd: HWND, i: usize) {
+    let Some(chemin) = with(|p| p.pile.as_ref().and_then(|d| d.elements.get(i)).map(|e| e.chemin.clone())).flatten() else { return };
+    with(|p| p.occupe = true);
+    let choix = menu_shell::montrer(&chemin, &[(1, tr("Afficher dans l'Explorateur", "Show in File Explorer"))], false);
+    if let Choix::Notre(_) = choix {
+        fermer();
+        stash::reveal(&chemin);
+        return;
+    }
+    relacher(hwnd);
+}
+
+/// Après un menu ou un glissement : le dossier a pu changer, et le panneau se ferme si une
+/// autre appli est passée devant entre-temps.
+fn relacher(hwnd: HWND) {
+    if with(|p| p.hwnd) != Some(hwnd) {
+        return;
+    }
+    with(|p| {
+        p.occupe = false;
+        if let Some(d) = &mut p.pile {
+            d.relire();
+        }
+        p.dessiner();
+    });
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    if pid == std::process::id() || pid == 0 {
+        crate::dock::activate(hwnd);
+    } else {
+        fermer();
+    }
+}
+
+/// Le fichier sous le bouton enfoncé, une fois que la souris s'en éloigne.
+fn a_emporter(x: f32, y: f32) -> Option<PathBuf> {
+    with(|p| {
+        let (i, x0, y0) = p.appui?;
+        if (x - x0).abs().max((y - y0).abs()) < 6.0 * p.s {
+            return None;
+        }
+        p.appui = None;
+        let e = p.pile.as_ref()?.elements.get(i)?.chemin.clone();
+        p.occupe = true;
+        Some(e)
+    })
+    .flatten()
+}
+
+fn dans_le_dossier(f: impl FnOnce(&mut Pile)) {
+    with(|p| {
+        if let Some(d) = &mut p.pile {
+            f(d);
+        }
+        p.survol = None;
+        p.dessiner();
+    });
+}
+
 fn agir(a: Act) {
     match a {
         Act::Icone(_) => {}
+        Act::Element(i) => ouvrir_element(i),
+        Act::Retour => dans_le_dossier(|d| {
+            d.retour();
+        }),
+        Act::Tri => dans_le_dossier(Pile::changer_tri),
         Act::Muet(n) => {
             with(|p| {
                 if n == 0 {
@@ -558,8 +786,14 @@ fn agir(a: Act) {
             });
         }
         Act::Lien(n) => {
+            let dossier = with(|p| p.pile.as_ref().map(|d| d.dossier.clone())).flatten();
             fermer();
             match n {
+                4 => {
+                    if let Some(d) = dossier {
+                        stash::open(&d);
+                    }
+                }
                 1 => extras::open_uri(w!("ms-settings:sound")),
                 2 => extras::open_uri(w!("ms-settings:network")),
                 // Dans l'îlot ; sans lui, le panneau de Windows (Win + N).
@@ -580,7 +814,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
                 // Clic ailleurs : le panneau se ferme (après le message en cours). Si c'est le
                 // menu d'une icône qui passe devant, il attend (voir `surveiller`).
-                if with(|p| p.menu.is_some()) != Some(true) {
+                if with(|p| p.menu.is_some() || p.occupe) != Some(true) {
                     let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
                 LRESULT(0)
@@ -595,8 +829,21 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 surveiller(hwnd);
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == PARTIR => {
+                fermer();
+                LRESULT(0)
+            }
+            WM_DOSSIER => {
+                with(|p| {
+                    if let Some(d) = &mut p.pile {
+                        d.nouvelles();
+                    }
+                    p.dessiner();
+                });
+                LRESULT(0)
+            }
             WM_TIMER => {
-                if with(|p| p.tire.is_none()) == Some(true) {
+                if with(|p| p.tire.is_none() && p.pile.is_none()) == Some(true) {
                     actualiser();
                 }
                 LRESULT(0)
@@ -610,6 +857,13 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
             WM_MOUSEMOVE => {
                 let (x, y) = point(lp);
+                if wp.0 & 1 == 0 {
+                    with(|p| p.appui = None);
+                } else if let Some(f) = a_emporter(x, y) {
+                    stash::drag_out(hwnd, &[f]);
+                    relacher(hwnd);
+                    return LRESULT(0);
+                }
                 with(|p| {
                     if let Some(n) = p.tire {
                         p.tirer(n, x);
@@ -618,6 +872,9 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     let v = p.sous(x, y).map(|z| z.0);
                     if v != p.survol {
                         p.survol = v;
+                        if let Some(d) = &mut p.pile {
+                            d.choix = None;
+                        }
                         p.dessiner();
                     }
                 });
@@ -630,6 +887,17 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     p.tire = p.piste_sous(x, y);
                     if let Some(n) = p.tire {
                         p.tirer(n, x);
+                    }
+                });
+                LRESULT(0)
+            }
+            // (Pas au second appui d'un double-clic : le premier a déjà ouvert, et la grille n'est plus la même.)
+            WM_LBUTTONDOWN if with(|p| p.pile.is_some()) == Some(true) => {
+                let (x, y) = point(lp);
+                with(|p| {
+                    p.appui = match p.sous(x, y) {
+                        Some((Act::Element(i), _)) => Some((i, x, y)),
+                        _ => None,
                     }
                 });
                 LRESULT(0)
@@ -657,6 +925,13 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                             }
                         }
                     }
+                    // Le même élément à l'appui et au relâchement : la grille a pu changer entre-temps.
+                    Some((Act::Element(i), _)) if msg == WM_LBUTTONUP => {
+                        if with(|p| p.appui.take()).flatten().is_some_and(|a| a.0 == i) {
+                            ouvrir_element(i);
+                        }
+                    }
+                    Some((Act::Element(i), _)) if msg == WM_RBUTTONUP => menu_element(hwnd, i),
                     Some((a, _)) if msg == WM_LBUTTONUP => agir(a),
                     _ => {}
                 }
@@ -679,8 +954,35 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                             q.regler(n, v);
                         }
                     }
+                    Genre::Dossier => {
+                        if let Some(d) = &mut q.pile {
+                            d.defiler(-cran.signum() as i32);
+                        }
+                        q.dessiner();
+                        let v = q.sous(p.x as f32, p.y as f32).map(|z| z.0);
+                        if v != q.survol {
+                            q.survol = v;
+                            q.dessiner();
+                        }
+                    }
                     Genre::Icones => {}
                 });
+                LRESULT(0)
+            }
+            WM_KEYDOWN if with(|p| p.pile.is_some()) == Some(true) && wp.0 as u16 != VK_ESCAPE.0 => {
+                match VIRTUAL_KEY(wp.0 as u16) {
+                    VK_LEFT => dans_le_dossier(|d| d.choisir(-1, 0)),
+                    VK_RIGHT => dans_le_dossier(|d| d.choisir(1, 0)),
+                    VK_UP => dans_le_dossier(|d| d.choisir(0, -1)),
+                    VK_DOWN => dans_le_dossier(|d| d.choisir(0, 1)),
+                    VK_BACK => agir(Act::Retour),
+                    VK_RETURN => {
+                        if let Some(i) = with(|p| p.pile.as_ref().and_then(|d| d.choix)).flatten() {
+                            ouvrir_element(i);
+                        }
+                    }
+                    _ => {}
+                }
                 LRESULT(0)
             }
             WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
@@ -776,5 +1078,136 @@ mod tests {
             p.dessiner();
             crate::render::enregistrer(&p.canvas, nom);
         }
+    }
+
+    /// Le panneau d'un dossier, dessiné hors écran, dans ses différents états :
+    /// `FERRISDESK_RENDU=dossier cargo test --release rendu_dossier -- --ignored`
+    #[test]
+    #[ignore]
+    fn rendu_dossier() {
+        use crate::pile::tests::Essai;
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        let mut f: Vec<String> = (1..=34).map(|i| format!("Photo {i}.jpg")).collect();
+        f.extend(["Rapport trimestriel des ventes 2026 version finale.pdf", "Notes.txt", "Budget.xlsx", "Musique.mp3", "Archive.zip"].map(String::from));
+        let e = Essai::neuf("rendu", &["Vacances", "Factures"], &f.iter().map(String::as_str).collect::<Vec<_>>());
+        ["Hôtel.pdf", "Billets.pdf"].iter().for_each(|n| std::fs::write(e.0.join("Vacances").join(n), "").unwrap());
+        for (nom, s, sous, tri) in [("dossier", 1.0, None, false), ("sous", 1.0, Some("Vacances"), false), ("grand", 1.5, None, true), ("vide", 1.0, Some("Factures"), false), ("absent", 1.0, Some("absent"), false)] {
+            let mut p = Panneau::nouveau(HWND::default(), Genre::Dossier, s, (900, 1000));
+            let racine = if nom == "absent" { e.0.join("absent") } else { e.0.clone() };
+            let mut d = Pile::nouvelle(racine, "essai\\", "Projets", HWND::default(), 0);
+            if let (Some(x), false) = (sous, nom == "absent") {
+                d.entrer(e.0.join(x));
+            }
+            if tri {
+                d.changer_tri();
+                d.defiler(1);
+            }
+            p.pile = Some(d);
+            let t = Instant::now();
+            p.dessiner();
+            println!("{nom} : {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+            p.survol = p.zones.iter().map(|z| z.1).find(|a| matches!(a, Act::Element(i) if p.pile.as_ref().unwrap().elements[*i].nom.starts_with("Rapport")));
+            p.dessiner();
+            crate::render::enregistrer(&p.canvas, nom);
+            if tri {
+                p.pile.as_mut().unwrap().changer_tri();
+            }
+        }
+    }
+
+    /// Le vrai panneau, sur un bureau invisible : clic, sous-dossier, retour,
+    /// clavier, fermeture. `cargo test --release dossier_reel -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn dossier_reel() {
+        use crate::pile::tests::Essai;
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateDesktopW(nom: PCWSTR, a: *const std::ffi::c_void, b: *const std::ffi::c_void, c: u32, acces: u32, d: *const std::ffi::c_void) -> isize;
+            fn SetThreadDesktop(h: isize) -> i32;
+        }
+        std::thread::spawn(|| unsafe {
+            let bureau = CreateDesktopW(w!("FerrisdeskEssaiDossier"), std::ptr::null(), std::ptr::null(), 0, 0x1000_0000, std::ptr::null());
+            assert!(bureau != 0 && SetThreadDesktop(bureau) != 0);
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let e = Essai::neuf("reel", &["Sous"], &["a.txt", "b.txt"]);
+            std::fs::write(e.0.join("Sous\\dedans.txt"), "").unwrap();
+            let pomper = |ms: u128| {
+                let t = Instant::now();
+                while t.elapsed().as_millis() < ms {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            let clic = |a: Act, double: bool| {
+                let (h, r) = with(|p| (p.hwnd, p.zones.iter().find(|z| z.1 == a).unwrap().0)).unwrap();
+                let l = LPARAM(((r.1 + r.3 / 2.0) as isize) << 16 | (r.0 + r.2 / 2.0) as isize);
+                let mut suite = vec![(WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)];
+                if double {
+                    suite.extend([(WM_LBUTTONDBLCLK, 1), (WM_LBUTTONUP, 0)]);
+                }
+                for (m, w) in suite {
+                    let _ = PostMessageW(h, m, WPARAM(w), l);
+                }
+                pomper(60);
+            };
+            let titre = || with(|p| p.pile.as_ref().unwrap().titre()).unwrap();
+            basculer_dossier(&e.0, "essai-reel\\", "Essai", 600, 900);
+            pomper(100);
+            assert_eq!((titre().as_str(), with(|p| p.pile.as_ref().unwrap().elements.len())), ("Essai", Some(3)));
+            // Un double-clic sur un dossier n'y entre qu'une fois, et n'ouvre pas ce qu'il contient.
+            clic(Act::Element(0), true);
+            assert_eq!(titre(), "Sous");
+            assert!(ouvert());
+            clic(Act::Retour, false);
+            assert_eq!(titre(), "Essai");
+            // Un fichier ajouté apparaît tout seul.
+            std::fs::write(e.0.join("c.txt"), "").unwrap();
+            pomper(2200);
+            assert_eq!(with(|p| p.pile.as_ref().unwrap().elements.len()), Some(4));
+            // Clic droit : le menu de Windows s'ouvre, le panneau reste là pendant et après.
+            let temoin = std::thread::spawn(move || {
+                assert!(SetThreadDesktop(bureau) != 0);
+                let t = Instant::now();
+                while t.elapsed().as_secs() < 10 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if FindWindowW(w!("#32768"), PCWSTR::null()).is_ok_and(|m| IsWindowVisible(m).as_bool()) {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        let p = FindWindowW(w!("FerrisdeskPanneau"), PCWSTR::null()).is_ok_and(|p| IsWindowVisible(p).as_bool());
+                        let _ = PostMessageW(FindWindowW(w!("FerrisdeskMenu"), PCWSTR::null()).unwrap(), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                        return Some(p);
+                    }
+                }
+                None
+            });
+            let (h, r) = with(|p| (p.hwnd, p.zones.iter().find(|z| z.1 == Act::Element(1)).unwrap().0)).unwrap();
+            let _ = PostMessageW(h, WM_RBUTTONUP, WPARAM(0), LPARAM(((r.1 + 20.0) as isize) << 16 | (r.0 + 20.0) as isize));
+            pomper(300);
+            assert_eq!(temoin.join().unwrap(), Some(true));
+            assert!(ouvert() && with(|p| p.occupe) == Some(false));
+            // Clavier : flèche, Entrée (dans le dossier), Retour arrière, Échap.
+            let h = with(|p| p.hwnd).unwrap();
+            let touche = |k: VIRTUAL_KEY| {
+                let _ = PostMessageW(h, WM_KEYDOWN, WPARAM(k.0 as usize), LPARAM(0));
+                pomper(40);
+            };
+            touche(VK_DOWN);
+            touche(VK_RETURN);
+            assert_eq!(titre(), "Sous");
+            touche(VK_BACK);
+            assert_eq!(titre(), "Essai");
+            touche(VK_ESCAPE);
+            assert!(!ouvert());
+            // Un second clic sur l'icône referme.
+            basculer_dossier(&e.0, "essai-reel\\", "Essai", 600, 900);
+            assert!(ouvert());
+            basculer_dossier(&e.0, "essai-reel\\", "Essai", 630, 890);
+            assert!(!ouvert());
+        })
+        .join()
+        .unwrap();
     }
 }

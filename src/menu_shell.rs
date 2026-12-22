@@ -70,7 +70,7 @@ fn fenetre() -> HWND {
 }
 
 /// Construit le menu de Windows pour ce fichier.
-unsafe fn construire(chemin: &Path, menu: HMENU) -> windows::core::Result<IContextMenu> {
+unsafe fn construire(chemin: &Path, menu: HMENU, renommer: bool) -> windows::core::Result<IContextMenu> {
     let nom: Vec<u16> = chemin.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
     SHParseDisplayName(PCWSTR(nom.as_ptr()), None, &mut pidl, 0, None)?;
@@ -78,7 +78,10 @@ unsafe fn construire(chemin: &Path, menu: HMENU) -> windows::core::Result<IConte
         let mut enfant: *mut ITEMIDLIST = std::ptr::null_mut();
         let dossier: IShellFolder = SHBindToParent(pidl, Some(&mut enfant))?;
         let cm: IContextMenu = dossier.GetUIObjectOf(fenetre(), &[enfant as *const ITEMIDLIST], None)?;
-        let mut drapeaux = CMF_NORMAL | CMF_CANRENAME | CMF_ITEMMENU;
+        let mut drapeaux = CMF_NORMAL | CMF_ITEMMENU;
+        if renommer {
+            drapeaux |= CMF_CANRENAME;
+        }
         if GetKeyState(VK_SHIFT.0 as i32) < 0 {
             drapeaux |= CMF_EXTENDEDVERBS; // Maj enfoncée : les commandes avancées, comme dans Windows
         }
@@ -97,10 +100,11 @@ unsafe fn verbe(cm: &IContextMenu, id: u32) -> String {
 }
 
 /// Ouvre le menu sous la souris. `notres` : nos commandes (numéro, texte), ajoutées en bas.
-pub fn montrer(chemin: &Path, notres: &[(u32, &str)]) -> Choix {
+/// `renommer` : la fenêtre qui montre le fichier sait le renommer.
+pub fn montrer(chemin: &Path, notres: &[(u32, &str)], renommer: bool) -> Choix {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return Choix::Rien };
-        let cm = construire(chemin, menu);
+        let cm = construire(chemin, menu, renommer);
         if let Err(e) = &cm {
             crate::journal::log(&format!("Menu de Windows indisponible ({e})"));
         }
@@ -169,7 +173,7 @@ mod tests {
             let f = std::env::temp_dir().join("ferrisdesk menu.txt");
             std::fs::write(&f, "x").unwrap();
             let menu = CreatePopupMenu().unwrap();
-            let cm = construire(&f, menu).unwrap();
+            let cm = construire(&f, menu, true).unwrap();
             let mut verbes = Vec::new();
             for i in 0..GetMenuItemCount(menu) {
                 let id = GetMenuItemID(menu, i);

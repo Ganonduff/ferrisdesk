@@ -5,7 +5,7 @@
 //! demander à Windows de la dessiner. On enregistre donc une vraie cible OLE, qui
 //! transmet ensuite les fichiers par le même message WM_DROPFILES qu'avant.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use windows::core::{implement, Result};
 use windows::Win32::Foundation::*;
@@ -17,14 +17,16 @@ use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_DROPFILES};
 
-/// Appelé pendant le survol (position dans la fenêtre), puis avec None à la fin.
-pub type Survol = fn(Option<(i32, i32)>);
+/// Appelé pendant le survol (position dans la fenêtre), puis avec None à la fin. Peut
+/// changer l'effet annoncé à cet endroit.
+pub type Survol = fn(HWND, Option<(i32, i32)>) -> Option<DROPEFFECT>;
 
 #[implement(IDropTarget)]
 struct Cible {
     hwnd: HWND,
-    /// Effet annoncé (petit signe à côté de la souris).
+    /// Effet annoncé (petit signe à côté de la souris), et celui de l'endroit survolé.
     effet: DROPEFFECT,
+    ici: Cell<Option<DROPEFFECT>>,
     survol: Option<Survol>,
     image: Option<IDropTargetHelper>,
     /// Les fichiers en cours de survol ; None si ce ne sont pas des fichiers.
@@ -36,13 +38,16 @@ const FICHIERS: FORMATETC = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::nul
 /// La fenêtre accepte les fichiers et les reçoit par WM_DROPFILES.
 pub fn accepter(hwnd: HWND, effet: DROPEFFECT, survol: Option<Survol>) {
     unsafe {
-        let image = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok();
-        let cible: IDropTarget = Cible { hwnd, effet, survol, image, donnees: RefCell::new(None) }.into();
-        if let Err(e) = RegisterDragDrop(hwnd, &cible) {
+        if let Err(e) = RegisterDragDrop(hwnd, &cible(hwnd, effet, survol)) {
             // Les fichiers passent encore par WS_EX_ACCEPTFILES, sans l'image.
             crate::journal::log(&format!("Glisser-déposer : cible non enregistrée ({e})"));
         }
     }
+}
+
+pub(crate) fn cible(hwnd: HWND, effet: DROPEFFECT, survol: Option<Survol>) -> IDropTarget {
+    let image = unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }.ok();
+    Cible { hwnd, effet, ici: Cell::new(None), survol, image, donnees: RefCell::new(None) }.into()
 }
 
 /// À appeler quand la fenêtre se ferme.
@@ -58,18 +63,19 @@ impl Cible {
         if self.donnees.borrow().is_none() {
             return DROPEFFECT_NONE;
         }
-        [self.effet, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_LINK].into_iter().find(|e| permis.0 & e.0 != 0).unwrap_or(DROPEFFECT_NONE)
+        [self.ici.get().unwrap_or(self.effet), DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_LINK].into_iter().find(|e| permis.0 & e.0 != 0).unwrap_or(DROPEFFECT_NONE)
     }
 
     fn survoler(&self, p: Option<&POINTL>) {
         if let Some(f) = self.survol {
-            f(p.filter(|_| self.donnees.borrow().is_some()).map(|p| {
+            let p = p.filter(|_| self.donnees.borrow().is_some()).map(|p| {
                 let mut q = POINT { x: p.x, y: p.y };
                 unsafe {
                     let _ = ScreenToClient(self.hwnd, &mut q);
                 }
                 (q.x, q.y)
-            }));
+            });
+            self.ici.set(f(self.hwnd, p));
         }
     }
 
@@ -97,23 +103,23 @@ impl IDropTarget_Impl for Cible_Impl {
     fn DragEnter(&self, data: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, effet: *mut DROPEFFECT) -> Result<()> {
         unsafe {
             *self.donnees.borrow_mut() = data.filter(|d| d.QueryGetData(&FICHIERS) == S_OK).cloned();
+            self.survoler(Some(pt));
             *effet = self.choisir(*effet);
             if let (Some(i), Some(d)) = (&self.image, data) {
                 let _ = i.DragEnter(self.hwnd, d, &POINT { x: pt.x, y: pt.y }, *effet);
             }
         }
-        self.survoler(Some(pt));
         Ok(())
     }
 
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, effet: *mut DROPEFFECT) -> Result<()> {
+        self.survoler(Some(pt));
         unsafe {
             *effet = self.choisir(*effet);
             if let Some(i) = &self.image {
                 let _ = i.DragOver(&POINT { x: pt.x, y: pt.y }, *effet);
             }
         }
-        self.survoler(Some(pt));
         Ok(())
     }
 

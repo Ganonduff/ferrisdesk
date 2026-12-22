@@ -52,6 +52,7 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 ### Dock
 
 - Shows the apps you keep and the open ones, on each screen, with window previews and unread badges.
+- Keeps folders too. A click shows what is inside, above the dock. Drop a file on a folder to move it there.
 - Can replace the Windows taskbar. It then shows the notification area and the clock.
 - Can hide all the time, or only when a window is maximized.
 
@@ -89,6 +90,15 @@ They work from any app, and you can change or remove each one in Settings → Sh
 
 - CPU, GPU, memory, temperatures and network speed, in the dock, the island or a widget.
 - If Windows cannot read the CPU temperature, Ferrisdesk takes it from LibreHardwareMonitor, Core Temp, HWiNFO or MSI Afterburner while one of them is open.
+
+### Backup
+
+Settings → General saves your settings, pens, widgets and dock to a single file. Restore it after a reinstall or on another PC; on a new PC, the welcome window offers it too.
+
+- Your files are not in it. Copy them separately, including those in the pens and under the flap.
+- After a restore, files on the desktop go back to the pen they were in, if they have the same name.
+- The state before the restore is kept, so you can go back.
+- The file also holds your city, your calendar link and the text of your memos: keep it to yourself.
 
 The whole app is in English and French.
 
@@ -144,12 +154,12 @@ Ferrisdesk uses the Win32 API directly, without a UI framework. Comments and nam
 |---|---|
 | `main.rs`, `capture.rs`, `stash.rs` | flap, live capture, stashed files |
 | `enclos.rs`, `titre.rs`, `devant.rs` | pens |
-| `dock.rs`, `trayhost.rs`, `panneau.rs` | dock, notification area, its panels |
+| `dock.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs` | dock, notification area, its panels and folders |
 | `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs` | island, notifications, volume |
 | `widgets.rs`, `agenda.rs` | widgets, calendar |
 | `sysinfo.rs`, `capteurs.rs`, `perf.rs` | PC readings and weather |
 | `logiciels.rs`, `update.rs` | app updates, Ferrisdesk updates |
-| `reglages.rs`, `config.rs`, `raccourcis.rs` | settings, keyboard shortcuts |
+| `reglages.rs`, `config.rs`, `raccourcis.rs`, `sauvegarde.rs` | settings, keyboard shortcuts, backup |
 | `gardien.rs` | puts Windows back as it was |
 | `render.rs` | drawing: shapes, images, text |
 

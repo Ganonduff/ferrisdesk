@@ -137,6 +137,20 @@ pub fn list() -> Vec<PathBuf> {
 
 /// Déplace des fichiers/dossiers vers `dest`. Renomme en cas de doublon.
 pub fn move_to(hwnd: HWND, items: &[PathBuf], dest: &Path) -> bool {
+    transferer(hwnd, items, dest, FO_MOVE)
+}
+
+/// Range des fichiers dans `dest` comme l'Explorateur : déplacés s'ils sont sur le même disque,
+/// copiés s'ils viennent d'un autre (clé USB, réseau).
+pub fn deposer(hwnd: HWND, items: &[PathBuf], dest: &Path) {
+    let disque = |p: &Path| p.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase());
+    // Déjà dans ce dossier, ou le dossier lui-même : rien à faire.
+    let (memes, autres): (Vec<PathBuf>, Vec<PathBuf>) = items.iter().filter(|p| p.parent() != Some(dest) && *p != dest).cloned().partition(|p| disque(p) == disque(dest));
+    transferer(hwnd, &memes, dest, FO_MOVE);
+    transferer(hwnd, &autres, dest, FO_COPY);
+}
+
+fn transferer(hwnd: HWND, items: &[PathBuf], dest: &Path, action: u32) -> bool {
     if items.is_empty() {
         return false;
     }
@@ -151,7 +165,7 @@ pub fn move_to(hwnd: HWND, items: &[PathBuf], dest: &Path) -> bool {
 
     let mut op = SHFILEOPSTRUCTW {
         hwnd,
-        wFunc: FO_MOVE as u32,
+        wFunc: action,
         pFrom: PCWSTR(from.as_ptr()),
         pTo: PCWSTR(to.as_ptr()),
         fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOF_RENAMEONCOLLISION).0 as u16,
@@ -186,10 +200,20 @@ pub fn list_dir(dir: &Path) -> Vec<PathBuf> {
 /// lâcher sur le bureau, dans l'Explorateur, un autre enclos ou une appli.
 /// Bloque jusqu'au lâcher. Le bouton gauche doit être enfoncé.
 pub fn drag_out(hwnd: HWND, items: &[PathBuf]) {
-    use windows::Win32::System::Com::IDataObject;
     use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    if let Some(data) = donnees(items) {
+        unsafe {
+            image_glissement(hwnd, &data, &items[0]);
+            let _ = SHDoDragDrop(hwnd, &data, None, DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK);
+        }
+    }
+}
+
+/// Ces fichiers, comme l'Explorateur les donne à la fenêtre où on les lâche.
+pub(crate) fn donnees(items: &[PathBuf]) -> Option<windows::Win32::System::Com::IDataObject> {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     unsafe {
+        let mut data = None;
         let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
         for p in items {
             let w = wide(p.as_os_str());
@@ -201,15 +225,13 @@ pub fn drag_out(hwnd: HWND, items: &[PathBuf]) {
         if !pidls.is_empty() {
             let consts: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| *p as *const _).collect();
             if let Ok(arr) = SHCreateShellItemArrayFromIDLists(&consts) {
-                if let Ok(data) = arr.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) {
-                    image_glissement(hwnd, &data, &items[0]);
-                    let _ = SHDoDragDrop(hwnd, &data, None, DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK);
-                }
+                data = arr.BindToHandler(None, &BHID_DataObject).ok();
             }
         }
         for p in pidls {
             CoTaskMemFree(Some(p as *const c_void));
         }
+        data
     }
 }
 
@@ -278,6 +300,29 @@ pub fn pick_file(hwnd: HWND, title: &str, kind: &str, pattern: &str) -> Option<P
     }
 }
 
+/// Boîte « Enregistrer sous » de Windows, qui s'ouvre d'abord dans Documents.
+pub fn pick_save(hwnd: HWND, title: &str, kind: &str, ext: &str, nom: &str) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    let l = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    unsafe {
+        let dlg: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let (t, k, m, e, n) = (l(title), l(kind), l(&format!("*.{ext}")), l(ext), l(nom));
+        let _ = dlg.SetTitle(PCWSTR(t.as_ptr()));
+        let _ = dlg.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(k.as_ptr()), pszSpec: PCWSTR(m.as_ptr()) }]);
+        let _ = dlg.SetDefaultExtension(PCWSTR(e.as_ptr()));
+        let _ = dlg.SetFileName(PCWSTR(n.as_ptr()));
+        if let Ok(d) = SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_Documents, KF_FLAG_DEFAULT, None) {
+            let _ = dlg.SetDefaultFolder(&d);
+        }
+        dlg.Show(hwnd).ok()?;
+        let s = dlg.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let out = s.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(s.0 as *const c_void));
+        (!out.is_empty()).then(|| PathBuf::from(out))
+    }
+}
+
 pub fn open(path: &Path) {
     crate::bureau::ouvrir(&path.to_string_lossy(), "");
 }
@@ -300,29 +345,77 @@ pub fn load_item(path: PathBuf) -> Item {
     Item { path, name, icon }
 }
 
+/// Rang de l'icône d'un fichier dans la liste d'icônes de Windows : les fichiers du même
+/// genre ont le même.
+pub(crate) fn index_icone(path: &Path) -> Option<i32> {
+    index(path, SHGFI_SYSICONINDEX, 0)
+}
+
+/// Le rang de l'icône commune aux fichiers de cette extension, sans en ouvrir un seul.
+/// Rien si chaque fichier de ce genre a la sienne.
+pub(crate) fn index_genre(ext: &str) -> Option<i32> {
+    const FICHIER: u32 = 0x80; // FILE_ATTRIBUTE_NORMAL
+    let propre = ["", "exe", "lnk", "url", "ico", "cur", "ani", "scr", "cpl", "msc", "appref-ms", "website"].contains(&ext);
+    if propre { None } else { index(Path::new(&format!("fichier.{ext}")), SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES, FICHIER) }
+}
+
+fn index(path: &Path, quoi: SHGFI_FLAGS, attributs: u32) -> Option<i32> {
+    let p = wide(path.as_os_str());
+    let mut sfi = SHFILEINFOW::default();
+    let r = unsafe { SHGetFileInfoW(PCWSTR(p.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attributs), Some(&mut sfi), std::mem::size_of::<SHFILEINFOW>() as u32, quoi) };
+    (r != 0).then_some(sfi.iIcon)
+}
+
+/// L'icône de ce rang, en 48 px (taille « très grandes icônes » du système).
+pub(crate) fn icone_index(i: i32) -> Option<Image> {
+    unsafe {
+        let h = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok()?.GetIcon(i, ILD_TRANSPARENT.0).ok()?;
+        let img = icon_to_image(h);
+        let _ = DestroyIcon(h);
+        img
+    }
+}
+
+/// Sur le réseau : y toucher peut bloquer plusieurs secondes si le serveur ne répond pas.
+pub(crate) fn sur_le_reseau(path: &Path) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    let t = path.to_string_lossy();
+    if t.starts_with("\\\\") {
+        return true;
+    }
+    let racine = wide(std::ffi::OsStr::new(&format!("{}\\", t.chars().take(2).collect::<String>())));
+    const RESEAU: u32 = 4; // DRIVE_REMOTE
+    unsafe { GetDriveTypeW(PCWSTR(racine.as_ptr())) == RESEAU }
+}
+
+/// L'icône d'un dossier, et si c'est le dossier jaune de tout le monde.
+pub(crate) fn icone_dossier(path: &Path) -> (Option<Image>, bool) {
+    const DOSSIER: u32 = 0x10; // FILE_ATTRIBUTE_DIRECTORY
+    let commune = index(Path::new("dossier"), SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES, DOSSIER);
+    let i = if sur_le_reseau(path) { None } else { index_icone(path) }.or(commune);
+    (i.and_then(icone_index), i == commune)
+}
+
+/// Le nom d'un dossier comme le montre l'Explorateur (« Données (D:) », « Images »).
+pub(crate) fn nom_dossier(path: &Path) -> String {
+    let p = wide(path.as_os_str());
+    let mut sfi = SHFILEINFOW::default();
+    if !sur_le_reseau(path) && unsafe { SHGetFileInfoW(PCWSTR(p.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut sfi), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_DISPLAYNAME) } != 0 {
+        let n = String::from_utf16_lossy(&sfi.szDisplayName[..sfi.szDisplayName.iter().position(|c| *c == 0).unwrap_or(0)]);
+        if !n.is_empty() {
+            return n;
+        }
+    }
+    let t = path.to_string_lossy();
+    t.trim_end_matches('\\').rsplit('\\').next().unwrap_or(&t).to_string()
+}
+
 fn file_icon(path: &Path) -> Option<Image> {
+    if let Some(img) = index_icone(path).and_then(icone_index) {
+        return Some(img);
+    }
     let p = wide(path.as_os_str());
     unsafe {
-        let mut sfi = SHFILEINFOW::default();
-        let r = SHGetFileInfoW(
-            PCWSTR(p.as_ptr()),
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            Some(&mut sfi),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_SYSICONINDEX,
-        );
-        if r != 0 {
-            // Icône 48 px (taille « très grandes icônes » du système).
-            if let Ok(list) = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32) {
-                if let Ok(h) = list.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0) {
-                    let img = icon_to_image(h);
-                    let _ = DestroyIcon(h);
-                    if img.is_some() {
-                        return img;
-                    }
-                }
-            }
-        }
         let mut sfi = SHFILEINFOW::default();
         SHGetFileInfoW(
             PCWSTR(p.as_ptr()),
