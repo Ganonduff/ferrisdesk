@@ -196,6 +196,11 @@ impl Tuile {
             _ => 1.28,
         }
     }
+
+    /// Hauteur de la tuile dans un dock vertical (1 = une icône) : icône, puis texte dessous.
+    pub fn hauteur(&self) -> f32 {
+        0.62 + self.lignes.len() as f32 * 0.3
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -389,6 +394,20 @@ pub fn tuile_dock(c: &mut Canvas, text: &mut Text, t: &Tuile, x: f32, mid_y: f32
     for (i, (s, temp)) in t.lignes.iter().enumerate() {
         let op = if i == 0 || temp.is_some() || matches!(t.icone, Icone::Reseau(..)) { 1.0 } else { 0.7 };
         text.draw(c, tx, haut + pas * i as f32, s, fs, couleur_ligne(*temp, fg), op, TOUT);
+    }
+}
+
+/// La même dans un dock vertical : le texte sous l'icône. (`cx` : milieu ; `y` : haut.)
+pub fn tuile_dock_verticale(c: &mut Canvas, text: &mut Text, t: &Tuile, cx: f32, y: f32, b: f32, fg: [u8; 3]) {
+    let cote = b * 0.52;
+    icone(c, t, cx, y + cote / 2.0, cote, fg, 1.0);
+    for (i, (s, temp)) in t.lignes.iter().enumerate() {
+        // Une vitesse peut être longue (« 112 Mo/s ») : elle doit tenir dans la largeur du dock.
+        let fs = b * 0.24;
+        let fs = fs * (b * 1.2 / text.measure(s, fs).max(1.0)).min(1.0);
+        let op = if i == 0 || temp.is_some() || matches!(t.icone, Icone::Reseau(..)) { 1.0 } else { 0.7 };
+        let l = text.measure(s, fs);
+        text.draw(c, cx - l / 2.0, y + b * (0.56 + 0.3 * i as f32), s, fs, couleur_ligne(*temp, fg), op, TOUT);
     }
 }
 

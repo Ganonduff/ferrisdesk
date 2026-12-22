@@ -5,6 +5,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use crate::config::DockCote;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, IsIconic, WINDOWPLACEMENT};
 
 #[derive(Clone)]
@@ -46,6 +47,18 @@ fn lire(hmon: HMONITOR) -> Option<Ecran> {
             echelle: dx as f32 / 96.0,
         })
     }
+}
+
+/// Où poser une fenêtre de `w` × `h` ouverte depuis le dock : du côté du bureau, à `ecart` du
+/// point `ancre`, sans dépasser de l'écran.
+pub fn pres_du_dock(cote: DockCote, ancre: (i32, i32), w: i32, h: i32, ecran: &RECT, ecart: i32) -> (i32, i32) {
+    let (x, y) = match cote {
+        DockCote::Bas => (ancre.0 - w / 2, ancre.1 - h - ecart),
+        DockCote::Haut => (ancre.0 - w / 2, ancre.1 + ecart),
+        DockCote::Gauche => (ancre.0 + ecart, ancre.1 - h / 2),
+        DockCote::Droite => (ancre.0 - w - ecart, ancre.1 - h / 2),
+    };
+    (x.min(ecran.right - w - 8).max(ecran.left + 8), y.min(ecran.bottom - h - 8).max(ecran.top + 8))
 }
 
 /// Tous les écrans, le principal en premier.

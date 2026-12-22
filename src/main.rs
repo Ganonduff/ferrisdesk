@@ -42,6 +42,7 @@ mod places;
 mod raccourcis;
 mod reglages;
 mod render;
+mod reprise;
 mod sauvegarde;
 mod stash;
 mod sysinfo;
@@ -1422,6 +1423,7 @@ fn main() {
         enclos::init(hwnd);
         widgets::init(hwnd);
         ilot::config_changed();
+        reprise::au_demarrage();
         dock::config_changed();
         bulles::config_changed();
         uac::surveiller();

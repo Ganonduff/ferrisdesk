@@ -439,6 +439,18 @@ pub(crate) fn appli_existe(id: &str) -> bool {
     !id.is_empty() && unsafe { SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(p.as_ptr()), None) }.is_ok()
 }
 
+/// Le nom d'une appli du menu Démarrer (par son identifiant).
+pub(crate) fn nom_appli(id: &str) -> Option<String> {
+    let p = wide(std::ffi::OsStr::new(&format!("shell:AppsFolder\\{id}")));
+    unsafe {
+        let i: IShellItem = SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None).ok()?;
+        let n = i.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let s = n.to_string().ok();
+        CoTaskMemFree(Some(n.0 as *const _));
+        s.filter(|s| !s.is_empty())
+    }
+}
+
 /// L'icône d'une appli du Store (par son identifiant), celle du menu Démarrer : sa fenêtre,
 /// tenue par Windows (ApplicationFrameHost), n'en donne aucune.
 pub(crate) fn icone_appli(id: &str) -> Option<Image> {

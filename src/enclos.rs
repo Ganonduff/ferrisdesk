@@ -1342,19 +1342,14 @@ unsafe fn build(m: HMENU, entries: &[Entry]) {
     }
 }
 
-/// Comme `show_menu`, mais le bas du menu s'aligne sur `y` (écran) si on le donne : le dock s'en sert pour
-/// ouvrir le menu au-dessus de l'icône agrandie par la loupe.
-pub(crate) fn show_menu_bas_en(hwnd: HWND, entries: &[Entry], y: Option<i32>) -> u32 {
+/// Comme `show_menu`, mais à ce point de l'écran et avec cet alignement : le dock s'en sert pour
+/// ouvrir le menu à côté de l'icône agrandie par la loupe.
+pub(crate) fn show_menu_en(hwnd: HWND, entries: &[Entry], (pt, alignement): (POINT, TRACK_POPUP_MENU_FLAGS)) -> u32 {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return 0 };
         build(m, entries);
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        if let Some(y) = y {
-            pt.y = y;
-        }
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None).0 as u32;
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | alignement, pt.x, pt.y, 0, hwnd, None).0 as u32;
         let _ = DestroyMenu(m);
         cmd
     }

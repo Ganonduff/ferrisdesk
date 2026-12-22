@@ -27,7 +27,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{self, Couleur, IlotPosition, IlotStyle};
+use crate::config::{self, Couleur, DockCote, IlotPosition, IlotStyle};
 use crate::extras::{self, Controls, Mode, Timer, TimerEvent};
 use crate::i18n::{langue, tr};
 use crate::media::{self, Cmd, Media};
@@ -451,6 +451,18 @@ pub fn config_changed() {
     });
 }
 
+/// Le dock de cet écran se montre, se cache ou change de côté.
+pub fn suivre_dock(ecran: &str) {
+    chacun(|i| {
+        if i.ecran == ecran {
+            i.placer(i.canvas.w, i.canvas.h);
+            unsafe {
+                let _ = SetWindowPos(i.hwnd, HWND::default(), i.win.0, i.win.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    });
+}
+
 pub fn shutdown() {
     for h in ilots() {
         destroy(h);
@@ -541,7 +553,7 @@ impl Island {
     }
 }
 
-fn create(ecran: &str) {
+pub(crate) fn create(ecran: &str) {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class = WNDCLASSEXW {
@@ -793,6 +805,19 @@ impl Island {
         self.placer(w, h);
     }
 
+    /// Le dock peut être au même endroit (en haut, ou du même côté) : l'îlot se pousse.
+    fn a_cote_du_dock(&self, x: i32) -> (i32, i32) {
+        let cfg = config::get();
+        let (cote, n) = crate::dock::place_prise(&self.ecran);
+        let dx = match (cote, cfg.ilot_position) {
+            _ if cfg.ilot_style == IlotStyle::Barre => 0,
+            (DockCote::Gauche, IlotPosition::Gauche) => n,
+            (DockCote::Droite, IlotPosition::Droite) => -n,
+            _ => 0,
+        };
+        (x + dx, self.mon.top + if cote == DockCote::Haut { n } else { 0 })
+    }
+
     /// Donne à la fenêtre cette taille, à la place choisie sur l'écran.
     fn placer(&mut self, w: i32, h: i32) {
         let (cfg, k) = (config::get(), self.k);
@@ -806,7 +831,8 @@ impl Island {
                 IlotPosition::Droite => self.mon.right - w - (16.0 * k) as i32,
             }
         };
-        self.win = (x, self.mon.top, w, h);
+        let (x, y) = self.a_cote_du_dock(x);
+        self.win = (x, y, w, h);
         if self.canvas.w != w || self.canvas.h != h {
             self.canvas = Canvas::new(w, h);
             self.surface = unsafe { Surface::new(w, h) };

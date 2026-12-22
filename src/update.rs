@@ -405,6 +405,7 @@ mod tests {
 
     #[test]
     fn versions() {
+        assert!(version("v0.2.10") > version("0.2.9"));
         assert_eq!(version("v0.2.1"), Some((0, 2, 1)));
         assert_eq!(version("1.4"), Some((1, 4, 0)));
         assert_eq!(version("v2.0.0-beta.1"), Some((2, 0, 0)));

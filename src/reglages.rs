@@ -19,13 +19,13 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{self, Coin, Config, Couleur, CouleurReserve, DosRabat, Effet, IlotPosition, IlotStyle, Langue, TailleIcones, Theme, COULEURS};
+use crate::config::{self, Coin, Config, Couleur, CouleurReserve, DockCote, DosRabat, Effet, IlotPosition, IlotStyle, Langue, TailleIcones, Theme, COULEURS};
 use crate::enclos;
 use crate::i18n::tr;
 use crate::raccourcis::{self, Action, Touches};
 use crate::render::{Canvas, Text};
 use crate::sauvegarde::{self, Sauvegarde};
-use crate::{stash, Surface};
+use crate::{reprise, stash, Surface};
 
 const WM_REDESSINER: u32 = WM_APP + 40;
 /// Remettre les réglages par défaut, après confirmation.
@@ -209,6 +209,8 @@ enum Act {
     /// Choisir les touches de cette action : on attend qu'elles soient enfoncées.
     Raccourci(Action),
     RaccourcisOrigine,
+    /// Reprendre les applis de la barre des tâches dans le dock, ou y renoncer.
+    Reprise,
     /// « C'est parti » : ferme la fenêtre d'accueil.
     AccueilFini,
 }
@@ -846,13 +848,14 @@ impl Ui {
         self.option(
             p, x, y, w,
             tr("Afficher le dock", "Show the dock"),
-            tr("En bas de l'écran : les applis que tu gardes et celles qui sont ouvertes.", "At the bottom of the screen: the apps you keep and the open ones."),
+            tr("Les applis que tu gardes et celles qui sont ouvertes.", "The apps you keep and the open ones."),
             c.dock,
             |c| c.dock = !c.dock,
         );
         if !c.dock {
             return self.note(p, x, y, w, tr("Active-le pour voir ses réglages.", "Turn it on to see its settings."));
         }
+        self.choix(p, x, y, w, tr("Bord de l'écran", "Screen edge"), &[tr("Bas", "Bottom"), tr("Haut", "Top"), tr("Gauche", "Left"), tr("Droite", "Right")], &DockCote::TOUS, c.dock_cote, |c, v| c.dock_cote = v);
         self.option(
             p, x, y, w,
             tr("Remplacer la barre des tâches", "Replace the taskbar"),
@@ -860,6 +863,15 @@ impl Ui {
             c.dock_barre,
             |c| c.dock_barre = !c.dock_barre,
         );
+        if c.dock_barre && crate::demarrer::deux_places() {
+            self.option(
+                p, x, y, w,
+                tr("Menu Démarrer près de son icône", "Start menu near its icon"),
+                tr("Il s'ouvre à gauche ou au centre de l'écran, du côté de l'icône.", "It opens on the left or in the center of the screen, on the icon's side."),
+                c.dock_menu_suit,
+                |c| c.dock_menu_suit = !c.dock_menu_suit,
+            );
+        }
         self.option(p, x, y, w, tr("Sur chaque écran", "On every screen"), tr("Sinon, seulement sur l'écran principal.", "Otherwise, only on the main screen."), c.dock_tous_ecrans, |c| c.dock_tous_ecrans = !c.dock_tous_ecrans);
         if c.dock_tous_ecrans {
             self.option(p, x, y, w, tr("Fenêtres de son écran seulement", "Its own screen's windows only"), tr("Chaque dock montre ce qui est ouvert sur son écran.", "Each dock shows what is open on its screen."), c.dock_fenetres_ecran, |c| c.dock_fenetres_ecran = !c.dock_fenetres_ecran);
@@ -875,7 +887,7 @@ impl Ui {
         self.section(p, x, y, tr("Ce qu'il montre", "What it shows"));
         self.option(p, x, y, w, tr("Aperçus au survol", "Previews on hover"), tr("Les fenêtres de l'appli, en miniature.", "The app's windows, as thumbnails."), c.dock_apercus, |c| c.dock_apercus = !c.dock_apercus);
         self.option(p, x, y, w, tr("Pastilles", "Badges"), tr("Messages non lus, fenêtre qui réclame ton attention, Corbeille.", "Unread messages, windows asking for attention, Recycle Bin."), c.dock_pastilles, |c| c.dock_pastilles = !c.dock_pastilles);
-        self.option(p, x, y, w, tr("Fenêtres réduites à part", "Separate minimized windows"), tr("Chacune a aussi sa vignette, à droite.", "Each one also gets its own tile, on the right."), c.dock_reduites, |c| c.dock_reduites = !c.dock_reduites);
+        self.option(p, x, y, w, tr("Fenêtres réduites à part", "Separate minimized windows"), tr("Chacune a aussi sa vignette, après les applis.", "Each one also gets its own tile, after the apps."), c.dock_reduites, |c| c.dock_reduites = !c.dock_reduites);
         self.option(
             p, x, y, w,
             tr("Zone de notification", "Notification area"),
@@ -887,12 +899,12 @@ impl Ui {
         self.button(p, x, y, tr("Performances du PC…", "PC performance…"), Act::Tab(onglet::PERF));
 
         self.section(p, x, y, tr("Dossiers", "Folders"));
-        self.option(p, x, y, w, tr("Montrer le contenu au clic", "Show the contents on click"), tr("Au-dessus du dock. Sinon, le dossier s'ouvre dans l'Explorateur.", "Above the dock. Otherwise, the folder opens in File Explorer."), c.dock_pile, |c| c.dock_pile = !c.dock_pile);
-        self.option(p, x, y, w, tr("Téléchargements", "Downloads"), tr("Ce dossier est dans le dock, à gauche de la Corbeille.", "This folder is in the dock, left of the Recycle Bin."), c.dock_telechargements, |c| c.dock_telechargements = !c.dock_telechargements);
+        self.option(p, x, y, w, tr("Montrer le contenu au clic", "Show the contents on click"), tr("À côté du dock. Sinon, le dossier s'ouvre dans l'Explorateur.", "Next to the dock. Otherwise, the folder opens in File Explorer."), c.dock_pile, |c| c.dock_pile = !c.dock_pile);
+        self.option(p, x, y, w, tr("Téléchargements", "Downloads"), tr("Ce dossier est dans le dock, avant la Corbeille.", "This folder is in the dock, before the Recycle Bin."), c.dock_telechargements, |c| c.dock_telechargements = !c.dock_telechargements);
         self.button(p, x, y, tr("Ajouter un dossier…", "Add a folder…"), Act::DossierDock);
 
         self.section(p, x, y, tr("Quand le cacher", "When to hide it"));
-        self.masquer(p, x, y, w, c.dock_auto, c.dock_auto_max, tr("Le dock revient quand la souris touche le bas de l'écran.", "The dock comes back when the mouse touches the bottom of the screen."), |c| c.dock_auto = !c.dock_auto, |c| c.dock_auto_max = !c.dock_auto_max);
+        self.masquer(p, x, y, w, c.dock_auto, c.dock_auto_max, tr("Le dock revient quand la souris touche son bord de l'écran.", "The dock comes back when the mouse touches its edge of the screen."), |c| c.dock_auto = !c.dock_auto, |c| c.dock_auto_max = !c.dock_auto_max);
         self.note(p, x, y, w, tr("Pour garder une appli : clic droit sur son icône → Garder dans le dock, ou dépose son raccourci sur le dock. Un dossier peut aussi y être déposé.", "To keep an app: right-click its icon → Keep in dock, or drop its shortcut on the dock. You can also drop a folder there."));
     }
 
@@ -1207,6 +1219,18 @@ impl Ui {
                 c.dock_barre,
                 Act::Set(Box::new(|c| c.dock_barre = !c.dock_barre)),
             );
+            if reprise::proposee(c) {
+                self.toggle(
+                    p,
+                    x,
+                    y,
+                    w,
+                    tr("Reprendre les applis de la barre des tâches", "Bring over the taskbar apps"),
+                    tr("Celles que tu y as épinglées, dans le même ordre.", "The ones you pinned there, in the same order."),
+                    !c.dock_repris.is_empty(),
+                    Act::Reprise,
+                );
+            }
         }
         let auto = stash::autostart_enabled();
         self.toggle(p, x, y, w, tr("Démarrer avec Windows", "Start with Windows"), tr("Ferrisdesk se lance à l'ouverture de session.", "Ferrisdesk starts when you sign in."), auto, Act::Autostart(!auto));
@@ -1356,7 +1380,8 @@ impl Ui {
         let knob = if on || p.dark { [255, 255, 255] } else { [70, 70, 78] };
         self.canvas.fill_round_rect(kx, sy + 4.0 * s, k, k, k / 2.0, knob, 1.0);
         self.hits.push(Hit { r, act });
-        *y += r.3 + 10.0 * s;
+        // L'accueil est plus serré : tout doit se voir sans défiler.
+        *y += r.3 + if self.tab == ACCUEIL { 5.0 } else { 10.0 } * s;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1542,6 +1567,10 @@ impl Ui {
             Act::Autostart(on) => {
                 stash::set_autostart(*on);
                 false
+            }
+            Act::Reprise => {
+                reprise::basculer();
+                true
             }
             Act::Raccourci(a) => {
                 self.capture = Some((*a, Saisie::default()));
@@ -1843,7 +1872,10 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             WM_DESTROY => {
                 // Fermée par la croix ou par le bouton : l'accueil ne revient plus.
                 if with_ui(|u| u.tab) == Some(ACCUEIL) {
-                    config::update(|c| c.accueil_fait = true);
+                    config::update(|c| {
+                        c.accueil_fait = true;
+                        c.dock_repris.clear();
+                    });
                 }
                 with_ui(|u| u.fin_capture());
                 UI.with(|u| {

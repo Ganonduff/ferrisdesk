@@ -108,7 +108,7 @@ impl Sauvegarde {
 
     fn depuis(app: &Path, c: &Config, demarrage: bool) -> Self {
         // Ce que Ferrisdesk a changé dans ce Windows-ci n'a pas de sens ailleurs.
-        let c = Config { barre_etat_origine: 0, corbeille_cachee: false, accueil_fait: true, ..c.clone() };
+        let c = Config { barre_etat_origine: 0, demarrer_origine: 0, corbeille_cachee: false, accueil_fait: true, dock_a_remplir: false, dock_repris: Vec::new(), ..c.clone() };
         let enclos: Vec<EnclosData> = json(&app.join("enclos.json"));
         let noms = |id: &str| -> Vec<String> {
             let l = stash::list_dir(&app.join("Enclos").join(id));
@@ -199,7 +199,7 @@ impl Sauvegarde {
         let r = gardien::redistribuer(app, bureau, &self.contenu, &memes, || {
             let ici = config::lire(&app.join("reglages.json")).unwrap_or_default();
             let mut c = config::depuis(self.reglages.clone()).unwrap_or_default();
-            (c.barre_etat_origine, c.corbeille_cachee, c.accueil_fait) = (ici.barre_etat_origine, ici.corbeille_cachee, true);
+            (c.barre_etat_origine, c.demarrer_origine, c.corbeille_cachee, c.accueil_fait) = (ici.barre_etat_origine, ici.demarrer_origine, ici.corbeille_cachee, true);
             let textes = [
                 ("reglages.json", serde_json::to_string_pretty(&c)),
                 ("enclos.json", serde_json::to_string_pretty(&self.enclos)),
@@ -326,7 +326,7 @@ mod tests {
         pc.enclos(&[(1, "Jeux", &["a.lnk", "commun.txt"]), (2, "Web", &["b.lnk", "commun.txt"]), (3, "Reste", &["r.txt"])]);
         fs::write(pc.app().join("rabat.json"), r#"{"x.lnk": 7}"#).unwrap();
         fs::write(pc.app().join("widgets.json"), r#"[{"id": 1, "kind": "memo", "todos": [{"texte": "lait", "fait": true}]}]"#).unwrap();
-        let s = pc.sauver(&Config { dock_taille: 64, barre_etat_origine: 9, ..Default::default() });
+        let s = pc.sauver(&Config { dock_taille: 64, barre_etat_origine: 9, demarrer_origine: 9, ..Default::default() });
         // Depuis : a.lnk a changé d'enclos, b.lnk est retourné sur le bureau, « Reste » a disparu
         // (r.txt aussi), un fichier est arrivé dans « Web » et un nouvel enclos existe.
         let _ = fs::remove_dir_all(pc.app().join("Enclos"));
@@ -334,7 +334,7 @@ mod tests {
         pc.poser("b.lnk");
         pc.poser("libre.txt");
         fs::write(pc.app().join("widgets.json"), "[]").unwrap();
-        fs::write(pc.app().join("reglages.json"), r#"{"dock_taille": 30, "barre_etat_origine": 257, "corbeille_cachee": true}"#).unwrap();
+        fs::write(pc.app().join("reglages.json"), r#"{"dock_taille": 30, "barre_etat_origine": 257, "demarrer_origine": 2, "corbeille_cachee": true}"#).unwrap();
         pc.restaurer(&s);
         assert_eq!(pc.dans("app/Enclos/1"), ["a.lnk", "commun.txt"]);
         assert_eq!(pc.dans("app/Enclos/2"), ["b.lnk", "commun.txt", "recent2.txt"]);
@@ -345,7 +345,7 @@ mod tests {
         assert!(!pc.app().join("Enclos/4").exists() && !pc.app().join("sorties.json").exists());
         let c = config::lire(&pc.app().join("reglages.json")).unwrap();
         // L'état de ce Windows-ci n'est pas remplacé par celui de la sauvegarde.
-        assert_eq!((c.dock_taille, c.barre_etat_origine, c.corbeille_cachee, c.accueil_fait), (64, 257, true, true));
+        assert_eq!((c.dock_taille, c.barre_etat_origine, c.demarrer_origine, c.corbeille_cachee, c.accueil_fait), (64, 257, 2, true, true));
         let w: Vec<WidgetData> = json(&pc.app().join("widgets.json"));
         assert_eq!((w.len(), w[0].todos[0].texte.as_str()), (1, "lait"));
         assert_eq!(json::<HashMap<String, usize>>(&pc.app().join("rabat.json")).get("x.lnk"), Some(&7));

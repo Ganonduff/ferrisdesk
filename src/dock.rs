@@ -1,11 +1,11 @@
-//! Le dock : une rangée d'icônes en bas de l'écran, comme sur macOS, qui peut
+//! Le dock : une rangée d'icônes au bord de l'écran (en bas, en haut ou sur un côté), qui peut
 //! remplacer la barre des tâches de Windows.
 //!
 //! - Démarrer, les applis gardées, les dossiers gardés, les Téléchargements et la Corbeille,
 //!   puis les applis seulement ouvertes (un point dessous) ;
-//! - un clic sur un dossier montre son contenu au-dessus (pile.rs) ; un fichier lâché sur
+//! - un clic sur un dossier montre son contenu à côté (pile.rs) ; un fichier lâché sur
 //!   un dossier y est rangé ;
-//! - les fenêtres réduites, à droite (comme sur macOS) ;
+//! - les fenêtres réduites, au bout ;
 //! - la zone de notification (réseau, volume, heure, icônes
 //!   cachées) et un coin « afficher le bureau » quand le dock remplace la barre ;
 //! - les icônes grossissent sous la souris (effet loupe) ;
@@ -18,8 +18,11 @@
 //!
 //! En mode « remplacer la barre des tâches », la barre de Windows est cachée
 //! (et remise telle quelle quand on décoche l'option ou qu'on quitte Ferrisdesk), et
-//! le dock réserve sa place en bas de l'écran : les fenêtres agrandies s'arrêtent
-//! au-dessus, comme avec la vraie barre.
+//! le dock réserve sa place au bord de l'écran : les fenêtres agrandies s'arrêtent
+//! là, comme avec la vraie barre.
+//!
+//! Les quatre côtés partagent le même dessin. Tout se mesure le long du dock (`a`, `la`) et
+//! depuis le bord de l'écran (`d`, `ld`) ; `cadre` en fait un rectangle.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -41,40 +44,56 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config;
+use crate::config::{self, DockCote};
 use crate::i18n::tr;
 use crate::render::{Canvas, Image, Text};
 use crate::panneau::{self, Genre};
 use crate::pile;
 use crate::pastilles::{self, Pastille};
-use crate::enclos::{show_menu_bas_en, Entry};
+use crate::enclos::{show_menu_en, Entry};
 
-/// Menu du dock : s'ouvre au-dessus de l'icône (même agrandie par la loupe), et la loupe
+/// Menu du dock : s'ouvre à côté de l'icône (même agrandie par la loupe), et la loupe
 /// reste en place tant que le menu est ouvert.
 fn show_menu_bas(hwnd: HWND, entries: &[Entry]) -> u32 {
-    let y = debut_menu();
-    let cmd = show_menu_bas_en(hwnd, entries, y);
+    let place = debut_menu();
+    let cmd = show_menu_en(hwnd, entries, place);
     fin_menu(hwnd);
     cmd
 }
 
-/// Marque le menu comme ouvert ; renvoie l'ordonnée écran du haut de l'icône sous la souris.
-fn debut_menu() -> Option<i32> {
-    let y = with(|d| {
+/// Marque le menu comme ouvert ; renvoie le point où l'ouvrir : sous la souris, mais à côté de
+/// l'icône.
+fn debut_menu() -> (POINT, TRACK_POPUP_MENU_FLAGS) {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    let cote = config::get().dock_cote;
+    let bord = with(|d| {
         d.menu = true;
         // L'aperçu des fenêtres (ouvert, ou sur le point de s'ouvrir) cacherait le menu.
         d.vise = None;
         unsafe {
             let _ = KillTimer(d.hwnd, APERCU);
         }
-        let mx = d.mouse?;
-        let i = d.rects.iter().position(|r| mx >= r.0 - 4.0 && mx < r.0 + r.2 + 4.0)?;
-        let r = d.rects.get(i)?;
-        Some(d.win.1 + (r.1.min(d.canvas.h as f32 - d.bar_height()) - 6.0 * d.s) as i32)
+        let m = d.mouse?;
+        let r = *d.rects.iter().find(|r| d.sur(**r, m, 4.0))?;
+        let (x, y) = d.point(m, d.profondeur(r).max(d.bar_height()) + 6.0 * d.s);
+        Some((d.win.0 + x as i32, d.win.1 + y as i32))
     })
     .flatten();
     apercu::fermer();
-    y
+    match (bord, cote.vertical()) {
+        (Some((x, _)), true) => pt.x = x,
+        (Some((_, y)), false) => pt.y = y,
+        _ => {}
+    }
+    let alignement = match cote {
+        DockCote::Bas => TPM_BOTTOMALIGN,
+        DockCote::Haut | DockCote::Gauche => TPM_TOPALIGN,
+        DockCote::Droite => TPM_RIGHTALIGN,
+    };
+    (pt, alignement)
 }
 
 /// Le menu est refermé : la loupe suit de nouveau la souris, ou s'éteint si elle est partie.
@@ -86,8 +105,9 @@ fn fin_menu(hwnd: HWND) {
     with(|d| {
         d.menu = false;
         let dedans = p.x >= d.win.0 && p.x < d.win.0 + d.win.2 && p.y >= d.win.1 && p.y < d.win.1 + d.win.3;
-        if dedans {
-            d.mouse = Some((p.x - d.win.0) as f32);
+        let place = d.place((p.x - d.win.0) as f32, (p.y - d.win.1) as f32).filter(|_| dedans);
+        if place.is_some() {
+            d.mouse = place;
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             unsafe {
                 let _ = TrackMouseEvent(&mut tme);
@@ -107,6 +127,7 @@ const REFRESH: usize = 2;
 const APERCU: usize = 3;
 /// Animation des icônes de performances.
 const PERF: usize = 4;
+const WM_MOUSELEAVE_: u32 = 0x02A3;
 const WM_APPBAR: u32 = WM_APP + 60;
 /// La liste des icônes de notification a changé.
 const WM_TRAY_CHANGED: u32 = WM_APP + 61;
@@ -126,7 +147,7 @@ enum Kind {
     Downloads,
     /// Dossier gardé. `commun` : il a l'icône jaune de tout le monde, on y écrit son initiale.
     Dossier { key: String, path: PathBuf, commun: bool },
-    /// Performances du PC : rang dans `Dock::tuiles`, et largeur.
+    /// Performances du PC : rang dans `Dock::tuiles`, et longueur.
     Perf(usize, f32),
     /// Zone de notification (quand le dock remplace la barre des tâches).
     TrayChevron,
@@ -137,9 +158,10 @@ enum Kind {
 }
 
 impl Kind {
-    /// Largeur relative (1 = une icône).
-    fn width(&self) -> f32 {
+    /// Longueur relative, le long du dock (1 = une icône).
+    fn longueur(&self, vertical: bool) -> f32 {
         match self {
+            Kind::TrayClock if vertical => 0.72,
             Kind::TrayChevron | Kind::TrayNet | Kind::TrayVol => 0.55,
             Kind::TrayClock => 1.45,
             Kind::Perf(_, l) => *l,
@@ -183,9 +205,9 @@ impl Item {
 struct Glisse {
     /// Position actuelle de l'icône dans `items` (elle change quand elle passe devant une autre).
     idx: usize,
-    /// Position de la souris.
+    /// Position de la souris le long du dock.
     x: f32,
-    /// Écart entre la souris et le bord gauche de l'icône au moment de la saisir.
+    /// Écart entre la souris et le début de l'icône au moment de la saisir.
     dx: f32,
 }
 
@@ -200,14 +222,16 @@ enum Depot {
 }
 
 struct Dock {
+    /// Le bord de l'écran où il est (relu dans les réglages par `relayout`).
+    cote: DockCote,
     /// Un menu du dock est ouvert (la loupe ne doit pas s'éteindre).
     menu: bool,
     /// Une fenêtre est maximisée sur cet écran.
     maximisee: bool,
     tuiles: Vec<perf::Tuile>,
-    /// Ce qu'il y a derrière chaque tuile (x, y, largeur, pixels), pour les animer sans
+    /// Ce qu'il y a derrière chaque tuile (x, y, largeur, rang, pixels), pour les animer sans
     /// redessiner tout le dock.
-    fonds: Vec<(i32, i32, i32, Vec<u32>)>,
+    fonds: Vec<(i32, i32, i32, usize, Vec<u32>)>,
     perf_timer: bool,
     hwnd: HWND,
     /// Y a-t-il un dock sur plusieurs écrans ?
@@ -234,7 +258,7 @@ struct Dock {
     left_at: Option<Instant>,
     timer_on: bool,
     appbar: bool,
-    /// Place réservée en bas de l'écran (pour ne pas la redemander sans raison).
+    /// Place réservée au bord de l'écran (pour ne pas la redemander sans raison).
     reserve: RECT,
     clock: String,
     /// Élément sous la souris, pour l'aperçu.
@@ -242,7 +266,7 @@ struct Dock {
     /// Ordre des applis ouvertes non gardées : celui d'ouverture, comme la barre des
     /// tâches de Windows. Il ne change plus quand on clique sur une appli.
     ordre: Vec<String>,
-    /// Bouton enfoncé sur une appli (indice, x) : devient un glissement après quelques pixels.
+    /// Bouton enfoncé sur une appli (indice, place le long du dock) : devient un glissement après quelques pixels.
     appui: Option<(usize, f32)>,
     glisse: Option<Glisse>,
     depot: Depot,
@@ -474,6 +498,11 @@ pub fn config_changed() {
     static DOSSIERS: std::sync::Once = std::sync::Once::new();
     DOSSIERS.call_once(reconnaitre_dossiers);
     let cfg = config::get();
+    if D.with(|s| s.borrow().iter().any(|d| d.cote != cfg.dock_cote)) {
+        // Ouverts pour l'ancienne place du dock.
+        panneau::fermer();
+        apercu::fermer();
+    }
     let voulus = if cfg.dock { ecrans::choisis(cfg.dock_tous_ecrans) } else { Vec::new() };
     let presents: Vec<(HWND, String)> = D.with(|s| s.borrow().iter().map(|d| (d.hwnd, d.ecran.clone())).collect());
     for (h, cle) in &presents {
@@ -508,6 +537,9 @@ pub fn config_changed() {
         if hidden_now || config::get().barre_etat_origine != 0 {
             set_taskbar_hidden(false);
         }
+    }
+    if !cfg.dock_menu_suit || !replacing() {
+        demarrer::rendre();
     }
     // Les icônes de notification : reçues par Ferrisdesk dès que la zone est affichée
     // quelque part (dock ou îlot), barre de Windows cachée ou non.
@@ -582,6 +614,24 @@ pub fn shutdown() {
     if config::get().barre_etat_origine != 0 {
         set_taskbar_hidden(false);
     }
+    demarrer::rendre();
+}
+
+thread_local! {
+    /// Ce que le dock de chaque écran occupe en ce moment : son bord, et son épaisseur (0 caché).
+    static PLACES: RefCell<HashMap<String, (DockCote, i32)>> = RefCell::new(HashMap::new());
+}
+
+/// Le bord et l'épaisseur du dock de cet écran : l'îlot, en haut lui aussi, se pousse.
+pub fn place_prise(ecran: &str) -> (DockCote, i32) {
+    PLACES.with(|p| p.borrow().get(ecran).copied()).unwrap_or((DockCote::Bas, 0))
+}
+
+fn noter_place(ecran: &str, place: (DockCote, i32)) {
+    if place_prise(ecran) != place {
+        PLACES.with(|p| p.borrow_mut().insert(ecran.to_string(), place));
+        crate::ilot::suivre_dock(ecran);
+    }
 }
 
 fn destroy(h: HWND) {
@@ -590,6 +640,7 @@ fn destroy(h: HWND) {
         s.iter().position(|d| d.hwnd == h).map(|i| s.remove(i))
     });
     if let Some(d) = retire {
+        noter_place(&d.ecran, (DockCote::Bas, 0));
         unsafe {
             let _ = DeregisterShellHookWindow(h);
             if d.appbar {
@@ -701,6 +752,41 @@ fn lnk_target(p: &std::path::Path) -> Option<String> {
     }
 }
 
+const STORE: &str = "shell:AppsFolder\\";
+
+/// Une appli du Store n'a pas de fichier à lancer : le dock la garde par son identifiant.
+pub(crate) fn epingle_store(id: &str) -> String {
+    format!("{STORE}{id}")
+}
+
+fn appli_store(p: &str) -> Option<&str> {
+    p.get(..STORE.len()).filter(|d| d.eq_ignore_ascii_case(STORE)).map(|_| &p[STORE.len()..])
+}
+
+/// L'appli que désigne une épingle (raccourci, programme ou appli du Store).
+pub(crate) fn identite(p: &str) -> String {
+    match appli_store(p) {
+        Some(id) => format!("uwp:{id}"),
+        None if p.to_lowercase().ends_with(".lnk") => identite_raccourci(p),
+        None => appid::identity(p),
+    }
+}
+
+/// Une appli du Store gardée par son identifiant (`uwp:Famille!Appli`), mais dont le programme
+/// ouvre lui-même ses fenêtres (`pkg:famille\\…`), comme Outlook ou le Terminal.
+fn meme_paquet(epingle: &str, ouverte: &str) -> bool {
+    let famille = epingle.strip_prefix("uwp:").and_then(|i| i.split_once('!')).map(|i| i.0);
+    let paquet = ouverte.strip_prefix("pkg:").and_then(|p| p.split('\\').next());
+    famille.zip(paquet).is_some_and(|(f, p)| f.eq_ignore_ascii_case(p))
+}
+
+/// Le nom d'une appli gardée. (Demandé chaque seconde : Windows n'est interrogé qu'une fois.)
+fn nom_epingle(p: &str) -> String {
+    thread_local!(static NOMS: RefCell<HashMap<String, String>> = Default::default());
+    let Some(id) = appli_store(p) else { return appid::display_name(Path::new(p)) };
+    NOMS.with(|n| n.borrow_mut().entry(id.to_string()).or_insert_with(|| stash::nom_appli(id).unwrap_or_else(|| id.to_string())).clone())
+}
+
 /// L'identité du programme visé par un raccourci. Le dock la demande chaque seconde pour chaque
 /// appli gardée : le raccourci n'est relu que si le fichier a changé.
 fn identite_raccourci(p: &str) -> String {
@@ -783,6 +869,7 @@ impl Dock {
     fn nouveau(hwnd: HWND, ecran: &str) -> Self {
         Self {
             hwnd,
+            cote: config::get().dock_cote,
             plusieurs: false,
             ecran: ecran.to_string(),
             hmon: HMONITOR::default(),
@@ -825,7 +912,9 @@ impl Dock {
         if let Some(i) = self.icon_cache.get(key) {
             return i.clone();
         }
-        let img = if let Some(id) = key.strip_prefix("uwp:") {
+        let img = if let Some(id) = appli_store(&path.to_string_lossy()) {
+            stash::icone_appli(id)
+        } else if let Some(id) = key.strip_prefix("uwp:") {
             stash::icone_appli(id).or_else(|| win.and_then(window_icon))
         } else if key.starts_with("pwa:") { win.and_then(window_icon) } else { stash::load_item(path.to_path_buf()).icon };
         let img = img.map(Arc::new);
@@ -900,7 +989,7 @@ impl Dock {
             }
             let mut p = p.clone();
             // L'appli a changé de dossier en se mettant à jour : on corrige l'épingle.
-            if !std::path::Path::new(&p).exists() {
+            if appli_store(&p).is_none() && !std::path::Path::new(&p).exists() {
                 if let Some(new) = appid::resolve(&p) {
                     let new = new.display().to_string();
                     config::update(|c| {
@@ -912,7 +1001,7 @@ impl Dock {
                     p = new;
                 }
             }
-            let id = if p.to_lowercase().ends_with(".lnk") { identite_raccourci(&p) } else { appid::identity(&p) };
+            let id = identite(&p);
             // Une même appli gardée deux fois (raccourci et .exe) n'a qu'une icône.
             if id.is_empty() || !pins.iter().any(|x| x.1 == id) {
                 pins.push((p, id));
@@ -921,7 +1010,7 @@ impl Dock {
         // D'abord les correspondances exactes, puis les applis ouvertes par un lanceur.
         let mut pin_wins: Vec<Vec<HWND>> = vec![Vec::new(); pins.len()];
         for (i, r) in running.iter().enumerate() {
-            let hit = pins.iter().position(|p| p.1 == r.0).or_else(|| pins.iter().position(|p| appid::launched_by(&r.0, &p.1)));
+            let hit = pins.iter().position(|p| p.1.eq_ignore_ascii_case(&r.0) || meme_paquet(&p.1, &r.0)).or_else(|| pins.iter().position(|p| appid::launched_by(&r.0, &p.1)));
             if let Some(n) = hit {
                 pin_wins[n].push(r.3);
                 used[i] = true;
@@ -932,7 +1021,7 @@ impl Dock {
             let key = p.to_lowercase();
             let icon = self.icon_for(&key, &path, None);
             let (wins, ailleurs) = wins.into_iter().partition(&ici);
-            let name = appid::display_name(&path);
+            let name = nom_epingle(&p);
             items.push(Item::new(Kind::App { key, path, pinned: true, wins, ailleurs }, name, icon));
         }
         let mut groups: Vec<(String, PathBuf, String, Vec<HWND>)> = Vec::new();
@@ -984,7 +1073,8 @@ impl Dock {
         if cfg.dock_perf {
             crate::sysinfo::start_perf();
             self.tuiles = perf::tuiles(&cfg.perf_mesures, &crate::sysinfo::perf());
-            items.extend(self.tuiles.iter().enumerate().map(|(i, t)| Item::new(Kind::Perf(i, t.largeur()), t.bulle(), None)));
+            let v = self.cote.vertical();
+            items.extend(self.tuiles.iter().enumerate().map(|(i, t)| Item::new(Kind::Perf(i, if v { t.hauteur() } else { t.largeur() }), t.bulle(), None)));
         }
         if cfg.dock_perf != self.perf_timer && !self.hwnd.is_invalid() {
             self.perf_timer = cfg.dock_perf;
@@ -1026,11 +1116,28 @@ impl Dock {
         b + b * 0.32 + 8.0 * self.s
     }
 
-    /// En mode « barre des tâches », le dock réserve sa place en bas de l'écran.
+    /// En mode « barre des tâches », le dock réserve sa place au bord de l'écran.
     fn update_appbar(&mut self) {
-        let want = replacing() && !config::get().dock_auto;
+        let cfg = config::get();
+        let want = replacing() && !cfg.dock_auto;
+        let edge = match cfg.dock_cote {
+            DockCote::Bas => ABE_BOTTOM,
+            DockCote::Haut => ABE_TOP,
+            DockCote::Gauche => ABE_LEFT,
+            DockCote::Droite => ABE_RIGHT,
+        };
+        // La bande d'épaisseur `h` contre ce bord.
+        let bande = |mut r: RECT, h: i32| {
+            match cfg.dock_cote {
+                DockCote::Bas => r.top = r.bottom - h,
+                DockCote::Haut => r.bottom = r.top + h,
+                DockCote::Gauche => r.right = r.left + h,
+                DockCote::Droite => r.left = r.right - h,
+            }
+            r
+        };
         unsafe {
-            let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uCallbackMessage: WM_APPBAR, uEdge: ABE_BOTTOM, ..Default::default() };
+            let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uCallbackMessage: WM_APPBAR, uEdge: edge, ..Default::default() };
             if want {
                 if !self.appbar {
                     SHAppBarMessage(ABM_NEW, &mut abd);
@@ -1039,15 +1146,14 @@ impl Dock {
                 let Some(e) = ecrans::par_cle(&self.ecran) else { return };
                 self.s = e.echelle;
                 let h = self.bar_height() as i32;
-                let m = e.rect;
-                let voulu = RECT { left: m.left, right: m.right, top: m.bottom - h, bottom: m.bottom };
+                let voulu = bande(e.rect, h);
                 if voulu == self.reserve {
                     return;
                 }
                 self.reserve = voulu;
                 abd.rc = voulu;
                 SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-                abd.rc.top = abd.rc.bottom - h;
+                abd.rc = bande(abd.rc, h);
                 SHAppBarMessage(ABM_SETPOS, &mut abd);
             } else if self.appbar {
                 SHAppBarMessage(ABM_REMOVE, &mut abd);
@@ -1064,16 +1170,68 @@ impl Dock {
         self.mon = e.rect;
         self.work = e.travail;
         self.plusieurs = config::get().dock_tous_ecrans && ecrans::tous().len() > 1;
+        self.cote = config::get().dock_cote;
         let b = config::get().dock_taille as f32 * self.s;
-        let w = self.mon.right - self.mon.left;
-        let h = (b * 1.75 + 46.0 * self.s) as i32;
-        // Remplaçant de la barre : collé au bas de l'écran (sa place est réservée).
-        let bottom = if replacing() { self.mon.bottom } else { self.work.bottom };
-        self.win = (self.mon.left, bottom - h, w, h);
+        // Remplaçant de la barre : collé au bord de l'écran (sa place est réservée).
+        let (m, z) = (self.mon, if replacing() { self.mon } else { self.work });
+        // La loupe, et l'étiquette du côté du bureau (plus longue que haute).
+        let epaisseur = (b * 1.75 + if self.cote.vertical() { 330.0 } else { 46.0 } * self.s) as i32;
+        self.win = match self.cote {
+            DockCote::Bas => (m.left, z.bottom - epaisseur, m.right - m.left, epaisseur),
+            DockCote::Haut => (m.left, z.top, m.right - m.left, epaisseur),
+            DockCote::Gauche => (z.left, z.top, epaisseur, z.bottom - z.top),
+            DockCote::Droite => (z.right - epaisseur, z.top, epaisseur, z.bottom - z.top),
+        };
+        let (w, h) = (self.win.2, self.win.3);
         if self.canvas.w != w || self.canvas.h != h {
             self.canvas = Canvas::new(w, h);
             self.surface = unsafe { Surface::new(w, h) };
+            self.fonds.clear();
         }
+    }
+
+    // --- Le long du dock, et depuis le bord de l'écran ---
+
+    /// Longueur disponible.
+    fn long(&self) -> f32 {
+        if self.cote.vertical() { self.canvas.h as f32 } else { self.canvas.w as f32 }
+    }
+
+    /// Un point : `a` le long du dock, `d` depuis le bord de l'écran.
+    fn point(&self, a: f32, d: f32) -> (f32, f32) {
+        let r = cadre(self.cote, &self.canvas, a, 0.0, d, 0.0);
+        (r.0, r.1)
+    }
+
+    /// Le début et la longueur d'un rectangle, le long du dock.
+    fn etendue(&self, r: R4) -> (f32, f32) {
+        if self.cote.vertical() { (r.1, r.3) } else { (r.0, r.2) }
+    }
+
+    /// Jusqu'où va un rectangle depuis le bord de l'écran.
+    fn profondeur(&self, r: R4) -> f32 {
+        match self.cote {
+            DockCote::Bas => self.canvas.h as f32 - r.1,
+            DockCote::Haut => r.1 + r.3,
+            DockCote::Gauche => r.0 + r.2,
+            DockCote::Droite => self.canvas.w as f32 - r.0,
+        }
+    }
+
+    /// Cette place, le long du dock, est-elle sur ce rectangle (à `marge` près) ?
+    fn sur(&self, r: R4, a: f32, marge: f32) -> bool {
+        let (debut, l) = self.etendue(r);
+        a >= debut - marge && a < debut + l + marge
+    }
+
+    /// La place de la souris le long du dock. `None` sur l'étiquette d'un dock vertical : elle
+    /// déborde loin sur le bureau, et la souris qui la traverse a quitté le dock.
+    fn place(&self, x: f32, y: f32) -> Option<f32> {
+        if !self.cote.vertical() {
+            return Some(x);
+        }
+        let d = self.profondeur((x, y, 0.0, 0.0));
+        (d <= self.rects.iter().map(|r| self.profondeur(*r)).fold(self.bar_height(), f32::max) + 6.0 * self.s).then_some(y)
     }
 
     /// Une image de l'animation des performances : seules leurs tuiles sont redessinées.
@@ -1086,14 +1244,14 @@ impl Dock {
         let fg = self.look().fg;
         let larg = self.canvas.w;
         let mut zone = RECT { left: i32::MAX, top: i32::MAX, right: 0, bottom: 0 };
-        for (i, (x, y, w, px)) in self.fonds.iter().enumerate() {
+        for (x, y, w, n, px) in &self.fonds {
             for (j, rangee) in px.chunks_exact(*w as usize).enumerate() {
                 let d = ((y + j as i32) * larg + x) as usize;
                 self.canvas.px[d..d + *w as usize].copy_from_slice(rangee);
             }
             let h = px.len() as i32 / w;
-            if let Some(t) = self.tuiles.get(i) {
-                perf::tuile_dock(&mut self.canvas, &mut self.text, t, *x as f32, *y as f32 + h as f32 / 2.0, b, fg);
+            if let Some(t) = self.tuiles.get(*n) {
+                tuile(self.cote, &mut self.canvas, &mut self.text, t, (*x as f32, *y as f32, *w as f32, h as f32), b, fg);
             }
             zone = RECT { left: zone.left.min(*x), top: zone.top.min(*y), right: zone.right.max(x + w), bottom: zone.bottom.max(y + h) };
         }
@@ -1134,21 +1292,40 @@ impl Dock {
         }
     }
 
-    /// Taille d'une icône, réduite si tout ne tient pas sur l'écran.
+    /// Taille d'une icône, réduite si tout ne tient pas sur l'écran. La loupe allonge le dock
+    /// d'une icône et demie : sa place est comptée, sinon les deux bouts sortiraient de l'écran.
     fn taille(&self) -> f32 {
-        let unites: f32 = self.items.iter().map(|i| i.kind.width()).sum::<f32>() + (self.items.len() as f32 + 1.0) * 0.2;
-        (config::get().dock_taille as f32 * self.s).min((self.canvas.w as f32 - 16.0 * self.s) / unites.max(1.0))
+        let loupe = if config::get().dock_loupe { 1.6 } else { 0.0 };
+        let unites: f32 = self.items.iter().map(|i| i.kind.longueur(self.cote.vertical())).sum::<f32>() + (self.items.len() as f32 + 1.0) * 0.2 + loupe;
+        (config::get().dock_taille as f32 * self.s).min((self.long() - 16.0 * self.s) / unites.max(1.0))
     }
 
-    /// Largeur de chaque élément (avec l'effet loupe) et largeur totale.
+    /// Milieu de l'icône Démarrer au repos (sans la loupe), depuis le bord gauche de l'écran.
+    fn centre_demarrer(&self) -> f32 {
+        let b = self.taille();
+        match self.cote {
+            DockCote::Gauche => return b / 2.0,
+            DockCote::Droite => return (self.mon.right - self.mon.left) as f32 - b / 2.0,
+            _ => {}
+        }
+        let gap = b * 0.2;
+        let total: f32 = self.items.iter().map(|i| b * i.kind.longueur(false) + gap).sum::<f32>() + gap;
+        (self.canvas.w as f32 - total) / 2.0 + gap + b / 2.0
+    }
+
+    /// Prépare la place du menu Démarrer, du côté de son icône. Vrai si elle vient de changer.
+    fn suivre_demarrer(&self) -> bool {
+        config::get().dock_menu_suit && replacing() && demarrer::suivre(self.centre_demarrer(), (self.mon.right - self.mon.left) as f32, self.s)
+    }
+
+    /// Longueur de chaque élément (avec l'effet loupe) et longueur totale.
     fn layout(&self) -> (Vec<f32>, f32, f32) {
         let cfg = config::get();
         let b = self.taille();
         let gap = b * 0.2;
-        let base: Vec<f32> = self.items.iter().map(|it| b * it.kind.width()).collect();
+        let base: Vec<f32> = self.items.iter().map(|it| b * it.kind.longueur(self.cote.vertical())).collect();
         let base_total: f32 = base.iter().sum::<f32>() + (base.len() as f32 + 1.0) * gap;
-        let cw = self.canvas.w as f32;
-        let mut x = (cw - base_total) / 2.0 + gap;
+        let mut x = (self.long() - base_total) / 2.0 + gap;
         let mut sizes = base.clone();
         for (i, it) in self.items.iter().enumerate() {
             if cfg.dock_loupe && it.kind.magnifies() && self.glisse.is_none() {
@@ -1178,6 +1355,8 @@ impl Dock {
         let lk = self.look();
         let b = self.taille();
         let (cw, ch) = (self.canvas.w as f32, self.canvas.h as f32);
+        let (cote, long) = (self.cote, self.long());
+        let r4 = |a: f32, la: f32, d: f32, ld: f32| cadre_de(cote, cw, ch, a, la, d, ld);
         self.canvas.px.fill(0);
         self.rects.clear();
         self.fonds.clear();
@@ -1185,20 +1364,25 @@ impl Dock {
         let pad = b * 0.16;
         let slide = self.hide_t * (b + pad * 2.0 + 14.0 * s);
         let bg_h = b + pad * 2.0;
-        let bg_y = ch - bg_h - 8.0 * s + slide;
-        let bg_x = (cw - total) / 2.0;
+        // Du bord de l'écran au fond du dock (négatif : il glisse dehors).
+        let bg_d = 8.0 * s - slide;
+        let debut = (long - total) / 2.0;
+        if !self.hwnd.is_invalid() {
+            let visible = ((8.0 * s + bg_h) * (1.0 - self.hide_t)).round() as i32;
+            noter_place(&self.ecran, (cote, if cote == DockCote::Bas { 0 } else { visible }));
+        }
         if cfg.dock_auto {
-            self.canvas.fill_round_rect(bg_x, ch - 4.0 * s, total, 4.0 * s, 0.0, [0, 0, 0], 1.5 / 255.0);
+            // En haut, l'îlot est posé devant : la bande dépasse de chaque côté.
+            let l = if cote == DockCote::Haut { total.max(760.0 * s).min(cw * 0.8) } else { total };
+            plein(&mut self.canvas, r4((long - l) / 2.0, l, 0.0, 4.0 * s), 0.0, [0, 0, 0], 1.5 / 255.0);
         }
         if self.hide_t > 0.98 {
             self.present();
             return;
         }
-        self.canvas.fill_round_rect(bg_x - 1.0, bg_y - 1.0, total + 2.0, bg_h + 2.0, bg_h * 0.32 + 1.0, [255, 255, 255], 0.16);
-        self.canvas.fill_round_rect(bg_x, bg_y, total, bg_h, bg_h * 0.32, lk.bg, lk.alpha);
-        let mut x = bg_x + gap;
-        let base_y = bg_y + pad + b;
-        let mid_y = bg_y + bg_h / 2.0;
+        plein(&mut self.canvas, r4(debut - 1.0, total + 2.0, bg_d - 1.0, bg_h + 2.0), bg_h * 0.32 + 1.0, [255, 255, 255], 0.16);
+        plein(&mut self.canvas, r4(debut, total, bg_d, bg_h), bg_h * 0.32, lk.bg, lk.alpha);
+        let mut a = debut + gap;
         let accent = reglages::accent();
         // Sur un fond clair, les signes et le texte deviennent sombres.
         let clair = lk.fg[0] < 128;
@@ -1206,7 +1390,7 @@ impl Dock {
         let pastille = if clair { [255, 255, 255] } else { [36, 36, 44] };
         let all = |_: i32, _: i32| true;
         let hover_i = self.mouse.and_then(|mx| {
-            let mut xx = bg_x + gap;
+            let mut xx = debut + gap;
             sizes.iter().position(|sz| {
                 let hit = mx >= xx - gap / 2.0 && mx < xx + sz + gap / 2.0;
                 xx += sz + gap;
@@ -1220,7 +1404,10 @@ impl Dock {
         let mut prev_section = 0;
         for (i, it) in items.iter().enumerate() {
             let sz = sizes[i];
-            let y = base_y - sz;
+            // L'icône (carrée), et toute l'épaisseur du dock à cet endroit.
+            let (x, y, ..) = r4(a, sz, bg_d + pad, sz);
+            let zone = r4(a, sz, bg_d, bg_h);
+            let (zx, zy) = (zone.0 + zone.2 / 2.0, zone.1 + zone.3 / 2.0);
             // Séparateurs entre les sections (gardées | corbeille | ouvertes | réduites | mesures | notification).
             let section = match it.kind {
                 Kind::Start | Kind::App { pinned: true, .. } => 0,
@@ -1231,11 +1418,11 @@ impl Dock {
                 _ => 5,
             };
             if section != prev_section {
-                self.canvas.fill_round_rect(x - gap / 2.0 - 0.6 * s, bg_y + pad, 1.2 * s, b, 0.0, lk.fg, 0.22);
+                plein(&mut self.canvas, r4(a - gap / 2.0 - 0.6 * s, 1.2 * s, bg_d + pad, b), 0.0, lk.fg, 0.22);
                 prev_section = section;
             }
             if hover_i == Some(i) && !it.kind.magnifies() {
-                self.canvas.fill_round_rect(x - 3.0 * s, bg_y + pad * 0.6, sz + 6.0 * s, bg_h - pad * 1.2, 8.0 * s, lk.fg, 0.12);
+                plein(&mut self.canvas, r4(a - 3.0 * s, sz + 6.0 * s, bg_d + pad * 0.6, bg_h - pad * 1.2), 8.0 * s, lk.fg, 0.12);
             }
             let dragged = self.glisse.as_ref().is_some_and(|g| g.idx == i);
             if self.depot == Depot::Dossier(i) {
@@ -1274,14 +1461,14 @@ impl Dock {
                 Kind::App { wins, .. } => {
                     self.app_icon(it, x, y, sz);
                     if !wins.is_empty() {
-                        // Point sous l'appli ouverte ; plus large si elle est devant,
+                        // Point entre l'appli ouverte et le bord de l'écran ; plus large si elle est devant,
                         // pâle si toutes ses fenêtres sont réduites.
                         let active = wins.contains(&fg_win);
                         let reduced = wins.iter().all(|h| unsafe { IsIconic(*h).as_bool() });
                         let r = 2.4 * s;
                         let dw = if active { 10.0 * s } else { 4.8 * s };
                         let op = if reduced { 0.35 } else if active { 1.0 } else { 0.75 };
-                        self.canvas.fill_round_rect(x + sz / 2.0 - dw / 2.0, bg_y + bg_h - pad * 0.55 - r, dw, r * 2.0, r, lk.fg, op);
+                        plein(&mut self.canvas, r4(a + sz / 2.0 - dw / 2.0, dw, bg_d + pad * 0.55 - r, r * 2.0), r, lk.fg, op);
                     }
                 }
                 Kind::Minimized(_) => {
@@ -1292,42 +1479,48 @@ impl Dock {
                     self.canvas.fill_round_rect(x + sz * 0.3, y + sz - 5.0 * s, sz * 0.4, 2.4 * s, 1.2 * s, lk.fg, 0.8);
                 }
                 Kind::Perf(n, _) => {
-                    let (fx, fy) = (x.round() as i32, bg_y.round().max(0.0) as i32);
-                    let (fw, fh) = ((sz.ceil() as i32).min(self.canvas.w - fx), (bg_h as i32).min(self.canvas.h - fy));
-                    if fx >= 0 && fw > 0 && fh > 0 {
-                        let larg = self.canvas.w;
+                    let (fx, fy) = (zone.0.round() as i32, zone.1.round() as i32);
+                    let (fw, fh) = (zone.2.ceil() as i32, zone.3.ceil() as i32);
+                    let larg = self.canvas.w;
+                    // (Pas pendant que le dock glisse hors de l'écran.)
+                    if fx >= 0 && fy >= 0 && fw > 0 && fh > 0 && fx + fw <= larg && fy + fh <= self.canvas.h {
                         let fond = (fy..fy + fh).flat_map(|j| self.canvas.px[(j * larg + fx) as usize..(j * larg + fx + fw) as usize].to_vec()).collect();
-                        self.fonds.push((fx, fy, fw, fond));
-                        if let Some(t) = self.tuiles.get(*n) {
-                            perf::tuile_dock(&mut self.canvas, &mut self.text, t, fx as f32, fy as f32 + fh as f32 / 2.0, b, lk.fg);
-                        }
+                        self.fonds.push((fx, fy, fw, *n, fond));
+                    }
+                    if let Some(t) = self.tuiles.get(*n) {
+                        tuile(cote, &mut self.canvas, &mut self.text, t, (fx as f32, fy as f32, fw as f32, fh as f32), b, lk.fg);
                     }
                 }
-                Kind::TrayChevron => self.glyph('\u{E70E}', x + sz / 2.0, mid_y, b * 0.26, white, 0.9),
-                Kind::TrayNet => self.glyph('\u{E701}', x + sz / 2.0, mid_y, b * 0.3, white, 0.95),
+                Kind::TrayChevron => self.glyph(match cote {
+                    DockCote::Bas => '\u{E70E}',
+                    DockCote::Haut => '\u{E70D}',
+                    DockCote::Gauche => '\u{E76C}',
+                    DockCote::Droite => '\u{E76B}',
+                }, zx, zy, b * 0.26, white, 0.9),
+                Kind::TrayNet => self.glyph('\u{E701}', zx, zy, b * 0.3, white, 0.95),
                 Kind::TrayVol => {
                     let mute = media::volume().is_some_and(|v| v.1);
-                    self.glyph(if mute { '\u{E74F}' } else { '\u{E767}' }, x + sz / 2.0, mid_y, b * 0.3, white, 0.95);
+                    self.glyph(if mute { '\u{E74F}' } else { '\u{E767}' }, zx, zy, b * 0.3, white, 0.95);
                 }
                 Kind::TrayClock => {
                     let (time, date) = self.clock.split_once('|').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
                     let fs = b * 0.27;
                     let tw = self.text.measure(&time, fs);
-                    self.text.draw(&mut self.canvas, x + (sz - tw) / 2.0, mid_y - fs * 1.12, &time, fs, white, 1.0, &all);
+                    self.text.draw(&mut self.canvas, zx - tw / 2.0, zy - fs * 1.12, &time, fs, white, 1.0, &all);
                     let ds = b * 0.21;
+                    let ds = ds * ((zone.2 - 4.0 * s) / self.regular.measure(&date, ds).max(1.0)).min(1.0);
                     let dw = self.regular.measure(&date, ds);
-                    self.regular.draw(&mut self.canvas, x + (sz - dw) / 2.0, mid_y + 1.0 * s, &date, ds, white, 0.75, &all);
+                    self.regular.draw(&mut self.canvas, zx - dw / 2.0, zy + 1.0 * s, &date, ds, white, 0.75, &all);
                 }
                 Kind::ShowDesktop => {
-                    self.canvas.fill_round_rect(x + sz / 2.0 - 0.6 * s, bg_y + pad, 1.2 * s, b, 0.0, lk.fg, 0.3);
+                    plein(&mut self.canvas, r4(a + sz / 2.0 - 0.6 * s, 1.2 * s, bg_d + pad, b), 0.0, lk.fg, 0.3);
                 }
             }
             if let (Some(p), false) = (&it.badge, dragged) {
                 self.pastille(p, x, y, sz, matches!(it.kind, Kind::Trash));
             }
-            let hit_rect = if it.kind.magnifies() { (x, y, sz, sz) } else { (x, bg_y, sz, bg_h) };
-            self.rects.push(hit_rect);
-            // Nom au-dessus de l'élément survolé.
+            self.rects.push(if it.kind.magnifies() { (x, y, sz, sz) } else { zone });
+            // Nom à côté de l'élément survolé.
             if hover_i == Some(i) && self.hover_t > 0.5 && !it.name.is_empty() && !apercu_ouvert && self.glisse.is_none() {
                 let fs = 12.0 * s;
                 let name = if it.name.chars().count() > 60 { format!("{}…", it.name.chars().take(60).collect::<String>()) } else { it.name.clone() };
@@ -1336,20 +1529,25 @@ impl Dock {
                     Depot::Garder => tr("Garder dans le dock", "Keep in dock").to_string(),
                     Depot::Dossier(_) => format!("{} {name}", tr("Ranger dans", "Move to")),
                 };
+                // Du côté du bureau, après l'icône agrandie.
+                let d = bg_d + (sz + pad).max(bg_h) + 8.0 * s;
+                let (name, max) = if cote.vertical() { (apercu::raccourcir(&mut self.text, &name, fs, cw - d - 24.0 * s), ch - 26.0 * s) } else { (name, cw) };
                 let tw = self.text.measure(&name, fs);
-                let lx = (x + sz / 2.0 - tw / 2.0 - 9.0 * s).clamp(4.0, (cw - tw - 22.0 * s).max(4.0));
-                let ly = y.min(bg_y) - 30.0 * s;
-                self.canvas.fill_round_rect(lx, ly, tw + 18.0 * s, 22.0 * s, 7.0 * s, [28, 28, 34], 0.92);
+                let (lx, ly, lw, lh) = if cote.vertical() {
+                    r4((a + sz / 2.0 - 11.0 * s).clamp(4.0, max.max(4.0)), 22.0 * s, d, tw + 18.0 * s)
+                } else {
+                    r4((a + sz / 2.0 - tw / 2.0 - 9.0 * s).clamp(4.0, (max - tw - 22.0 * s).max(4.0)), tw + 18.0 * s, d, 22.0 * s)
+                };
+                self.canvas.fill_round_rect(lx, ly, lw, lh, 7.0 * s, [28, 28, 34], 0.92);
                 self.text.draw(&mut self.canvas, lx + 9.0 * s, ly + 3.5 * s, &name, fs, [245, 245, 248], 1.0, &all);
             }
-            x += sz + gap;
+            a += sz + gap;
         }
         // L'icône qu'on déplace, soulevée, par-dessus les autres.
         if let Some(g) = self.glisse.clone() {
             if let Some(it) = items.get(g.idx) {
                 let sz = sizes[g.idx] * 1.1;
-                let gx = (g.x - g.dx).clamp(0.0, (cw - sz).max(0.0));
-                let gy = base_y - sz - 8.0 * s;
+                let (gx, gy, ..) = r4((g.x - g.dx).clamp(0.0, (long - sz).max(0.0)), sz, bg_d + pad + 8.0 * s, sz);
                 self.canvas.fill_round_rect(gx - 2.0 * s, gy + sz * 0.1, sz + 4.0 * s, sz, sz * 0.24, [0, 0, 0], 0.28);
                 self.app_icon(it, gx, gy, sz);
             }
@@ -1359,14 +1557,14 @@ impl Dock {
 
     /// La souris bouge pendant que le bouton est enfoncé sur une appli : début ou suite d'un
     /// glissement. Les icônes de la même rangée (gardées / ouvertes) se décalent au fur et à
-    /// mesure. Renvoie vrai si un glissement est en cours (la fenêtre est alors redessinée).
+    /// mesure. (`x` : la souris, le long du dock.) Renvoie vrai si un glissement est en cours (la fenêtre est alors redessinée).
     fn glisser(&mut self, x: f32) -> bool {
         let Some((i, x0)) = self.appui else { return false };
         if self.glisse.is_none() {
             if (x - x0).abs() < 6.0 * self.s {
                 return false;
             }
-            let bord = self.rects.get(i).map(|r| r.0).unwrap_or(x0);
+            let bord = self.rects.get(i).map(|r| self.etendue(*r).0).unwrap_or(x0);
             self.glisse = Some(Glisse { idx: i, x, dx: x0 - bord });
             self.vise = None;
             apercu::fermer();
@@ -1375,14 +1573,15 @@ impl Dock {
         let Some(mut g) = self.glisse.clone() else { return false };
         g.x = x;
         let rangee = self.items.get(g.idx).and_then(|it| it.kind.rangee());
-        let largeur = self.rects.get(g.idx).map(|r| r.2).unwrap_or(0.0);
+        let largeur = self.rects.get(g.idx).map(|r| self.etendue(*r).1).unwrap_or(0.0);
         let centre = x - g.dx + largeur / 2.0;
         // L'icône voisine dont le centre est le plus proche de l'icône déplacée, dans la même rangée.
         let mut cible = g.idx;
         let mut dist = f32::MAX;
         for (j, it) in self.items.iter().enumerate() {
             if let (true, Some(r)) = (it.kind.rangee() == rangee, self.rects.get(j)) {
-                let d = (r.0 + r.2 / 2.0 - centre).abs();
+                let (debut, l) = self.etendue(*r);
+                let d = (debut + l / 2.0 - centre).abs();
                 if d < dist {
                     dist = d;
                     cible = j;
@@ -1449,12 +1648,12 @@ impl Dock {
         }
     }
 
-    /// Point de l'écran juste au-dessus d'un élément : là où s'ouvrent aperçus et panneaux.
+    /// Point de l'écran juste à côté d'un élément : là où s'ouvrent aperçus et panneaux.
     fn ancre(&self, i: usize) -> Option<(i32, i32)> {
-        let r = self.rects.get(i)?;
-        let b = self.taille();
-        let haut = self.canvas.h as f32 - (b * 1.32) - 8.0 * self.s;
-        Some((self.win.0 + (r.0 + r.2 / 2.0) as i32, self.win.1 + r.1.min(haut) as i32))
+        let r = *self.rects.get(i)?;
+        let (debut, l) = self.etendue(r);
+        let (x, y) = self.point(debut + l / 2.0, self.profondeur(r).max(self.taille() * 1.32 + 8.0 * self.s));
+        Some((self.win.0 + x as i32, self.win.1 + y as i32))
     }
 
     fn app_icon(&mut self, it: &Item, x: f32, y: f32, sz: f32) {
@@ -1543,12 +1742,51 @@ impl Dock {
     fn dossier_vise(&self, x: f32, y: f32) -> Option<usize> {
         let i = self.item_at(x, y)?;
         let r = self.rects.get(i)?;
-        let dedans = x >= r.0 + r.2 * 0.12 && x < r.0 + r.2 * 0.88;
+        let (debut, l) = self.etendue(*r);
+        let a = self.place(x, y)?;
+        let dedans = a >= debut + l * 0.12 && a < debut + l * 0.88;
         (dedans && matches!(self.items[i].kind, Kind::Dossier { .. } | Kind::Downloads)).then_some(i)
     }
 
     fn item_at(&self, x: f32, y: f32) -> Option<usize> {
-        self.rects.iter().position(|r| x >= r.0 - 4.0 && x < r.0 + r.2 + 4.0 && y >= r.1 - 6.0 && y < r.1 + r.3 + 14.0)
+        let a = if self.cote.vertical() { y } else { x };
+        let d = self.profondeur((x, y, 0.0, 0.0));
+        // Un clic tout au bord de l'écran compte aussi : c'est l'endroit le plus facile à viser.
+        self.rects.iter().position(|r| {
+            let epaisseur = if self.cote.vertical() { r.2 } else { r.3 };
+            let haut = self.profondeur(*r);
+            self.sur(*r, a, 4.0) && d <= haut + 6.0 && d > haut - epaisseur - 14.0
+        })
+    }
+}
+
+type R4 = (f32, f32, f32, f32);
+
+/// Un rectangle contre un bord de l'image : `a` et `la` le long du dock, `d` et `ld` depuis le
+/// bord de l'écran.
+fn cadre(cote: DockCote, c: &Canvas, a: f32, la: f32, d: f32, ld: f32) -> R4 {
+    cadre_de(cote, c.w as f32, c.h as f32, a, la, d, ld)
+}
+
+fn cadre_de(cote: DockCote, cw: f32, ch: f32, a: f32, la: f32, d: f32, ld: f32) -> R4 {
+    match cote {
+        DockCote::Bas => (a, ch - d - ld, la, ld),
+        DockCote::Haut => (a, d, la, ld),
+        DockCote::Gauche => (d, a, ld, la),
+        DockCote::Droite => (cw - d - ld, a, ld, la),
+    }
+}
+
+fn plein(c: &mut Canvas, r: R4, rayon: f32, rgb: [u8; 3], op: f32) {
+    c.fill_round_rect(r.0, r.1, r.2, r.3, rayon, rgb, op);
+}
+
+/// Une mesure du PC, dans sa place du dock.
+fn tuile(cote: DockCote, c: &mut Canvas, text: &mut Text, t: &perf::Tuile, r: R4, b: f32, fg: [u8; 3]) {
+    if cote.vertical() {
+        perf::tuile_dock_verticale(c, text, t, r.0 + r.2 / 2.0, r.1, b, fg);
+    } else {
+        perf::tuile_dock(c, text, t, r.0, r.1 + r.3 / 2.0, b, fg);
     }
 }
 
@@ -1600,8 +1838,8 @@ fn survol_depot(hwnd: HWND, p: Option<(i32, i32)>) -> Option<DROPEFFECT> {
             None => Depot::Non,
             Some((x, y)) => d.dossier_vise(x as f32, y as f32).map_or(Depot::Garder, Depot::Dossier),
         };
-        d.mouse = p.map(|p| p.0 as f32);
-        d.left_at = p.is_none().then(Instant::now);
+        d.mouse = p.and_then(|p| d.place(p.0 as f32, p.1 as f32));
+        d.left_at = d.mouse.is_none().then(Instant::now);
         d.start_anim();
         matches!(d.depot, Depot::Dossier(_)).then_some(DROPEFFECT_MOVE)
     })
@@ -1614,7 +1852,8 @@ fn click(hwnd: HWND, i: usize) {
     match it.kind {
         Kind::Start => {
             let cible = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-            demarrer::ouvrir(cible);
+            let change = with(|d| d.suivre_demarrer()).unwrap_or(false);
+            demarrer::ouvrir(cible, change);
         }
         Kind::Trash => {
             extras::run("shell:RecycleBinFolder");
@@ -1715,9 +1954,11 @@ fn menu(hwnd: HWND, i: usize) {
             if !key.starts_with("pwa:") {
                 m.push(Entry::Item(1, tr("Nouvelle fenêtre", "New window"), false));
             }
-            // Appli web : on garde son raccourci (celui qui la lance), pas le navigateur.
-            let lien_web = key.strip_prefix("pwa:").and_then(raccourci_appli_web);
-            let epinglable = !key.starts_with("uwp:") && (!key.starts_with("pwa:") || lien_web.is_some());
+            // Appli web : on garde son raccourci (celui qui la lance), pas le navigateur. Appli du
+            // Store : son identifiant, pas la fenêtre de Windows qui la contient.
+            let store = key.strip_prefix("uwp:").filter(|i| i.contains('!') && stash::appli_existe(i)).map(|i| PathBuf::from(epingle_store(i)));
+            let a_garder = store.or_else(|| key.strip_prefix("pwa:").and_then(raccourci_appli_web));
+            let epinglable = !(key.starts_with("uwp:") || key.starts_with("pwa:")) || a_garder.is_some();
             if epinglable {
                 m.push(Entry::Item(2, if pinned { tr("Retirer du dock", "Remove from dock") } else { tr("Garder dans le dock", "Keep in dock") }, false));
             }
@@ -1751,7 +1992,7 @@ fn menu(hwnd: HWND, i: usize) {
                     None => stash::open(&path),
                 },
                 2 => {
-                    let p = lien_web.as_ref().unwrap_or(&path).display().to_string();
+                    let p = a_garder.as_ref().unwrap_or(&path).display().to_string();
                     changer_epingles(&ecran, |v| {
                         if pinned {
                             v.retain(|x| !x.eq_ignore_ascii_case(&p));
@@ -1919,13 +2160,9 @@ fn show_checked(hwnd: HWND, entries: &[(u32, String, bool)]) -> u32 {
                 let _ = AppendMenuW(m, flags, *id as usize, PCWSTR(wl.as_ptr()));
             }
         }
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        if let Some(y) = debut_menu() {
-            pt.y = y;
-        }
+        let (pt, alignement) = debut_menu();
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None).0 as u32;
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | alignement, pt.x, pt.y, 0, hwnd, None).0 as u32;
         let _ = DestroyMenu(m);
         fin_menu(hwnd);
         cmd
@@ -1936,11 +2173,35 @@ fn pt(lp: LPARAM) -> (f32, f32) {
     ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
 }
 
+/// La touche Windows ouvre le menu sur l'écran principal : hors de tout survol, c'est le dock
+/// de cet écran qui décide de sa place.
+fn suivre_demarrer_principal() {
+    unsafe {
+        let mut cls = [0u16; 40];
+        let n = GetClassNameW(GetForegroundWindow(), &mut cls).max(0) as usize;
+        if String::from_utf16_lossy(&cls[..n]) == "Windows.UI.Core.CoreWindow" {
+            return; // le menu est peut-être ouvert : ne pas le faire sauter
+        }
+    }
+    D.with(|s| {
+        let Ok(l) = s.try_borrow() else { return };
+        if let (true, Some(d)) = (l.iter().all(|d| d.mouse.is_none()), l.iter().find(|d| (d.mon.left, d.mon.top) == (0, 0))) {
+            d.suivre_demarrer();
+        }
+    });
+}
+
 /// La souris change d'élément : l'aperçu suit (après une petite attente).
 fn viser(hwnd: HWND, i: Option<usize>) {
     if with(|d| std::mem::replace(&mut d.vise, i) == i) != Some(false) {
         return;
     }
+    // La souris arrive sur Démarrer : la place du menu est prête avant le clic.
+    with(|d| {
+        if i.and_then(|i| d.items.get(i)).is_some_and(|it| matches!(it.kind, Kind::Start)) {
+            d.suivre_demarrer();
+        }
+    });
     unsafe {
         let _ = KillTimer(hwnd, APERCU);
         let a_montrer = i.is_some_and(|i| with(|d| d.items.get(i).is_some_and(|it| matches!(&it.kind, Kind::App { wins, .. } if !wins.is_empty()) || matches!(it.kind, Kind::Minimized(_)))) == Some(true));
@@ -2018,6 +2279,9 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                             d.draw();
                         }
                     });
+                    if config::get().dock_menu_suit && docks().first() == Some(&hwnd) {
+                        suivre_demarrer_principal();
+                    }
                 }
                 LRESULT(0)
             }
@@ -2025,7 +2289,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 // Bouton enfoncé sur une appli : clic, ou début d'un glissement pour la déplacer.
                 let (x, y) = pt(lp);
                 if let Some(i) = with(|d| d.item_at(x, y).filter(|&i| d.items.get(i).is_some_and(|it| it.kind.rangee().is_some()))).flatten() {
-                    with(|d| d.appui = Some((i, x)));
+                    with(|d| d.appui = Some((i, if d.cote.vertical() { y } else { x })));
                     SetCapture(hwnd);
                 }
                 LRESULT(0)
@@ -2042,9 +2306,12 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
             WM_MOUSEMOVE => {
                 let (x, y) = pt(lp);
-                if with(|d| d.glisser(x)).unwrap_or(false) {
+                if with(|d| d.glisser(if d.cote.vertical() { y } else { x })).unwrap_or(false) {
                     return LRESULT(0);
                 }
+                let Some(place) = with(|d| d.place(x, y)).flatten() else {
+                    return if with(|d| d.mouse.is_some()) == Some(true) { SendMessageW(hwnd, WM_MOUSELEAVE_, WPARAM(0), LPARAM(0)) } else { LRESULT(0) };
+                };
                 let i = with(|d| d.item_at(x, y)).flatten();
                 viser(hwnd, i);
                 with(|d| {
@@ -2052,13 +2319,13 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                         let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                         let _ = TrackMouseEvent(&mut tme);
                     }
-                    d.mouse = Some(x);
+                    d.mouse = Some(place);
                     d.left_at = None;
                     d.start_anim();
                 });
                 LRESULT(0)
             }
-            0x02A3 /* WM_MOUSELEAVE */ => {
+            WM_MOUSELEAVE_ => {
                 if with(|d| d.menu) == Some(true) {
                     return LRESULT(0); // le menu vient de prendre la souris : on garde la loupe
                 }
@@ -2216,6 +2483,38 @@ pub(crate) mod tests {
 
     /// Applis web ouvertes et raccourci qui serait gardé dans le dock :
     /// `cargo test --release applis_web_reelles -- --ignored --nocapture`
+    #[test]
+    fn appli_du_store() {
+        let p = epingle_store("Editeur.Appli_8wekyb3d8bbwe!App");
+        assert_eq!(identite(&p), "uwp:Editeur.Appli_8wekyb3d8bbwe!App");
+        assert!(!est_dossier(&p) && appli_store("C:\\x.exe").is_none() && appli_store("é").is_none());
+        // Elle ouvre ses fenêtres elle-même : reconnue par sa famille.
+        let ouverte = appid::identity("C:\\Program Files\\WindowsApps\\Editeur.Appli_1.2.0.0_x64__8wekyb3d8bbwe\\appli.exe");
+        assert!(meme_paquet(&identite(&p), &ouverte));
+        assert!(!meme_paquet(&identite(&p), "pkg:editeur.autre_8wekyb3d8bbwe\\appli.exe") && !meme_paquet("c:\\x.exe", &ouverte));
+    }
+
+    /// Une appli du Store gardée a son nom, son icône, et une seule place (dossier d'essai) :
+    /// `cargo test --release store_garde_reel -- --ignored`
+    #[test]
+    #[ignore]
+    fn store_garde_reel() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        let id = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+        if !stash::appli_existe(id) {
+            return println!("Calculatrice absente : rien à essayer");
+        }
+        let p = epingle_store(id);
+        config::update(|c| (c.dock, c.dock_par_ecran, c.dock_apps) = (true, false, vec![p.clone()]));
+        let mut d = Dock::nouveau(HWND::default(), "");
+        d.refresh();
+        let gardees: Vec<&Item> = d.items.iter().filter(|i| matches!(i.kind, Kind::App { pinned: true, .. })).collect();
+        assert!(gardees.len() == 1 && gardees[0].icon.is_some() && !gardees[0].name.is_empty() && !gardees[0].name.contains('!'), "{}", gardees[0].name);
+        assert_eq!(config::get().dock_apps, [p]);
+        config::update(|c| c.dock_apps.clear());
+    }
+
     #[test]
     #[ignore]
     fn applis_web_reelles() {
@@ -2392,6 +2691,225 @@ pub(crate) mod tests {
         println!("dont corbeille : {:.2} ms", chrono(&mut || { std::hint::black_box((pastilles::corbeille_pleine(), stash::telechargements_dir(), media::volume())); }));
         println!("îlot, plein écran et maximisée : {:.2} ms", chrono(&mut || { std::hint::black_box((crate::ilot::fullscreen_app(&d.mon), fenetre_maximisee(d.hmon), taskbars())); }));
         println!("enclos, relecture du bureau (toutes les 2 s) : {:.2} ms", chrono(&mut || crate::enclos::poll()));
+    }
+
+    /// Les quatre côtés : chaque icône est là où on clique, l'aperçu s'ouvre vers le bureau, et
+    /// l'étiquette d'un dock vertical ne retient pas la souris.
+    #[test]
+    fn quatre_cotes() {
+        let c = Canvas::new(1000, 600);
+        assert_eq!(cadre(DockCote::Bas, &c, 10.0, 50.0, 8.0, 40.0), (10.0, 552.0, 50.0, 40.0));
+        assert_eq!(cadre(DockCote::Haut, &c, 10.0, 50.0, 8.0, 40.0), (10.0, 8.0, 50.0, 40.0));
+        assert_eq!(cadre(DockCote::Gauche, &c, 10.0, 50.0, 8.0, 40.0), (8.0, 10.0, 40.0, 50.0));
+        assert_eq!(cadre(DockCote::Droite, &c, 10.0, 50.0, 8.0, 40.0), (952.0, 10.0, 40.0, 50.0));
+        for cote in DockCote::TOUS {
+            let mut d = Dock::nouveau(HWND::default(), "");
+            (d.cote, d.canvas) = (cote, if cote.vertical() { Canvas::new(460, 900) } else { Canvas::new(900, 140) });
+            d.surface = unsafe { Surface::new(d.canvas.w, d.canvas.h) };
+            d.items = ["A", "B", "C"].map(|n| Item::new(Kind::App { key: n.into(), path: PathBuf::new(), pinned: true, wins: vec![], ailleurs: vec![] }, n, None)).into();
+            d.items.push(Item::new(Kind::Trash, "Corbeille", None));
+            d.draw();
+            for i in 0..4 {
+                let r = d.rects[i];
+                let (x, y) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+                assert_eq!(d.item_at(x, y), Some(i), "{cote:?}");
+                // Jusqu'au bord de l'écran.
+                let a = d.place(x, y).unwrap();
+                let (bx, by) = d.point(a, d.profondeur(r) - r.3 - 13.0);
+                assert_eq!(d.item_at(bx, by), Some(i), "{cote:?}");
+                // Le point d'ancrage est après l'icône, du côté du bureau.
+                let (ax, ay) = d.ancre(i).unwrap();
+                let (px, py) = ((ax - d.win.0) as f32, (ay - d.win.1) as f32);
+                assert!(d.profondeur((px, py, 0.0, 0.0)) >= d.profondeur(r) - 1.0 && d.sur(r, if cote.vertical() { py } else { px }, 0.0), "{cote:?}");
+                // Loin sur le bureau.
+                let (lx, ly) = d.point(a, d.bar_height() + 60.0);
+                assert_eq!(d.item_at(lx, ly), None);
+                assert_eq!(d.place(lx, ly).is_none(), cote.vertical());
+            }
+            // La première icône glissée après la troisième.
+            let (debut, l) = d.etendue(d.rects[0]);
+            d.appui = Some((0, debut + l / 2.0));
+            let fin = d.etendue(d.rects[2]).0 + l / 2.0;
+            assert!(d.glisser(fin));
+            assert_eq!(d.relacher().unwrap().1, ["B", "C", "A"], "{cote:?}");
+        }
+        // Une fenêtre ouverte depuis le dock reste sur son écran.
+        let ec = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        assert_eq!(ecrans::pres_du_dock(DockCote::Bas, (2000, 1000), 400, 300, &ec, 10), (1928, 690));
+        assert_eq!(ecrans::pres_du_dock(DockCote::Haut, (2900, 80), 400, 300, &ec, 10), (2700, 90));
+        assert_eq!(ecrans::pres_du_dock(DockCote::Gauche, (2000, 1060), 400, 300, &ec, 10), (2010, 772));
+        assert_eq!(ecrans::pres_du_dock(DockCote::Droite, (3760, 500), 400, 300, &ec, 10), (3350, 350));
+    }
+
+    /// Le dock complet (mesures, zone de notification, heure) sur chaque côté, au repos et
+    /// sous la souris : `FERRISDESK_RENDU=dossier cargo test --release rendu_cotes -- --ignored`
+    #[test]
+    #[ignore]
+    fn rendu_cotes() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        config::update(|c| (c.dock, c.dock_barre, c.dock_zone, c.dock_perf, c.dock_heure) = (true, true, true, true, true));
+        crate::sysinfo::start_perf();
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        for cote in DockCote::TOUS {
+            config::update(|c| c.dock_cote = cote);
+            let e = ecrans::tous()[0].clone();
+            let mut d = Dock::nouveau(HWND::default(), &e.cle);
+            d.relayout();
+            d.refresh();
+            let n = d.items.iter().position(|i| matches!(i.kind, Kind::Downloads)).unwrap();
+            for k in 0..4 {
+                let it = Item::new(Kind::App { key: k.to_string(), path: PathBuf::new(), pinned: true, wins: if k == 1 { vec![HWND(0x7000_0000 as *mut c_void)] } else { vec![] }, ailleurs: vec![] }, format!("Appli {k}"), None);
+                d.items.insert(n, it);
+            }
+            // Contre le bon bord de l'écran, sur toute sa longueur.
+            let (m, w) = (e.rect, d.win);
+            let colle = match cote {
+                DockCote::Bas => w.1 + w.3 == m.bottom,
+                DockCote::Haut => w.1 == m.top,
+                DockCote::Gauche => w.0 == m.left,
+                DockCote::Droite => w.0 + w.2 == m.right,
+            };
+            assert!(colle && (if cote.vertical() { w.3 == m.bottom - m.top } else { w.2 == m.right - m.left }), "{cote:?} {w:?}");
+            d.draw();
+            assert_eq!(d.fonds.len(), d.tuiles.len(), "{cote:?}");
+            let avant = d.canvas.px.len();
+            let t = Instant::now();
+            for _ in 0..30 {
+                d.draw();
+            }
+            println!("{cote:?} : {:.2} ms par image, {} Ko", t.elapsed().as_secs_f64() * 1000.0 / 30.0, avant * 4 / 1024);
+            crate::render::enregistrer(&d.canvas, &format!("cote{cote:?}"));
+            let (debut, l) = d.etendue(d.rects[n + 1]);
+            (d.mouse, d.hover_t) = (Some(debut + l / 2.0), 1.0);
+            d.draw();
+            // Même plein, et sous la loupe, le dock tient sur l'écran.
+            for (r, i) in d.rects.iter().zip(&d.items) {
+                let (debut, l) = d.etendue(*r);
+                assert!(debut >= 0.0 && debut + l <= d.long(), "{cote:?} {} {debut} {l}", i.name);
+            }
+            crate::render::enregistrer(&d.canvas, &format!("cote{cote:?}survol"));
+            (d.mouse, d.hover_t, d.hide_t) = (None, 0.0, 0.5);
+            d.draw();
+        }
+    }
+
+    /// De vrais docks et de vrais îlots sur un bureau invisible, sur chaque côté de chaque
+    /// écran : `cargo test --release cotes_reels -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cotes_reels() {
+        use pile::tests::Essai;
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateDesktopW(nom: PCWSTR, a: *const c_void, b: *const c_void, c: u32, acces: u32, d: *const c_void) -> isize;
+            fn SetThreadDesktop(h: isize) -> i32;
+        }
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        std::thread::spawn(|| unsafe {
+            let bureau = CreateDesktopW(w!("FerrisdeskEssaiCotes"), std::ptr::null(), std::ptr::null(), 0, 0x1000_0000, std::ptr::null());
+            assert!(bureau != 0 && SetThreadDesktop(bureau) != 0);
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let e = Essai::neuf("cotes", &["Projets"], &["a.txt"]);
+            config::update(|c| {
+                *c = config::Config { dock_barre: false, dock_zone: false, dock_auto: false, dock_apps: vec![epingle(&e.0.join("Projets"))], ..Default::default() };
+            });
+            let pomper = |ms: u128| {
+                let t = Instant::now();
+                while t.elapsed().as_millis() < ms {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            let rect = |h: HWND| {
+                let mut r = RECT::default();
+                GetWindowRect(h, &mut r).unwrap();
+                r
+            };
+            // Les fenêtres de cette classe, sur ce bureau.
+            let toutes = |classe: PCWSTR| {
+                let (mut l, mut h) = (Vec::new(), HWND::default());
+                while let Ok(n) = FindWindowExW(HWND::default(), h, classe, PCWSTR::null()) {
+                    l.push(n);
+                    h = n;
+                }
+                l
+            };
+            let ecrans = ecrans::tous();
+            for ec in &ecrans {
+                crate::ilot::create(&ec.cle);
+            }
+            let ilot = |ec: &ecrans::Ecran| toutes(w!("FerrisdeskIlot")).into_iter().map(rect).find(|r| r.left >= ec.rect.left && r.right <= ec.rect.right).unwrap();
+            for cote in DockCote::TOUS {
+                for place in [config::IlotPosition::Centre, config::IlotPosition::Gauche, config::IlotPosition::Droite] {
+                    config::update(|c| (c.dock_cote, c.ilot_position, c.dock_auto) = (cote, place, false));
+                    config_changed();
+                    assert!(!panneau::ouvert(), "le panneau de l'ancien côté devrait être fermé");
+                    ecrans.iter().for_each(|e| crate::ilot::suivre_dock(&e.cle));
+                    pomper(150);
+                    for ec in &ecrans {
+                        let h = docks().into_iter().find(|h| { let _p = pour(*h); with(|d| d.ecran == ec.cle) == Some(true) }).unwrap();
+                        let _p = pour(h);
+                        let (z, d, i) = (ec.travail, rect(h), ilot(ec));
+                        let colle = match cote {
+                            DockCote::Bas => d.bottom == z.bottom,
+                            DockCote::Haut => d.top == z.top,
+                            DockCote::Gauche => d.left == z.left,
+                            DockCote::Droite => d.right == z.right,
+                        };
+                        assert!(colle, "{cote:?} {d:?} {z:?}");
+                        // L'îlot n'est ni sous le dock, ni déplacé sans raison.
+                        let ep = with(|d| (d.taille() * 1.32 + 8.0 * d.s) as i32).unwrap();
+                        assert_eq!(i.top >= ec.rect.top + ep, cote == DockCote::Haut, "{cote:?} {i:?}");
+                        assert!(cote != DockCote::Gauche || i.left >= ec.rect.left + ep, "{i:?}");
+                        assert!(cote != DockCote::Droite || i.right <= ec.rect.right - ep, "{i:?}");
+                    }
+                }
+                // Un clic sur le dossier : son contenu s'ouvre du côté du bureau, sur le bon écran.
+                for ec in &ecrans {
+                    let h = docks().into_iter().find(|h| { let _p = pour(*h); with(|d| d.ecran == ec.cle) == Some(true) }).unwrap();
+                    let _p = pour(h);
+                    let (r, ep) = with(|d| (d.rects[d.items.iter().position(|i| i.name == "Projets").unwrap()], (d.taille() * 1.32 + 8.0 * d.s) as i32)).unwrap();
+                    let l = LPARAM(((r.1 + r.3 / 2.0) as isize) << 16 | (r.0 + r.2 / 2.0) as isize);
+                    let _ = PostMessageW(h, WM_LBUTTONDOWN, WPARAM(1), l);
+                    let _ = PostMessageW(h, WM_LBUTTONUP, WPARAM(0), l);
+                    pomper(200);
+                    let p = rect(toutes(w!("FerrisdeskPanneau"))[0]);
+                    let z = ec.travail;
+                    assert!(p.left >= ec.rect.left && p.right <= ec.rect.right && p.top >= ec.rect.top && p.bottom <= ec.rect.bottom, "{cote:?} {p:?}");
+                    let libre = match cote {
+                        DockCote::Bas => p.bottom <= z.bottom - ep,
+                        DockCote::Haut => p.top >= z.top + ep,
+                        DockCote::Gauche => p.left >= z.left + ep,
+                        DockCote::Droite => p.right <= z.right - ep,
+                    };
+                    assert!(libre, "{cote:?} : le panneau couvre le dock ({p:?})");
+                    println!("{cote:?} sur {} : dock {:?}, panneau {:?}", ec.rect.left, rect(h), p);
+                }
+            }
+            // Masqué tout seul en haut : l'îlot remonte, et redescend quand le dock se montre.
+            config::update(|c| (c.dock_cote, c.ilot_position, c.dock_auto, c.dock_auto_max) = (DockCote::Haut, config::IlotPosition::Centre, true, false));
+            config_changed();
+            pomper(1300);
+            let ec = &ecrans[0];
+            assert_eq!(ilot(ec).top, ec.rect.top);
+            let _p = pour(docks()[0]);
+            with(|d| {
+                d.mouse = Some(d.long() / 2.0);
+                d.start_anim();
+            });
+            pomper(500);
+            assert!(ilot(ec).top > ec.rect.top + 40, "{:?}", ilot(ec));
+            for h in docks() {
+                destroy(h);
+            }
+            assert_eq!(ilot(ec).top, ec.rect.top, "plus de dock : l'îlot reprend sa place");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

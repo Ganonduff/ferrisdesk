@@ -23,7 +23,7 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEDIR, SHCNF_PATHW};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
 
-use crate::{bureau, config, corbeille, dock, enclos, journal, stash};
+use crate::{bureau, config, corbeille, demarrer, dock, enclos, journal, stash};
 
 /// Code de sortie d'un Ferrisdesk qui se relance aussitôt (mise à jour).
 pub const CODE_RELANCE: i32 = 77;
@@ -236,6 +236,7 @@ fn remettre() {
     if config::get().barre_etat_origine != 0 {
         dock::set_taskbar_hidden(false);
     }
+    demarrer::rendre();
 }
 
 /// Démarrage : les enclos reprennent leurs fichiers (avant d'ouvrir leurs fenêtres).
@@ -337,7 +338,7 @@ fn administrateur() -> bool {
     unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
 }
 
-fn instance_ouverte() -> bool {
+pub fn instance_ouverte() -> bool {
     unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, INSTANCE).map(|h| CloseHandle(h)).is_ok() }
 }
 

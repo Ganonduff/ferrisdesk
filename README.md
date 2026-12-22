@@ -52,8 +52,10 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 ### Dock
 
 - Shows the apps you keep and the open ones, on each screen, with window previews and unread badges.
-- Keeps folders too. A click shows what is inside, above the dock. Drop a file on a folder to move it there.
-- Can replace the Windows taskbar. It then shows the notification area and the clock.
+- Sits at the bottom, top, left or right of the screen.
+- Keeps folders too. A click shows what is inside, next to the dock. Drop a file on a folder to move it there.
+- On the first launch, it takes over the apps pinned to your taskbar, in the same order.
+- Can replace the Windows taskbar. It then shows the notification area and the clock, and the Start menu can open on the side of its icon.
 - Can hide all the time, or only when a window is maximized.
 
 ### Island
@@ -123,7 +125,7 @@ There is no account and no tracking.
 ## Good to know
 
 - The flap works on the main screen only. The dock and the island work on every screen.
-- The dock stays at the bottom of the screen.
+- The Start menu opens where Windows puts it, even with the dock at the top or on a side.
 - Drawing is done by the processor: expect a few percent of one core while the flap is open over an animated wallpaper.
 - If the flap disappears behind the desktop, turn on *Always on top of windows* in Settings → Flap.
 - `Win+D` can hide the flap on some versions of Windows. Click the tray icon to bring it back.

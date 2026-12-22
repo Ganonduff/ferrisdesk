@@ -16,6 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::apercu::raccourcir;
+use crate::config::{self, DockCote};
 use crate::extras::{self, Controls};
 use crate::i18n::tr;
 use crate::menu_shell::{self, Choix};
@@ -115,11 +116,11 @@ fn with<R>(f: impl FnOnce(&mut Panneau) -> R) -> Option<R> {
     P.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
-/// Ouvre le panneau au-dessus du point (`ax`, `ay`), ou le ferme s'il est déjà là.
+/// Ouvre le panneau à côté du point (`ax`, `ay`), ou le ferme s'il est déjà là.
 pub fn basculer(genre: Genre, ax: i32, ay: i32) {
     let avant = with(|p| (p.genre, p.ancre));
     fermer();
-    if avant.is_some_and(|(g, a)| g == genre && (a.0 - ax).abs() < 60 && a.1 == ay) {
+    if avant.is_some_and(|(g, a)| g == genre && (a.0 - ax).abs() < 60 && (a.1 - ay).abs() < 60) {
         return;
     }
     ouvrir(genre, ax, ay, |_| None);
@@ -296,7 +297,11 @@ impl Panneau {
             Genre::Agenda => (320.0, 452.0),
             Genre::Dossier => {
                 let m = self.moniteur();
-                let libre = (self.ancre.1 - m.top) as f32 / s - TETE - PIED - 18.0;
+                let libre = match config::get().dock_cote {
+                    DockCote::Bas => self.ancre.1 - m.top,
+                    DockCote::Haut => m.bottom - self.ancre.1,
+                    _ => m.bottom - m.top,
+                } as f32 / s - TETE - PIED - 18.0;
                 self.pile.as_mut().map(|d| {
                     d.limiter(((libre / CASE) as usize).min(5));
                     (d.cols as f32 * CASE + 20.0, d.lignes as f32 * CASE + TETE + PIED)
@@ -326,9 +331,7 @@ impl Panneau {
                 }
             }
         }
-        // Au-dessus du bouton, sans dépasser de son écran.
-        let m = self.moniteur();
-        self.pos = ((self.ancre.0 - w / 2).min(m.right - w - 8).max(m.left + 8), (self.ancre.1 - h - (10.0 * s) as i32).max(m.top + 8));
+        self.pos = ecrans::pres_du_dock(config::get().dock_cote, self.ancre, w, h, &self.moniteur(), (10.0 * s) as i32);
         self.presenter();
     }
 

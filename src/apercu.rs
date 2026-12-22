@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::dock::{activate, win_title};
-use crate::config::{Couleur, Effet};
+use crate::config::{self, Couleur, DockCote, Effet};
 use crate::enclos::apply_glass;
 use crate::render::{Canvas, Text};
 use crate::{ecrans, Surface};
@@ -58,7 +58,7 @@ fn dans(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
-/// Montre les fenêtres au-dessus du point (`ax`, `ay`) de l'écran.
+/// Montre les fenêtres à côté du point (`ax`, `ay`) de l'écran, du côté opposé au dock.
 pub fn montrer(fenetres: &[HWND], ax: i32, ay: i32) {
     if fenetres.is_empty() {
         fermer();
@@ -142,7 +142,12 @@ impl Apercu {
             let Some(ec) = ecrans::tous().into_iter().find(|e| e.hmon == hmon) else { return };
             self.s = ec.echelle;
             let s = self.s;
-            let dispo = (ec.rect.right - ec.rect.left) as f32 - 32.0 * s;
+            let cote = config::get().dock_cote;
+            let dispo = match cote {
+                DockCote::Gauche => ec.rect.right - self.ancre.0,
+                DockCote::Droite => self.ancre.0 - ec.rect.left,
+                _ => ec.rect.right - ec.rect.left,
+            } as f32 - 32.0 * s;
             let (marge, titre_h) = (8.0 * s, 30.0 * s);
 
             // Taille de chaque miniature, en gardant les proportions de la fenêtre.
@@ -184,8 +189,7 @@ impl Apercu {
                 x += cw;
             }
             let (pw, ph) = ((x + marge) as i32, (marge * 3.0 + titre_h + haut) as i32);
-            let px = (self.ancre.0 - pw / 2).min(ec.rect.right - pw - 8).max(ec.rect.left + 8);
-            let py = self.ancre.1 - ph - (10.0 * s) as i32;
+            let (px, py) = ecrans::pres_du_dock(cote, self.ancre, pw, ph, &ec.rect, (10.0 * s) as i32);
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, px, py, pw, ph, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
             let _ = InvalidateRect(self.hwnd, None, false);
         }

@@ -169,6 +169,25 @@ pub enum IlotPosition {
     Droite,
 }
 
+/// Le bord de l'écran où est le dock.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum DockCote {
+    Bas,
+    Haut,
+    Gauche,
+    Droite,
+}
+
+impl DockCote {
+    pub const TOUS: [DockCote; 4] = [DockCote::Bas, DockCote::Haut, DockCote::Gauche, DockCote::Droite];
+
+    /// Les icônes sont l'une sous l'autre.
+    pub fn vertical(self) -> bool {
+        matches!(self, DockCote::Gauche | DockCote::Droite)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
@@ -296,7 +315,8 @@ pub struct Config {
     pub dock_loupe: bool,
     /// Montrer aussi chaque fenêtre réduite à droite du dock (comme macOS).
     pub dock_reduites: bool,
-    /// Le dock se cache et revient quand la souris touche le bas de l'écran.
+    pub dock_cote: DockCote,
+    /// Le dock se cache et revient quand la souris touche le bord de l'écran.
     pub dock_auto: bool,
     /// Avec `dock_auto` : ne se masque que si une fenêtre est maximisée sur son écran.
     pub dock_auto_max: bool,
@@ -306,6 +326,10 @@ pub struct Config {
     pub perf_mesures: Vec<crate::perf::Mesure>,
     /// Applis et dossiers gardés dans le dock (chemins ; un dossier finit par « \ »).
     pub dock_apps: Vec<String>,
+    /// Nouvel utilisateur : le dock reprendra ses applis de la barre des tâches (reprise.rs).
+    pub dock_a_remplir: bool,
+    /// Celles qu'il a reprises, tant que la fenêtre d'accueil permet d'y renoncer.
+    pub dock_repris: Vec<String>,
     /// Un clic sur un dossier du dock montre son contenu au-dessus ; sinon il s'ouvre dans l'Explorateur.
     pub dock_pile: bool,
     /// Le dossier Téléchargements est dans le dock.
@@ -317,6 +341,11 @@ pub struct Config {
     pub dock_barre: bool,
     /// État d'origine de la barre des tâches (pour la remettre exactement), 0 = inconnu.
     pub barre_etat_origine: u32,
+    /// Quand le dock remplace la barre : le menu Démarrer s'ouvre à gauche ou au centre, selon
+    /// la place de son icône.
+    pub dock_menu_suit: bool,
+    /// L'alignement de la barre des tâches avant qu'on y touche (voir demarrer.rs), 0 = intact.
+    pub demarrer_origine: u32,
     /// La Corbeille a été cachée du bureau depuis le dock (remontrée quand Ferrisdesk se ferme).
     pub corbeille_cachee: bool,
     /// Un dock sur chaque écran (sinon seulement sur le principal).
@@ -433,11 +462,16 @@ impl Default for Config {
             dock_perf: false,
             perf_mesures: crate::perf::MESURES.to_vec(),
             dock_apps: Vec::new(),
+            dock_a_remplir: false,
+            dock_repris: Vec::new(),
             dock_pile: true,
             dock_telechargements: true,
             dock_tri_inverse: Vec::new(),
+            dock_cote: DockCote::Bas,
             dock_barre: false,
             barre_etat_origine: 0,
+            dock_menu_suit: false,
+            demarrer_origine: 0,
             corbeille_cachee: false,
             dock_tous_ecrans: true,
             dock_par_ecran: false,
@@ -529,6 +563,7 @@ fn load() -> Config {
             _ => Coin::HautDroite,
         };
     }
+    c.dock_a_remplir = !c.accueil_fait;
     save(&c);
     c
 }
@@ -602,6 +637,7 @@ pub fn reset() {
         *c = Config {
             accueil_fait: true,
             barre_etat_origine: a.barre_etat_origine,
+            demarrer_origine: a.demarrer_origine,
             corbeille_cachee: a.corbeille_cachee,
             dock_apps: a.dock_apps,
             dock_tri_inverse: a.dock_tri_inverse,
@@ -650,15 +686,16 @@ mod tests {
         let _ = std::fs::remove_file(path());
         let c = load();
         assert!(!c.accueil_fait && c.rabat && c.ilot && c.dock);
-        assert!(!c.enclos_double_clic && !c.ilot_presse && !c.dock_barre);
+        assert!(!c.enclos_double_clic && !c.ilot_presse && !c.dock_barre && c.dock_a_remplir);
         // Pas encore validé : l'accueil revient au lancement suivant.
         assert!(!load().accueil_fait);
         // Un fichier d'une version précédente : pas d'accueil, et ses choix sont gardés.
         std::fs::write(path(), r#"{"ilot_presse": true, "enclos_double_clic": true, "dock_barre": true}"#).unwrap();
         let c = load();
-        assert!(c.accueil_fait && c.rabat && c.ilot_presse && c.enclos_double_clic && c.dock_barre);
+        assert!(c.accueil_fait && c.rabat && c.ilot_presse && c.enclos_double_clic && c.dock_barre && !c.dock_a_remplir);
         std::fs::write(path(), "pas du json").unwrap();
-        assert!(load().accueil_fait);
+        let c = load();
+        assert!(c.accueil_fait && !c.dock_a_remplir);
         let _ = std::fs::remove_file(path());
     }
 }

@@ -328,15 +328,18 @@ mod tests {
         // Remise à celle d'origine : plus rien d'écrit pour elle.
         choisir(Action::Ilot, Some(t(WIN | ALT, 'I')));
         assert!(!config::get().raccourcis.contains_key("ilot"));
-        // Suspendus pendant la saisie : la combinaison redevient libre.
+        // Suspendus pendant la saisie : la combinaison redevient libre. (Pas celle d'origine :
+        // un Ferrisdesk ouvert à côté la garde.)
+        choisir(Action::Ilot, Some(t(WIN | ALT, 'J')));
+        assert!(appliquer() && !Action::Ilot.refuse());
         suspendre(true);
         unsafe {
-            RegisterHotKey(HWND::default(), 77, MOD_WIN | MOD_ALT, 'I' as u32).unwrap();
+            RegisterHotKey(HWND::default(), 77, MOD_WIN | MOD_ALT, 'J' as u32).unwrap();
             let _ = UnregisterHotKey(HWND::default(), 77);
         }
         suspendre(false);
         config::update(|c| c.raccourcis_actifs = false);
         appliquer();
-        assert!(refusees.is_empty());
+        assert!(refusees.is_empty() || crate::gardien::instance_ouverte());
     }
 }
