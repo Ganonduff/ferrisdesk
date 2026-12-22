@@ -1,6 +1,6 @@
 [package]
 name = "ferrisdesk"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
 description = "Ton bureau Windows, en Rust : rabat, enclos, îlot, dock et widgets — compatible avec la plupart des fonds d'écran animés"
 repository = "https://github.com/Ganonduff/ferrisdesk"
@@ -52,6 +52,7 @@ features = [
     "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_JobObjects",
     "Win32_System_Kernel",

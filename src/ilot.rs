@@ -100,6 +100,7 @@ const IC_NOTIF: char = '\u{EA8F}';
 const IC_HEURE: char = '\u{E787}';
 const IC_CACHEES: char = '\u{E70E}';
 const IC_EPINGLE: char = '\u{E718}';
+const IC_MASQUER: char = '\u{ED1A}';
 const IC_FERMER: char = '\u{E711}';
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -150,6 +151,13 @@ enum Act {
     MajTout,
     MajChercher,
     MajWindows,
+    /// Abandonner celle en cours ; ne plus proposer une appli, ou de nouveau ; voir les masquées.
+    MajPasser,
+    MajMasquer(u32),
+    MajRemettre(u32),
+    MajVueMasquees,
+    /// Nombre de mises à jour dans l'îlot replié, ou pas.
+    EpinglerMaj,
 }
 
 /// Valeur animée par un ressort (léger rebond à l'arrivée).
@@ -222,6 +230,8 @@ struct Island {
     notif_defil: usize,
     /// Idem pour les mises à jour.
     maj_defil: usize,
+    /// L'onglet montre les applis masquées.
+    maj_masquees: bool,
     /// Mois affiché par le calendrier (0 = actuel).
     mois: i32,
     vol: (f32, bool),
@@ -463,6 +473,7 @@ impl Island {
             annonce: None,
             notif_defil: 0,
             maj_defil: 0,
+            maj_masquees: false,
             mois: 0,
             vol: media::volume().unwrap_or((0.5, false)),
             media: media::current(),
@@ -858,6 +869,10 @@ impl Island {
                 out.push((8, 22.0 * k + self.bold.measure(&format!("{:.0}°", m.temp), 12.5 * k)));
             }
         }
+        if cfg.ilot_maj {
+            let n = logiciels::etat().compte();
+            out.push((12, 16.0 * k + if n > 0 { 4.0 * k + self.text.measure(&nombre(n), 12.0 * k) } else { 0.0 }));
+        }
         if cfg.ilot_perf {
             self.perf_max = usize::MAX;
             let t = self.tuiles_perf();
@@ -879,7 +894,7 @@ impl Island {
             let tient = if barre {
                 // À droite de l'heure, elle-même au milieu.
                 let h = out.iter().position(|i| i.0 == 2).unwrap_or(0);
-                let droite = largeur(&out, &|c| matches!(c, 3 | 5 | 6 | 8 | 9)) + largeur(&out[h..], &|c| c >= 100);
+                let droite = largeur(&out, &|c| matches!(c, 3 | 5 | 6 | 8 | 9 | 12)) + largeur(&out[h..], &|c| c >= 100);
                 droite + out[h].1 / 2.0 + 24.0 * k < ecran / 2.0
             } else {
                 largeur(&out, &|_| true) + 100.0 * k < ecran
@@ -1191,6 +1206,9 @@ impl Island {
             self.timer_done = None;
             self.start_anim();
         }
+        if self.chef && cfg.ilot_maj {
+            logiciels::veiller();
+        }
         let c = clock_text(cfg.ilot_secondes);
         if c != self.clock {
             self.clock = c;
@@ -1206,6 +1224,7 @@ impl Island {
         self.mois = 0;
         self.notif_defil = 0;
         self.maj_defil = 0;
+        self.maj_masquees = false;
         match self.page {
             P_CONTROLES => extras::controls_refresh(self.hwnd, WM_ISLAND_CTRL),
             P_MAJ => logiciels::chercher(false),
@@ -1236,6 +1255,18 @@ impl Island {
             Act::MajUne(c) => logiciels::installer(Some(c)),
             Act::MajTout => logiciels::installer(None),
             Act::MajChercher => logiciels::chercher(true),
+            Act::MajPasser => logiciels::passer(),
+            Act::MajMasquer(c) => logiciels::masquer(c),
+            Act::MajRemettre(c) => {
+                logiciels::remettre(c);
+                self.maj_masquees = !cfg.maj_masquees.is_empty() && !config::get().maj_masquees.is_empty();
+            }
+            Act::MajVueMasquees => (self.maj_masquees, self.maj_defil) = (!self.maj_masquees, 0),
+            Act::EpinglerMaj => {
+                config::update(|c| c.ilot_maj = !c.ilot_maj);
+                media::prevenir(); // les îlots des autres écrans suivent
+                reglages::refresh();
+            }
             Act::MajWindows => {
                 self.expanded = false;
                 extras::open_uri(w!("ms-settings:windowsupdate"));
@@ -1572,7 +1603,7 @@ impl Island {
         let items = self.items();
         let cy = bar_h / 2.0;
         let cw = self.canvas.w as f32;
-        let right: Vec<(u8, f32)> = items.iter().copied().filter(|i| matches!(i.0, 3 | 5 | 6 | 8 | 9)).collect();
+        let right: Vec<(u8, f32)> = items.iter().copied().filter(|i| matches!(i.0, 3 | 5 | 6 | 8 | 9 | 12)).collect();
         let mut rx = cw - 16.0 * k - right.iter().map(|i| i.1 + 14.0 * k).sum::<f32>() + 14.0 * k;
         self.draw_row(lk, &right, &mut rx, cy, 14.0 * k, 1.0);
         for it in items.iter().filter(|i| matches!(i.0, 1 | 7)) {
@@ -1604,6 +1635,7 @@ impl Island {
                 6 => Some(P_ETAGERE),
                 8 => Some(P_METEO),
                 10 => Some(P_NOTIFS),
+                12 => Some(P_MAJ),
                 _ => None,
             };
             if let Some(p) = onglet.filter(|_| barre || self.open.x < 10.0) {
@@ -1686,6 +1718,14 @@ impl Island {
                         self.label(false, *x + 20.0 * k, cy - 12.0 * k * 0.68, &nombre(n), 12.0 * k, lk.fg, 0.85 * op);
                     }
                 }
+                12 => {
+                    let n = logiciels::etat().compte();
+                    self.glyph(IC_MAJ, *x + 8.0 * k, cy, 13.0 * k, lk.fg, op * if n > 0 { 1.0 } else { 0.45 });
+                    if n > 0 {
+                        self.canvas.fill_round_rect(*x + 11.5 * k, cy - 8.5 * k, 6.5 * k, 6.5 * k, 3.25 * k, [255, 159, 10], op);
+                        self.label(false, *x + 20.0 * k, cy - 12.0 * k * 0.68, &nombre(n), 12.0 * k, lk.fg, 0.85 * op);
+                    }
+                }
                 n if n >= 100 => {
                     let i = (n - 100) as usize;
                     if let Some(id) = self.pill_apps.get(i).cloned() {
@@ -1755,6 +1795,9 @@ impl Island {
                 self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 14.0 * k, lk.fg, (if sel { 0.18 } else { 0.10 }) * op);
             }
             self.glyph(ic, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, 14.0 * k, lk.fg, op * if sel { 1.0 } else { 0.6 });
+            if p == P_MAJ && logiciels::etat().compte() > 0 {
+                self.canvas.fill_round_rect(r.0 + r.2 / 2.0 + 4.5 * k, r.1 + 5.0 * k, 6.0 * k, 6.0 * k, 3.0 * k, [255, 159, 10], op);
+            }
             if e > 0.9 {
                 self.buttons.push((r, Act::Tab(p)));
             }
@@ -2361,14 +2404,36 @@ impl Island {
         let k = self.k;
         let (x, y0, w, h) = c;
         let etat = logiciels::etat();
-        let n = etat.applis.len();
-        // En-tête : titre, « Tout mettre à jour », chercher de nouveau.
-        let titre = if n > 0 { format!("{} ({n})", tr("Applications", "Apps")) } else { tr("Applications", "Apps").to_string() };
+        let applis = etat.visibles();
+        let masquees = logiciels::masquees();
+        let vue_masquees = self.maj_masquees && !masquees.is_empty();
+        let n = if vue_masquees { masquees.len() } else { applis.len() };
+        // En-tête : titre, masquées, « Tout mettre à jour », épingler, chercher de nouveau.
+        let titre = match (vue_masquees, n) {
+            (true, _) => format!("{} ({n})", tr("Masquées", "Hidden")),
+            (_, 0) => tr("Applis", "Apps").to_string(),
+            _ => format!("{} ({n})", tr("Applis", "Apps")),
+        };
         self.label(true, x, y0 + 3.0 * k, &titre, 13.0 * k, lk.fg, op);
+        if !masquees.is_empty() {
+            let t = if vue_masquees { tr("Retour", "Back").to_string() } else { format!("{} {}", masquees.len(), if masquees.len() > 1 { tr("masquées", "hidden") } else { tr("masquée", "hidden") }) };
+            let r = (x + self.bold.measure(&titre, 13.0 * k) + 8.0 * k, y0 + 2.0 * k, self.text.measure(&t, 11.0 * k) + 14.0 * k, 22.0 * k);
+            let hot = self.hover_act == Some(Act::MajVueMasquees);
+            self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, r.3 / 2.0, lk.fg, (if hot { 0.18 } else { 0.07 }) * op);
+            self.label(false, r.0 + 7.0 * k, r.1 + r.3 / 2.0 - 11.0 * k * 0.7, &t, 11.0 * k, lk.fg, 0.8 * op);
+            if e > 0.9 {
+                self.buttons.push((r, Act::MajVueMasquees));
+            }
+        }
         let b = 26.0 * k;
         let r = (x + w - b, y0, b, b);
         self.icon_button(Act::MajChercher, r, IC_MAJ, 13.0 * k, lk, op * if etat.cherche_applis { 0.4 } else { 1.0 }, e);
-        if etat.a_faire() > 0 {
+        let r = (r.0 - b - 6.0 * k, y0, b, b);
+        if config::get().ilot_maj {
+            self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, b / 2.0, reglages::accent(), 0.9 * op);
+        }
+        self.icon_button(Act::EpinglerMaj, r, IC_EPINGLE, 13.0 * k, lk, op, e);
+        if etat.a_faire() > 0 && !vue_masquees {
             let t = tr("Tout mettre à jour", "Update all");
             let tw = self.text.measure(t, 12.0 * k) + 24.0 * k;
             self.chip(Act::MajTout, (r.0 - tw - 8.0 * k, y0, tw, b), t, lk, op, e, Some(lk.accent));
@@ -2392,17 +2457,43 @@ impl Island {
                 self.label(false, x + (w - tw) / 2.0, ly + lh / 2.0 + (i as f32 * 16.0 - 14.0) * k, l, 12.0 * k, lk.fg, o * op);
             }
         }
-        for (i, a) in etat.applis.iter().skip(self.maj_defil).take(visibles).enumerate() {
+        if vue_masquees {
+            for (i, (cle, nom)) in masquees.iter().skip(self.maj_defil).take(visibles).enumerate() {
+                let r = (x, ly + rh * i as f32, w - if reste > 0 { 10.0 * k } else { 0.0 }, rh - 4.0 * k);
+                self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 9.0 * k, lk.fg, 0.07 * op);
+                let t = tr("Remettre", "Show again");
+                let bw = self.text.measure(t, 11.5 * k) + 20.0 * k;
+                let br = (r.0 + r.2 - bw - 6.0 * k, r.1 + (r.3 - 23.0 * k) / 2.0, bw, 23.0 * k);
+                self.chip(Act::MajRemettre(*cle), br, t, lk, op, e, None);
+                let nom = fit(&mut self.bold, nom, 12.0 * k, br.0 - r.0 - 20.0 * k);
+                self.label(true, r.0 + 11.0 * k, r.1 + r.3 / 2.0 - 12.0 * k * 0.7, &nom, 12.0 * k, lk.fg, 0.8 * op);
+            }
+        }
+        for (i, a) in applis.iter().skip(self.maj_defil).take(if vue_masquees { 0 } else { visibles }).enumerate() {
             let r = (x, ly + rh * i as f32, w - if reste > 0 { 10.0 * k } else { 0.0 }, rh - 4.0 * k);
             self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 9.0 * k, lk.fg, 0.07 * op);
             let (etiquette, act, coul) = match etat.statuts.get(&a.id) {
-                Some(Statut::EnCours) => (tr("Installation…", "Installing…"), None, lk.fg),
+                Some(Statut::EnCours) => (tr("Passer", "Skip"), Some(Act::MajPasser), lk.fg),
                 Some(Statut::EnFile) => (tr("En attente", "Waiting"), None, lk.fg),
                 Some(Statut::Echec(_)) => (tr("Réessayer", "Retry"), Some(Act::MajUne(a.cle())), [255, 159, 10]),
                 None => (tr("Mettre à jour", "Update"), Some(Act::MajUne(a.cle())), lk.fg),
             };
             let bw = self.text.measure(etiquette, 11.5 * k) + 20.0 * k;
-            let br = (r.0 + r.2 - bw - 6.0 * k, r.1 + (r.3 - 23.0 * k) / 2.0, bw, 23.0 * k);
+            // Tout à droite, l'œil barré : ne plus la proposer.
+            let en_cours = etat.statuts.get(&a.id) == Some(&Statut::EnCours);
+            let m = (r.0 + r.2 - 30.0 * k, r.1 + (r.3 - 23.0 * k) / 2.0, 25.0 * k, 23.0 * k);
+            if !en_cours {
+                let act = Act::MajMasquer(a.cle());
+                let hot = self.hover_act == Some(act);
+                if hot {
+                    self.canvas.fill_round_rect(m.0, m.1, m.2, m.3, m.3 / 2.0, lk.fg, 0.20 * op);
+                }
+                self.glyph(IC_MASQUER, m.0 + m.2 / 2.0, m.1 + m.3 / 2.0, 12.5 * k, lk.fg, op * if hot { 1.0 } else { 0.55 });
+                if e > 0.9 {
+                    self.buttons.push((m, act));
+                }
+            }
+            let br = (m.0 - bw - 3.0 * k, m.1, bw, 23.0 * k);
             if let Some(act) = act {
                 let hot = self.hover_act == Some(act);
                 self.canvas.fill_round_rect(br.0, br.1, br.2, br.3, br.3 / 2.0, lk.fg, (if hot { 0.24 } else { 0.13 }) * op);
@@ -2416,6 +2507,7 @@ impl Island {
             self.label(true, r.0 + 11.0 * k, r.1 + 2.5 * k, &nom, 12.0 * k, lk.fg, op);
             let detail = match etat.statuts.get(&a.id) {
                 Some(Statut::Echec(m)) => m.clone(),
+                Some(Statut::EnCours) => tr("Installation en cours, voir le terminal", "Installing, see the terminal").to_string(),
                 _ => format!("{}  →  {}", a.version, a.disponible),
             };
             let detail = fit(&mut self.text, &detail, 10.5 * k, place);
@@ -2848,7 +2940,7 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             WM_ISLAND_MAJ => {
                 chacun(|i| {
-                    if i.expanded && i.page == P_MAJ {
+                    if (i.expanded && i.page == P_MAJ) || config::get().ilot_maj {
                         i.start_anim();
                     }
                 });
@@ -3198,6 +3290,16 @@ mod tests {
         // Celles en cours ou en attente n'ont plus de bouton.
         assert_eq!(b.iter().filter(|b| matches!(b.1, Act::MajUne(_))).count(), 2, "visibles : une en cours, une en attente, une à faire, une à réessayer");
         assert!([Act::MajTout, Act::MajChercher, Act::MajWindows].iter().all(|a| b.iter().any(|b| b.1 == *a)));
+        // Une appli masquée n'est plus dans la liste, mais dans la sienne ; l'icône compte le reste.
+        let b = faire("onglet_maj_masquee", Some(P_MAJ), &|c| (c.maj_masquees, c.ilot_maj) = (vec!["Demo.Harbor".into()], true), &|_| {});
+        assert!(b.iter().any(|b| b.1 == Act::MajVueMasquees));
+        assert_eq!(logiciels::etat().compte(), 4 + 2);
+        let b = faire("onglet_maj_vue", Some(P_MAJ), &|c| c.maj_masquees = vec!["Demo.Harbor".into()], &|i| i.maj_masquees = true);
+        assert_eq!(b.iter().filter(|b| matches!(b.1, Act::MajRemettre(_))).count(), 1);
+        for (nom, style) in [("pilule", IlotStyle::Pilule), ("encoche", IlotStyle::Encoche), ("barre", IlotStyle::Barre)] {
+            let b = faire(&format!("maj_{nom}"), None, &|c| (c.ilot_style, c.ilot_maj) = (style, true), &|_| {});
+            assert!(b.iter().any(|b| b.1 == Act::Ouvrir(P_MAJ)));
+        }
         faire("onglet_maj_fin", Some(P_MAJ), &|c| c.ilot_taille = 100, &|i| i.maj_defil = 9);
         crate::sysinfo::exemple_meteo();
         faire("onglet_meteo2", Some(P_METEO), &rien, &|_| {});

@@ -776,6 +776,16 @@ impl Ui {
                     x,
                     &mut y,
                     w,
+                    tr("Mises à jour dans la pilule", "Updates in the pill"),
+                    tr("Une icône avec leur nombre. Ferrisdesk cherche alors toutes les 3 heures.", "An icon with their number. Ferrisdesk then checks every 3 hours."),
+                    c.ilot_maj,
+                    Act::Set(Box::new(|c| c.ilot_maj = !c.ilot_maj)),
+                );
+                self.toggle(
+                    p,
+                    x,
+                    &mut y,
+                    w,
                     tr("Météo", "Weather"),
                     tr("Va en ligne : la position de ta ville est envoyée à open-meteo.com.", "Goes online: your city's location is sent to open-meteo.com."),
                     c.ilot_meteo,

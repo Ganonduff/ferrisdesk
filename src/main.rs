@@ -1232,6 +1232,10 @@ fn main() {
         if gardien::role(&args) {
             return;
         }
+        if args.iter().any(|a| a == logiciels::OPTION_TERMINAL) {
+            logiciels::terminal();
+            return;
+        }
         if let Some(i) = args.iter().position(|a| a == "--apres-maj") {
             if let Some(pid) = args.get(i + 1).and_then(|p| p.parse::<u32>().ok()) {
                 update::attendre_ancien(pid);

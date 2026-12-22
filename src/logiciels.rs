@@ -1,11 +1,14 @@
 //! Mises à jour des applis installées (winget) et de Windows, pour l'onglet de l'îlot.
 //!
-//! La recherche se fait à l'ouverture de l'onglet, jamais en cachette. Les applis se mettent
-//! à jour une par une, dans l'ordre demandé ; Windows Update, lui, reste dans les Paramètres.
+//! La recherche se fait à l'ouverture de l'onglet, ou régulièrement si les mises à jour sont
+//! épinglées dans l'îlot. Les applis se mettent à jour une par une dans un terminal visible
+//! (`terminal`, un deuxième `ferrisdesk.exe`) : celle qui échoue, ou qu'on passe, n'empêche
+//! pas les suivantes. Windows Update, lui, reste dans les Paramètres.
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
@@ -18,7 +21,7 @@ use windows::Win32::System::UpdateAgent::{ISystemInformation, IUpdateSession, Sy
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::i18n::tr;
-use crate::journal;
+use crate::{config, journal};
 
 /// Une recherche plus vieille que ça est refaite à l'ouverture de l'onglet.
 const FRAICHEUR: Duration = Duration::from_secs(3 * 3600);
@@ -63,9 +66,21 @@ pub struct Etat {
 }
 
 impl Etat {
-    /// Applis qu'on peut encore demander de mettre à jour.
+    /// Applis à mettre à jour, sans celles que l'utilisateur a masquées.
+    pub fn visibles(&self) -> Vec<Appli> {
+        let masquees = config::get().maj_masquees;
+        self.applis.iter().filter(|a| !masquees.contains(&a.id)).cloned().collect()
+    }
+
+    /// Applis que « Tout mettre à jour » prendrait : ni masquées, ni déjà en file, ni en échec
+    /// (celles-là se réessaient une par une).
     pub fn a_faire(&self) -> usize {
-        self.applis.iter().filter(|a| !matches!(self.statuts.get(&a.id), Some(Statut::EnFile | Statut::EnCours))).count()
+        self.visibles().iter().filter(|a| !self.statuts.contains_key(&a.id)).count()
+    }
+
+    /// Nombre affiché dans l'îlot : applis et mises à jour de Windows.
+    pub fn compte(&self) -> usize {
+        self.visibles().len() + self.windows.as_ref().map_or(0, |w| w.len()).max(self.redemarrage as usize)
     }
 }
 
@@ -113,6 +128,55 @@ fn canal() -> &'static Sender<Cmd> {
     })
 }
 
+/// Recherche régulière, pour l'icône épinglée dans l'îlot : pas pendant le démarrage du PC.
+pub fn veiller() {
+    static DEBUT: OnceLock<Instant> = OnceLock::new();
+    if DEBUT.get_or_init(Instant::now).elapsed() > Duration::from_secs(120) {
+        chercher(false);
+    }
+}
+
+fn id_de(cle: u32) -> Option<String> {
+    etat().applis.into_iter().find(|a| a.cle() == cle).map(|a| a.id)
+}
+
+/// Ne plus proposer cette appli (ni la compter, ni la mettre à jour avec les autres).
+pub fn masquer(cle: u32) {
+    if let Some(id) = id_de(cle) {
+        config::update(|c| {
+            if !c.maj_masquees.contains(&id) {
+                c.maj_masquees.push(id.clone());
+            }
+        });
+        changer(|e| {
+            if e.statuts.get(&id) != Some(&Statut::EnCours) {
+                e.statuts.remove(&id); // retirée de la file aussi
+            }
+        });
+    }
+}
+
+/// Les applis masquées : (repère, nom).
+pub fn masquees() -> Vec<(u32, String)> {
+    let e = etat();
+    let nom = |id: &String| e.applis.iter().find(|a| a.id == *id).map(|a| a.nom.clone()).unwrap_or_else(|| id.clone());
+    config::get().maj_masquees.iter().map(|id| (Appli { id: id.clone(), ..Default::default() }.cle(), nom(id))).collect()
+}
+
+pub fn remettre(cle: u32) {
+    config::update(|c| c.maj_masquees.retain(|id| Appli { id: id.clone(), ..Default::default() }.cle() != cle));
+    changer(|_| ());
+}
+
+/// Abandonne l'appli en cours d'installation et passe à la suivante.
+pub fn passer() {
+    if let Ok(mut s) = ordres().lock() {
+        if let Some(s) = s.as_mut() {
+            let _ = s.write_all(b"passer\n");
+        }
+    }
+}
+
 /// Cherche les mises à jour ; sans `forcer`, seulement si la dernière recherche a vieilli.
 pub fn chercher(forcer: bool) {
     let e = etat();
@@ -149,8 +213,12 @@ pub fn chercher(forcer: bool) {
 
 /// Met à jour ces applis (toutes si `cle` est None), l'une après l'autre.
 pub fn installer(cle: Option<u32>) {
+    let masquees = config::get().maj_masquees;
     let choisies = changer(|e| {
-        let v: Vec<Appli> = e.applis.iter().filter(|a| cle.is_none_or(|c| a.cle() == c)).filter(|a| !matches!(e.statuts.get(&a.id), Some(Statut::EnFile | Statut::EnCours))).cloned().collect();
+        let v: Vec<Appli> = e.applis.iter().filter(|a| match cle {
+            Some(c) => a.cle() == c && !matches!(e.statuts.get(&a.id), Some(Statut::EnFile | Statut::EnCours)),
+            None => !e.statuts.contains_key(&a.id) && !masquees.contains(&a.id),
+        }).cloned().collect();
         for a in &v {
             e.statuts.insert(a.id.clone(), Statut::EnFile);
         }
@@ -161,38 +229,247 @@ pub fn installer(cle: Option<u32>) {
     }
 }
 
-fn travailler(rx: Receiver<Cmd>) {
-    while let Ok(c) = rx.recv() {
-        match c {
-            Cmd::Chercher => {
-                let r = lister();
-                changer(|e| {
-                    e.cherche_applis = false;
-                    match r {
-                        Ok(l) => {
-                            // Un échec reste affiché tant que l'appli est à mettre à jour.
-                            e.statuts.retain(|id, _| l.iter().any(|a| a.id == *id));
-                            (e.applis, e.erreur_applis) = (l, None);
-                        }
-                        Err(m) => e.erreur_applis = Some(m),
-                    }
-                });
+fn relever() {
+    let r = lister();
+    changer(|e| {
+        e.cherche_applis = false;
+        match r {
+            Ok(l) => {
+                // Un échec reste affiché tant que l'appli est à mettre à jour.
+                e.statuts.retain(|id, _| l.iter().any(|a| a.id == *id));
+                (e.applis, e.erreur_applis) = (l, None);
             }
-            Cmd::Installer(a) => {
-                changer(|e| e.statuts.insert(a.id.clone(), Statut::EnCours));
-                let r = mettre_a_jour(&a);
-                journal::log(&format!("winget : {} {} -> {} : {}", a.id, a.version, a.disponible, r.as_ref().err().map(String::as_str).unwrap_or("ok")));
-                changer(|e| match r {
-                    Ok(()) => {
+            Err(m) => e.erreur_applis = Some(m),
+        }
+    });
+}
+
+fn travailler(rx: Receiver<Cmd>) {
+    let mut suivante = None;
+    while let Some(c) = suivante.take().or_else(|| rx.recv().ok()) {
+        match c {
+            Cmd::Chercher => relever(),
+            Cmd::Installer(a) => suivante = installer_file(a, &rx),
+        }
+    }
+}
+
+/// Met à jour cette appli et toutes celles qui attendent, dans un seul terminal. Renvoie
+/// la première commande d'une autre sorte.
+fn installer_file(premiere: Appli, rx: &Receiver<Cmd>) -> Option<Cmd> {
+    let mut reussies: Vec<Appli> = Vec::new();
+    let mut reste = None;
+    let mut terminal: Option<BufReader<ChildStdout>> = None;
+    let mut prochaine = Some(premiere);
+    while let Some(a) = prochaine.take() {
+        // Masquée ou annulée pendant qu'elle attendait ?
+        let voulue = changer(|e| {
+            let v = e.statuts.get(&a.id) == Some(&Statut::EnFile);
+            if v {
+                e.statuts.insert(a.id.clone(), Statut::EnCours);
+            }
+            v
+        }) == Some(true);
+        if voulue {
+            if terminal.is_none() {
+                terminal = ouvrir_terminal();
+            }
+            let r = match terminal.as_mut().map(|t| demander(t, &a)) {
+                Some(Some(r)) => r,
+                Some(None) => {
+                    // Fenêtre fermée : on arrête tout.
+                    journal::log("winget : terminal fermé, mises à jour arrêtées");
+                    changer(|e| {
+                        e.statuts.insert(a.id.clone(), Statut::Echec(tr("Terminal fermé", "Terminal closed").into()));
+                        e.statuts.retain(|_, s| *s != Statut::EnFile);
+                    });
+                    terminal = None;
+                    Err(String::new())
+                }
+                None => Err(tr("Impossible d'ouvrir le terminal", "Could not open the terminal").into()),
+            };
+            journal::log(&format!("winget : {} {} -> {} : {}", a.id, a.version, a.disponible, r.as_ref().err().map(String::as_str).unwrap_or("ok")));
+            match r {
+                Ok(()) => {
+                    changer(|e| {
                         e.applis.retain(|x| x.id != a.id);
                         e.statuts.remove(&a.id);
-                    }
-                    Err(m) => {
-                        e.statuts.insert(a.id.clone(), Statut::Echec(m));
-                    }
-                });
+                    });
+                    reussies.push(a);
+                }
+                Err(m) if m.is_empty() => {}
+                Err(m) => {
+                    changer(|e| e.statuts.insert(a.id.clone(), Statut::Echec(m)));
+                }
             }
         }
+        match rx.try_recv() {
+            Ok(Cmd::Installer(b)) => prochaine = Some(b),
+            Ok(c) => reste = Some(c),
+            Err(_) => {}
+        }
+        if reste.is_some() {
+            break;
+        }
+    }
+    // Plus rien à envoyer : le terminal écrit son bilan.
+    if let Ok(mut o) = ordres().lock() {
+        *o = None;
+    }
+    if !reussies.is_empty() {
+        // Certaines applis reviennent aussitôt dans la liste, parce qu'elles n'annoncent pas
+        // leur vraie version à Windows : on le dit, au lieu de les réinstaller sans fin.
+        changer(|e| e.cherche_applis = true);
+        relever();
+        changer(|e| {
+            for a in reussies.iter().filter(|a| e.applis.iter().any(|x| x.id == a.id && x.disponible == a.disponible)) {
+                let m = tr("Installée, mais winget la propose encore : tu peux la masquer", "Installed, but winget still offers it: you can hide it");
+                e.statuts.insert(a.id.clone(), Statut::Echec(m.into()));
+            }
+        });
+    }
+    reste
+}
+
+// ---------------------------------------------------------------------------
+// Le terminal. Ferrisdesk lui donne une appli à la fois (« identifiant<tab>nom ») et reçoit
+// le code de fin de winget ; « passer » abandonne celle en cours.
+
+pub const OPTION_TERMINAL: &str = "--maj-terminal";
+const PASSEE: &str = "passee";
+
+fn ordres() -> &'static Mutex<Option<ChildStdin>> {
+    static O: OnceLock<Mutex<Option<ChildStdin>>> = OnceLock::new();
+    O.get_or_init(Default::default)
+}
+
+fn ouvrir_terminal() -> Option<BufReader<ChildStdout>> {
+    // (Dans les tests, l'exécutable en cours n'est pas Ferrisdesk.)
+    let exe = std::env::var_os("FERRISDESK_EXE").map(Into::into).or_else(|| std::env::current_exe().ok())?;
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY);
+    }
+    let mut p = Command::new(exe).arg(OPTION_TERMINAL).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
+    *ordres().lock().ok()? = p.stdin.take();
+    p.stdout.take().map(BufReader::new)
+}
+
+/// Fait mettre à jour une appli. None : le terminal n'est plus là.
+fn demander(t: &mut BufReader<ChildStdout>, a: &Appli) -> Option<Result<(), String>> {
+    ordres().lock().ok()?.as_mut()?.write_all(format!("{}\t{}\n", a.id, a.nom.replace(['\t', '\n'], " ")).as_bytes()).ok()?;
+    let mut r = String::new();
+    if t.read_line(&mut r).ok()? == 0 {
+        return None;
+    }
+    Some(match r.trim() {
+        "0" => Ok(()),
+        PASSEE => Err(tr("Passée", "Skipped").into()),
+        code => Err(expliquer(code.parse().unwrap_or(u32::MAX))),
+    })
+}
+
+/// La phrase de winget pour ce code d'erreur, dans la langue de Windows.
+fn expliquer(code: u32) -> String {
+    let hexa = format!("{code:#x}");
+    let phrase = winget(&["error", &hexa]).ok().filter(|r| r.0 == 0).and_then(|r| derniere_ligne(&r.1)).filter(|l| !l.contains("APPINSTALLER"));
+    phrase.unwrap_or_else(|| format!("{} {hexa}", tr("Erreur", "Error")))
+}
+
+fn arguments(id: &str) -> Vec<&str> {
+    let mut args = vec!["upgrade", "--source", "winget", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity", "--id"];
+    // Un identifiant trop long est coupé par « … » dans la liste : on cherche alors son début.
+    let debut = id.trim_end_matches('…');
+    args.push(debut);
+    if debut.len() == id.len() {
+        args.push("--exact");
+    }
+    args
+}
+
+unsafe extern "system" fn touche_arret(quoi: u32) -> windows::Win32::Foundation::BOOL {
+    use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    // Ctrl+C arrête winget, pas la file.
+    (quoi == CTRL_C_EVENT || quoi == CTRL_BREAK_EVENT).into()
+}
+
+/// Rôle « terminal » de ce programme : ouvre une console et y lance winget, appli par appli.
+pub fn terminal() {
+    use windows::Win32::System::Console::*;
+    unsafe {
+        let _ = AllocConsole();
+        let _ = SetConsoleOutputCP(65001);
+        let _ = SetConsoleTitleW(windows::core::PCWSTR(tr("Ferrisdesk — Mises à jour", "Ferrisdesk — Updates").encode_utf16().chain([0]).collect::<Vec<u16>>().as_ptr()));
+        let _ = SetConsoleCtrlHandler(Some(touche_arret), true);
+    }
+    let console = |n: &str| std::fs::OpenOptions::new().read(true).write(true).open(n);
+    let (Ok(mut ecran), Ok(clavier)) = (console("CONOUT$"), console("CONIN$")) else { return };
+    unsafe {
+        use std::os::windows::io::AsRawHandle;
+        let h = windows::Win32::Foundation::HANDLE(ecran.as_raw_handle());
+        let mut m = CONSOLE_MODE::default();
+        let _ = GetConsoleMode(h, &mut m);
+        let _ = SetConsoleMode(h, m | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
+    let (tx, rx) = channel::<String>();
+    std::thread::spawn(move || {
+        for l in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+    let _ = writeln!(ecran, "\x1b[1mFerrisdesk\x1b[0m — {}\r", tr("mises à jour des applis (winget)", "app updates (winget)"));
+    let _ = writeln!(ecran, "\x1b[90m{}\x1b[0m\r", tr("Ctrl+C : passer à la suivante. Fermer la fenêtre : tout arrêter.", "Ctrl+C: skip to the next one. Close the window: stop everything."));
+    let programme = std::env::var("FERRISDESK_WINGET").unwrap_or_else(|_| "winget.exe".into());
+    let alias = std::env::var("LOCALAPPDATA").map(|d| format!("{d}\\Microsoft\\WindowsApps\\winget.exe")).unwrap_or_default();
+    let mut bilan: Vec<(String, bool)> = Vec::new();
+    while let Ok(l) = rx.recv() {
+        let Some((id, nom)) = l.split_once('\t') else { continue }; // un « passer » en retard
+        let _ = writeln!(ecran, "\r\n\x1b[1;36m[{}] {nom}\x1b[0m\r", bilan.len() + 1);
+        let lancer = |p: &str| {
+            let (Ok(e), Ok(s), Ok(x)) = (clavier.try_clone(), ecran.try_clone(), ecran.try_clone()) else { return Err(std::io::ErrorKind::Other.into()) };
+            Command::new(p).args(arguments(id)).stdin(e).stdout(s).stderr(x).spawn()
+        };
+        let mut passee: Option<Instant> = None;
+        let code = match lancer(&programme).or_else(|_| lancer(&alias)) {
+            Ok(mut p) => loop {
+                if let Ok(Some(s)) = p.try_wait() {
+                    break s.code().unwrap_or(-1) as u32;
+                }
+                if passee.is_none() && rx.try_recv().is_ok_and(|l| l == "passer") {
+                    passee = Some(Instant::now());
+                    unsafe {
+                        let _ = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+                    }
+                }
+                // Il n'a pas voulu s'arrêter.
+                if passee.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) {
+                    let _ = p.kill();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            },
+            Err(e) => e.raw_os_error().unwrap_or(-1) as u32,
+        };
+        let ok = code == 0 && passee.is_none();
+        let (couleur, mot) = match (ok, passee.is_some()) {
+            (true, _) => (32, tr("Terminé", "Done").to_string()),
+            (_, true) => (33, tr("Passée", "Skipped").to_string()),
+            _ => (31, format!("{} ({code:#x})", tr("Échec, on continue", "Failed, moving on"))),
+        };
+        let _ = writeln!(ecran, "\x1b[{couleur}m{mot}\x1b[0m\r");
+        bilan.push((nom.to_string(), ok));
+        let reponse = if passee.is_some() { PASSEE.to_string() } else { code.to_string() };
+        let mut sortie = std::io::stdout();
+        let _ = writeln!(sortie, "{reponse}").and_then(|_| sortie.flush());
+    }
+    let rates: Vec<&str> = bilan.iter().filter(|b| !b.1).map(|b| b.0.as_str()).collect();
+    let _ = writeln!(ecran, "\r\n\x1b[1m{} : {} / {}\x1b[0m\r", tr("Réussies", "Succeeded"), bilan.len() - rates.len(), bilan.len());
+    if rates.is_empty() {
+        let _ = writeln!(ecran, "{}\r", tr("Cette fenêtre se ferme dans 6 secondes.", "This window closes in 6 seconds."));
+        std::thread::sleep(Duration::from_secs(6));
+    } else {
+        let _ = writeln!(ecran, "{} {}\r\n{}\r", tr("Pas mises à jour :", "Not updated:"), rates.join(", "), tr("Appuie sur Entrée pour fermer.", "Press Enter to close."));
+        let _ = BufReader::new(clavier).read_line(&mut String::new());
     }
 }
 
@@ -221,21 +498,6 @@ fn lister() -> Result<Vec<Appli>, String> {
         None if code == 0 || code == RIEN_A_FAIRE => Ok(Vec::new()),
         None => Err(derniere_ligne(&texte).unwrap_or_else(|| format!("winget : {code:#x}"))),
     }
-}
-
-fn mettre_a_jour(a: &Appli) -> Result<(), String> {
-    let mut args = vec!["upgrade", "--source", "winget", "--silent", "--accept-package-agreements", "--disable-interactivity", "--id"];
-    // Un identifiant trop long est coupé par « … » dans la liste : on cherche alors son début.
-    let debut = a.id.trim_end_matches('…');
-    args.push(debut);
-    if debut.len() == a.id.len() {
-        args.push("--exact");
-    }
-    let (code, texte) = winget(&args)?;
-    if code == 0 {
-        return Ok(());
-    }
-    Err(derniere_ligne(&texte).unwrap_or_else(|| format!("{} {code:#x}", tr("Erreur", "Error"))))
 }
 
 /// Dernière phrase écrite par winget (sans les barres de progression) : elle dit ce qui ne va pas.
@@ -356,30 +618,53 @@ pub(crate) mod tests {
         panic!("trop long");
     }
 
-    /// Parcours complet avec un faux winget (rien n'est installé) :
-    /// `cargo test --release faux_winget -- --ignored`
+    /// Parcours complet avec un faux winget (rien n'est installé), dans le vrai terminal, qui
+    /// s'affiche quelques secondes. FERRISDESK_EXE = le ferrisdesk.exe compilé ; LOCALAPPDATA =
+    /// dossier d'essai. `cargo test --release faux_winget -- --ignored`
     #[test]
     #[ignore]
     fn faux_winget() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        config::update(|c| *c = config::Config::default());
         let d = std::env::temp_dir().join(format!("ferrisdesk-winget-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("liste.txt"), TABLEAU).unwrap();
-        // « Mega » échoue, les autres réussissent. Les appels sont notés.
-        std::fs::write(d.join("winget.cmd"), "@echo off\r\necho %*>>\"%~dp0appels.txt\"\r\necho %*| findstr /c:\"--id\" >nul || (type \"%~dp0liste.txt\" & exit /b 0)\r\necho %*| findstr /c:\"MegaPack\" >nul && (echo Le programme d'installation a refuse & exit /b 5)\r\nexit /b 0\r\n").unwrap();
+        let tableau = TABLEAU.replace("3 mises", "Lent Demais                   Lent.Demais                     1.0            2.0            winget\r\nTetu Revient                  Tetu.Revient                    1.0            2.0            winget\r\n5 mises");
+        std::fs::write(d.join("liste.txt"), &tableau).unwrap();
+        // « Mega » échoue, « Lent » ne finit jamais, les autres réussissent. Les appels sont notés.
+        let bat = "@echo off\r\necho %*>>\"%~dp0appels.txt\"\r\nif \"%1\"==\"error\" (echo %2 : APPINSTALLER_CLI_ERROR& echo Le programme d'installation a refuse& exit /b 0)\r\necho %*| findstr /c:\"--id\" >nul || (type \"%~dp0liste.txt\" & exit /b 0)\r\necho %*| findstr /c:\"MegaPack\" >nul && exit /b 5\r\necho %*| findstr /c:\"Lent\" >nul && (ping -n 60 127.0.0.1 >nul& exit /b 1)\r\nexit /b 0\r\n";
+        std::fs::write(d.join("winget.cmd"), bat).unwrap();
         std::env::set_var("FERRISDESK_WINGET", d.join("winget.cmd"));
         chercher(true);
         let e = attendre(|e| !e.cherche_applis && !e.applis.is_empty());
-        assert_eq!((e.applis.len(), e.a_faire()), (3, 3));
-        // Une seule, puis toutes.
-        installer(Some(e.applis[0].cle()));
-        assert_eq!(attendre(|e| e.applis.len() == 2).applis[0].id, "CodecMaker.MegaPack");
+        assert_eq!((e.applis.len(), e.a_faire()), (5, 5));
+        // Masquée : ni comptée, ni mise à jour avec les autres.
+        masquer(e.applis[2].cle());
+        assert_eq!((etat().visibles().len(), etat().a_faire(), masquees().len()), (4, 4, 1));
+        // Après la mise à jour, la liste ne propose plus Orbit ; Tetu revient, comme Epic.
+        let apres: String = tableau.lines().filter(|l| !l.contains("Orbit")).map(|l| format!("{l}\r\n")).collect();
+        std::fs::write(d.join("liste.txt"), apres).unwrap();
         installer(None);
         installer(None); // déjà en file : pas de doublon
-        let e = attendre(|e| e.applis.len() == 1 && matches!(e.statuts.get("CodecMaker.MegaPack"), Some(Statut::Echec(_))));
-        assert_eq!(e.statuts["CodecMaker.MegaPack"], Statut::Echec("Le programme d'installation a refuse".into()));
+        attendre(|e| e.statuts.get("Lent.Demais") == Some(&Statut::EnCours));
+        assert_eq!(etat().statuts["CodecMaker.MegaPack"], Statut::Echec("Le programme d'installation a refuse".into()));
+        assert_eq!(etat().statuts["Tetu.Revient"], Statut::EnFile);
+        passer();
+        let e = attendre(|e| !e.cherche_applis && matches!(e.statuts.get("Tetu.Revient"), Some(Statut::Echec(_))));
+        assert_eq!(e.statuts["Lent.Demais"], Statut::Echec(tr("Passée", "Skipped").into()));
+        assert!(!e.applis.iter().any(|a| a.id == "Orbit.Studio.EXE"));
+        // Tout ce qui reste est en échec : « Tout mettre à jour » ne les relance pas.
+        assert_eq!(e.a_faire(), 0);
         let appels = std::fs::read_to_string(d.join("appels.txt")).unwrap();
-        assert_eq!(appels.lines().filter(|l| l.contains("--id")).count(), 3, "{appels}");
-        assert!(appels.lines().filter(|l| l.contains("--id")).all(|l| l.contains("--exact") && l.contains("--silent")));
+        let maj: Vec<&str> = appels.lines().filter(|l| l.contains("--id")).collect();
+        assert_eq!(maj.len(), 4, "{appels}");
+        assert!(maj.iter().all(|l| l.contains("--exact") && l.contains("--silent") && !l.contains("Kana")));
+        // Une seule, à la demande.
+        let c = e.applis.iter().find(|a| a.id == "Tetu.Revient").unwrap().cle();
+        installer(Some(c));
+        attendre(|e| e.cherche_applis);
+        attendre(|e| !e.cherche_applis);
+        remettre(masquees()[0].0);
+        assert_eq!(etat().visibles().len(), 4);
         let _ = std::fs::remove_dir_all(&d);
     }
 

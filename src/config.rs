@@ -229,6 +229,10 @@ pub struct Config {
     pub ilot_perf: bool,
     /// Météo dans l'îlot (va en ligne : Open-Meteo).
     pub ilot_meteo: bool,
+    /// Nombre de mises à jour dans l'îlot replié (cherchées alors toutes les 3 heures).
+    pub ilot_maj: bool,
+    /// Applis (identifiants winget) dont on ne propose plus la mise à jour.
+    pub maj_masquees: Vec<String>,
     pub meteo_ville: String,
     pub meteo_lat: f64,
     pub meteo_lon: f64,
@@ -349,6 +353,8 @@ impl Default for Config {
             ilot_pilule_droite: Vec::new(),
             ilot_perf: false,
             ilot_meteo: false,
+            ilot_maj: false,
+            maj_masquees: Vec::new(),
             meteo_ville: String::new(),
             meteo_lat: 0.0,
             meteo_lon: 0.0,
