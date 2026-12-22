@@ -19,13 +19,46 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{self, Coin, Config, CouleurReserve, DosRabat, Effet, IlotCouleur, IlotPosition, IlotStyle, Langue, TailleIcones, Theme};
+use crate::config::{self, Coin, Config, Couleur, CouleurReserve, DosRabat, Effet, IlotPosition, IlotStyle, Langue, TailleIcones, Theme, COULEURS};
 use crate::enclos;
 use crate::i18n::tr;
+use crate::raccourcis::{self, Action, Touches};
 use crate::render::{Canvas, Text};
 use crate::{stash, Surface};
 
 const WM_REDESSINER: u32 = WM_APP + 40;
+/// Remettre les réglages par défaut, après confirmation.
+const WM_REMETTRE: u32 = WM_APP + 41;
+
+/// Les onglets, et leur ordre : le bureau d'abord, puis les bords de l'écran.
+pub mod onglet {
+    use crate::i18n::tr;
+
+    pub const GENERAL: usize = 0;
+    pub const RABAT: usize = 1;
+    pub const ENCLOS: usize = 2;
+    pub const WIDGETS: usize = 3;
+    pub const ILOT: usize = 4;
+    pub const DOCK: usize = 5;
+    pub const PERF: usize = 6;
+    pub const A_PROPOS: usize = 7;
+    pub const RACCOURCIS: usize = 8;
+    pub const ORDRE: [usize; 9] = [GENERAL, RABAT, ENCLOS, WIDGETS, ILOT, DOCK, PERF, RACCOURCIS, A_PROPOS];
+
+    pub fn nom(i: usize) -> &'static str {
+        match i {
+            GENERAL => tr("Général", "General"),
+            RABAT => tr("Rabat", "Flap"),
+            ENCLOS => tr("Enclos", "Pens"),
+            WIDGETS => "Widgets",
+            ILOT => tr("Îlot", "Island"),
+            DOCK => "Dock",
+            PERF => tr("Performances", "Performance"),
+            RACCOURCIS => tr("Raccourcis", "Shortcuts"),
+            _ => tr("À propos", "About"),
+        }
+    }
+}
 
 /// Message envoyé à la fenêtre principale quand un réglage change.
 pub const WM_CONFIG: u32 = WM_APP + 2;
@@ -45,6 +78,11 @@ pub fn set_main(hwnd: HWND) {
 /// La fenêtre principale a traité le dernier changement.
 pub fn config_handled() {
     PENDING.store(false, Ordering::Relaxed);
+}
+
+/// Un réglage a changé ailleurs qu'ici : la fenêtre principale l'applique.
+pub fn prevenir() {
+    notify_main();
 }
 
 fn notify_main() {
@@ -156,6 +194,9 @@ enum Act {
     MajInstaller,
     MajPage,
     PageCapteurs,
+    /// Choisir les touches de cette action : on attend qu'elles soient enfoncées.
+    Raccourci(Action),
+    RaccourcisOrigine,
     /// « C'est parti » : ferme la fenêtre d'accueil.
     AccueilFini,
 }
@@ -183,6 +224,15 @@ struct Ui {
     saisie: Option<String>,
     /// Amener le champ de la ville à l'écran et y écrire (ouvert depuis l'îlot).
     viser_ville: bool,
+    /// L'action dont on choisit les touches, et ce qu'il y a à en dire (touches déjà
+    /// enfoncées, ou combinaison refusée).
+    capture: Option<(Action, Saisie)>,
+}
+
+#[derive(Default)]
+struct Saisie {
+    debut: String,
+    refus: Option<&'static str>,
 }
 
 const W: f32 = 820.0;
@@ -208,14 +258,16 @@ pub fn refresh() {
 pub fn ouvrir_ville() {
     open();
     with_ui(|u| u.viser_ville = true);
-    open_tab(3);
+    open_tab(onglet::ILOT);
 }
 
 /// Ouvre les réglages directement sur un onglet.
 pub fn open_tab(tab: usize) {
     open();
     if let Some(h) = with_ui(|u| {
-        u.tab = tab;
+        if u.tab != tab {
+            (u.tab, u.scroll) = (tab, 0.0);
+        }
         u.hwnd
     }) {
         unsafe {
@@ -229,7 +281,7 @@ pub fn open_tab(tab: usize) {
 pub fn ouvrir_accueil() {
     open_tab(ACCUEIL);
     if let Some(h) = with_ui(|u| u.hwnd) {
-        let t = wide(&format!("Ferrisdesk — {}", tr("Bienvenue", "Welcome")));
+        let t = wide(&format!("Ferrisdesk : {}", tr("bienvenue", "welcome")));
         unsafe {
             let _ = SetWindowTextW(h, PCWSTR(t.as_ptr()));
         }
@@ -238,6 +290,7 @@ pub fn ouvrir_accueil() {
 
 /// Ouvre la fenêtre de réglages (ou la ramène devant si elle est déjà ouverte).
 pub fn open() {
+    crate::devant::quitter(); // sinon la fenêtre s'ouvrirait derrière le voile
     if let Some(h) = with_ui(|u| u.hwnd) {
         unsafe {
             let _ = ShowWindow(h, SW_RESTORE);
@@ -293,6 +346,7 @@ pub fn open() {
             content_h: 0.0,
             saisie: None,
             viser_ville: false,
+            capture: None,
         };
         UI.with(|u| *u.borrow_mut() = Some(ui));
         fit_to_dpi(hwnd, GetDpiForWindow(hwnd), None);
@@ -302,7 +356,7 @@ pub fn open() {
 }
 
 fn title() -> String {
-    format!("Ferrisdesk — {}", tr("Réglages", "Settings"))
+    tr("Réglages de Ferrisdesk", "Ferrisdesk settings").to_string()
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -395,12 +449,8 @@ impl Ui {
         let (c, a) = p.card;
         self.canvas.fill_round_rect(0.0, 0.0, SIDE * s, self.canvas.h as f32, 0.0, c, a * 0.6);
         self.label(24.0 * s, 22.0 * s, "Ferrisdesk", 22.0, p.text);
-        self.label(24.0 * s, 52.0 * s, tr("Ton bureau, en Rust", "Your desktop, in Rust"), 12.0, p.sub);
-
-        let tabs = [tr("Général", "General"), tr("Rabat", "Flap"), tr("Enclos", "Pens"), tr("Îlot", "Island"), "Widgets", "Dock", tr("Apparence", "Appearance"), tr("À propos", "About"), "Performances"];
-        // L'onglet 8 (Performances), ajouté après les autres, s'affiche juste après le Dock.
-        for (rang, i) in [0, 1, 2, 3, 4, 5, 8, 6, 7].into_iter().enumerate() {
-            let name = tabs[i];
+        self.label(24.0 * s, 52.0 * s, concat!("Version ", env!("CARGO_PKG_VERSION")), 12.0, p.sub);
+        for (rang, i) in onglet::ORDRE.into_iter().enumerate() {
             let r = (12.0 * s, (92.0 + rang as f32 * 44.0) * s, (SIDE - 24.0) * s, 38.0 * s);
             let sel = self.tab == i;
             if sel || self.hot(r) {
@@ -410,11 +460,13 @@ impl Ui {
             if sel {
                 self.canvas.fill_round_rect(r.0, r.1 + 10.0 * s, 3.0 * s, r.3 - 20.0 * s, 1.5 * s, p.accent, 1.0);
             }
-            self.label(r.0 + 16.0 * s, r.1 + 10.0 * s, name, 14.0, p.text);
+            self.label(r.0 + 16.0 * s, r.1 + 10.0 * s, onglet::nom(i), 14.0, p.text);
             self.hits.push(Hit { r, act: Act::Tab(i) });
         }
     }
 
+    /// Le contenu de l'onglet. Chaque partie suit le même ordre : l'afficher ou non,
+    /// Apparence (couleur, effet, opacité, taille), ce qu'elle contient, son comportement.
     fn draw_content(&mut self, p: &Pal) {
         let s = self.scale;
         let (x, w) = if self.tab == ACCUEIL {
@@ -425,770 +477,21 @@ impl Ui {
         let mut y = 24.0 * s - self.scroll;
         let y_start = y;
         let c = config::get();
-
+        if self.tab != ACCUEIL {
+            self.label(x, y, onglet::nom(self.tab), 26.0, p.text);
+            y += 58.0 * s;
+        }
         match self.tab {
             ACCUEIL => self.accueil(p, x, &mut y, w, &c),
-            0 => {
-                self.title(p, x, &mut y, tr("Général", "General"));
-                let lang = match c.langue {
-                    Langue::Auto => 0,
-                    Langue::Fr => 1,
-                    Langue::En => 2,
-                };
-                self.segmented(p, x, &mut y, w, tr("Langue", "Language"), &[tr("Automatique", "Automatic"), "Français", "English"], lang, |i| {
-                    Box::new(move |c: &mut Config| c.langue = [Langue::Auto, Langue::Fr, Langue::En][i])
-                });
-                let auto = stash::autostart_enabled();
-                self.toggle(p, x, &mut y, w, tr("Démarrer avec Windows", "Start with Windows"), tr("Ferrisdesk se lance à l'ouverture de session.", "Ferrisdesk starts when you sign in."), auto, Act::Autostart(!auto));
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Menu clic droit du bureau", "Desktop right-click menu"),
-                    tr("Ajoute « Réglages de Ferrisdesk » (Windows 11 : dans « Afficher plus d'options »).", "Adds “Ferrisdesk settings” (Windows 11: under “Show more options”)."),
-                    c.menu_bureau,
-                    Act::Set(Box::new(|c| c.menu_bureau = !c.menu_bureau)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Impr écran ouvre la capture", "Print Screen opens screen capture"),
-                    tr("Choisis une zone de l'écran, comme avec Win + Maj + S.", "Pick an area of the screen, as with Win + Shift + S."),
-                    c.impr_ecran,
-                    Act::Set(Box::new(|c| c.impr_ecran = !c.impr_ecran)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Toujours au-dessus des fenêtres", "Always on top of windows"),
-                    tr("Sinon, le rabat reste collé au bureau, sous les fenêtres.", "Otherwise the flap stays on the desktop, under windows."),
-                    c.au_dessus,
-                    Act::Set(Box::new(|c| c.au_dessus = !c.au_dessus)),
-                );
-            }
-            1 => {
-                self.title(p, x, &mut y, tr("Rabat", "Flap"));
-                self.toggle_rabat(p, x, &mut y, w, &c);
-                let coin = match c.coin {
-                    Coin::HautGauche => 0,
-                    Coin::HautDroite => 1,
-                    Coin::BasGauche => 2,
-                    Coin::BasDroite => 3,
-                };
-                self.segmented(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Coin de l'écran", "Screen corner"),
-                    &[tr("Haut gauche", "Top left"), tr("Haut droite", "Top right"), tr("Bas gauche", "Bottom left"), tr("Bas droite", "Bottom right")],
-                    coin,
-                    |i| Box::new(move |c: &mut Config| c.coin = [Coin::HautGauche, Coin::HautDroite, Coin::BasGauche, Coin::BasDroite][i]),
-                );
-                self.slider(p, x, &mut y, w, tr("Taille du rabat ouvert", "Open flap size"), c.taille_ouvert, config::OUVERT_MIN, config::OUVERT_MAX, "px", |c, v| c.taille_ouvert = v);
-                self.slider(p, x, &mut y, w, tr("Taille du coin replié", "Folded corner size"), c.taille_ferme, config::FERME_MIN, config::FERME_MAX, "px", |c, v| c.taille_ferme = v);
-                self.button(p, x, &mut y, tr("Ouvrir le dossier de la réserve", "Open the stash folder"), Act::OpenStash);
-            }
-            2 => {
-                self.title(p, x, &mut y, tr("Enclos", "Pens"));
-                self.button_row(
-                    p,
-                    x,
-                    &mut y,
-                    &[
-                        (tr("+ Nouvel enclos", "+ New pen"), Act::Enclos(enclos::CMD_NEW)),
-                        (tr("+ Enclos d'un dossier…", "+ Folder pen…"), Act::Enclos(enclos::CMD_NEW_FOLDER)),
-                        (tr("Ranger le bureau", "Tidy the desktop"), Act::Enclos(enclos::CMD_TIDY)),
-                    ],
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Verrouiller tous les enclos", "Lock all pens"),
-                    tr("Plus de déplacement ni de redimensionnement par accident.", "No more accidental moving or resizing."),
-                    c.enclos_verrou,
-                    Act::Set(Box::new(|c| c.enclos_verrou = !c.enclos_verrou)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Masquer la barre de titre", "Hide the title bar"),
-                    tr("Pour tous, sauf ceux réglés à part (clic droit sur un enclos → Barre de titre).", "For all pens, except those set on their own (right-click a pen → Title bar)."),
-                    c.enclos_titre_masque,
-                    Act::Set(Box::new(|c| c.enclos_titre_masque = !c.enclos_titre_masque)),
-                );
-                if c.enclos_titre_masque {
-                    self.toggle(
-                        p,
-                        x,
-                        &mut y,
-                        w,
-                        tr("La montrer au passage de la souris", "Show it when the mouse passes over"),
-                        tr(
-                            "Sinon elle reste cachée : déplace l'enclos par son bord haut, le clic droit donne le reste.",
-                            "Otherwise it stays hidden: drag the pen by its top edge, right-click for the rest.",
-                        ),
-                        c.enclos_titre_survol,
-                        Act::Set(Box::new(|c| c.enclos_titre_survol = !c.enclos_titre_survol)),
-                    );
-                }
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Dessiner un rectangle pour créer un enclos", "Draw a rectangle to create a pen"),
-                    tr("Clic gauche maintenu sur le bureau vide, puis relâche.", "Hold left-click on the empty desktop, then release."),
-                    c.enclos_dessiner,
-                    Act::Set(Box::new(|c| c.enclos_dessiner = !c.enclos_dessiner)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Double-clic sur le bureau pour tout cacher", "Double-click the desktop to hide everything"),
-                    tr("Un double-clic sur le bureau vide cache ou montre les enclos.", "Double-clicking empty desktop hides or shows the pens."),
-                    c.enclos_double_clic,
-                    Act::Set(Box::new(|c| c.enclos_double_clic = !c.enclos_double_clic)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Cacher aussi les icônes du bureau", "Also hide desktop icons"),
-                    tr("Pour un bureau parfaitement vide d'un double-clic.", "For a perfectly clean desktop in one double-click."),
-                    c.enclos_cacher_icones,
-                    Act::Set(Box::new(|c| c.enclos_cacher_icones = !c.enclos_cacher_icones)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Ranger automatiquement les nouveaux fichiers", "Automatically sort new files"),
-                    tr("Selon la règle de tri de chaque enclos (clic droit sur l'enclos).", "Using each pen's sorting rule (right-click a pen)."),
-                    c.enclos_tri_auto,
-                    Act::Set(Box::new(|c| c.enclos_tri_auto = !c.enclos_tri_auto)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Déplier les enclos repliés au survol", "Unroll rolled-up pens on hover"),
-                    tr("Double-clic sur le titre d'un enclos pour le replier.", "Double-click a pen title to roll it up."),
-                    c.enclos_survol,
-                    Act::Set(Box::new(|c| c.enclos_survol = !c.enclos_survol)),
-                );
-                let ic = match c.enclos_icones {
-                    TailleIcones::Petite => 0,
-                    TailleIcones::Moyenne => 1,
-                    TailleIcones::Grande => 2,
-                };
-                self.segmented(p, x, &mut y, w, tr("Taille des icônes", "Icon size"), &[tr("Petite", "Small"), tr("Moyenne", "Medium"), tr("Grande", "Large")], ic, |i| {
-                    Box::new(move |c: &mut Config| c.enclos_icones = [TailleIcones::Petite, TailleIcones::Moyenne, TailleIcones::Grande][i])
-                });
-                let ef = match c.enclos_effet {
-                    Effet::VerreDepoli => 0,
-                    Effet::Flou => 1,
-                    Effet::Teinte => 2,
-                    Effet::VerreTransparent => 3,
-                };
-                self.segmented(p, x, &mut y, w, tr("Effet", "Effect"), &[tr("Verre dépoli", "Frosted"), "Mica", tr("Opaque", "Solid"), tr("Verre clair", "Clear glass")], ef, |i| {
-                    Box::new(move |c: &mut Config| c.enclos_effet = [Effet::VerreDepoli, Effet::Flou, Effet::Teinte, Effet::VerreTransparent][i])
-                });
-                self.slider(p, x, &mut y, w, tr("Opacité de la teinte", "Tint opacity"), c.enclos_opacite, 0, 90, "%", |c, v| c.enclos_opacite = v);
-            }
-            3 => {
-                self.title(p, x, &mut y, tr("Îlot", "Island"));
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Afficher l'îlot", "Show the island"),
-                    tr("En haut de l'écran : heure, musique, batterie. Clic pour l'ouvrir.", "At the top of the screen: time, music, battery. Click to open it."),
-                    c.ilot,
-                    Act::Set(Box::new(|c| c.ilot = !c.ilot)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Un îlot sur chaque écran", "An island on every screen"),
-                    tr("Sinon, seulement sur l'écran principal.", "Otherwise, only on the main screen."),
-                    c.ilot_tous_ecrans,
-                    Act::Set(Box::new(|c| c.ilot_tous_ecrans = !c.ilot_tous_ecrans)),
-                );
-                let st = match c.ilot_style {
-                    IlotStyle::Pilule => 0,
-                    IlotStyle::Encoche => 1,
-                    IlotStyle::Barre => 2,
-                };
-                self.segmented(p, x, &mut y, w, tr("Forme", "Shape"), &[tr("Pilule", "Pill"), tr("Encoche", "Notch"), tr("Barre", "Bar")], st, |i| {
-                    Box::new(move |c: &mut Config| c.ilot_style = [IlotStyle::Pilule, IlotStyle::Encoche, IlotStyle::Barre][i])
-                });
-                self.couleurs(p, x, &mut y, w, c.ilot_couleur, |c, v| c.ilot_couleur = v);
-                let pos = match c.ilot_position {
-                    IlotPosition::Gauche => 0,
-                    IlotPosition::Centre => 1,
-                    IlotPosition::Droite => 2,
-                };
-                self.segmented(p, x, &mut y, w, tr("Position", "Position"), &[tr("Gauche", "Left"), tr("Centre", "Center"), tr("Droite", "Right")], pos, |i| {
-                    Box::new(move |c: &mut Config| c.ilot_position = [IlotPosition::Gauche, IlotPosition::Centre, IlotPosition::Droite][i])
-                });
-                self.slider(p, x, &mut y, w, tr("Taille", "Size"), c.ilot_taille, 70, 160, "%", |c, v| c.ilot_taille = v);
-                self.slider(p, x, &mut y, w, tr("Opacité du fond", "Background opacity"), c.ilot_opacite, 30, 100, "%", |c, v| c.ilot_opacite = v);
-                let toggles: [(&str, &str, bool, fn(&mut Config)); 9] = [
-                    (tr("Morceau en cours", "Now playing"), tr("Titre et pochette dans l'îlot replié. L'onglet Lecture, lui, est toujours là.", "Title and cover in the closed island. The player tab is always there."), c.ilot_media, |c| c.ilot_media = !c.ilot_media),
-                    ("Notifications", tr("Une cloche à gauche de l'heure, et leur liste dans l'îlot.", "A bell left of the clock, and their list in the island."), c.ilot_notifs, |c| c.ilot_notifs = !c.ilot_notifs),
-                    (tr("Annoncer les nouvelles notifications", "Announce new notifications"), tr("Elles s'affichent 6 secondes dans l'îlot replié.", "They show for 6 seconds in the closed island."), c.ilot_notif_annonce, |c| c.ilot_notif_annonce = !c.ilot_notif_annonce),
-                    (tr("Date", "Date"), tr("À côté de l'heure.", "Next to the time."), c.ilot_date, |c| c.ilot_date = !c.ilot_date),
-                    (tr("Secondes", "Seconds"), tr("L'heure avec les secondes.", "The time with seconds."), c.ilot_secondes, |c| c.ilot_secondes = !c.ilot_secondes),
-                    (tr("Batterie", "Battery"), tr("Sur les portables seulement.", "Laptops only."), c.ilot_batterie, |c| c.ilot_batterie = !c.ilot_batterie),
-                    (
-                        tr("Molette = volume", "Wheel = volume"),
-                        tr("Molette sur l'îlot pour le volume, clic molette pour couper le son.", "Scroll on the island for volume, middle-click to mute."),
-                        c.ilot_molette,
-                        |c| c.ilot_molette = !c.ilot_molette,
-                    ),
-                    (
-                        tr("Réduire en fine ligne", "Shrink to a thin line"),
-                        tr("L'îlot devient une ligne et revient quand la souris approche.", "The island becomes a line and returns when the mouse comes near."),
-                        c.ilot_ligne,
-                        |c| c.ilot_ligne = !c.ilot_ligne,
-                    ),
-                    (
-                        tr("Se cacher en plein écran", "Hide in full screen"),
-                        tr("Pendant les jeux, vidéos et présentations.", "During games, videos and presentations."),
-                        c.ilot_plein_ecran,
-                        |c| c.ilot_plein_ecran = !c.ilot_plein_ecran,
-                    ),
-                ];
-                for (label, desc, on, f) in toggles {
-                    self.toggle(p, x, &mut y, w, label, desc, on, Act::Set(Box::new(f)));
-                }
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Masquer automatiquement", "Hide automatically"),
-                    tr("L'îlot se range en haut et revient quand la souris touche le bord de l'écran.", "The island slides away and returns when the mouse touches the screen edge."),
-                    c.ilot_auto,
-                    Act::Set(Box::new(|c| c.ilot_auto = !c.ilot_auto)),
-                );
-                if c.ilot_auto {
-                    self.toggle(
-                        p,
-                        x,
-                        &mut y,
-                        w,
-                        tr("Seulement si une fenêtre est maximisée", "Only when a window is maximized"),
-                        tr("Sur chaque écran séparément. Sinon, l'îlot se masque tout le temps.", "On each screen separately. Otherwise, the island is always hidden."),
-                        c.ilot_auto_max,
-                        Act::Set(Box::new(|c| c.ilot_auto_max = !c.ilot_auto_max)),
-                    );
-                }
-                self.label(x, y + 6.0 * self.scale, tr("À la place de Windows", "Instead of Windows"), 16.0, p.text);
-                y += 36.0 * self.scale;
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Volume dans l'îlot", "Volume in the island"),
-                    tr("Remplace la barre de son de Windows, en bas de l'écran.", "Replaces the Windows volume bar at the bottom of the screen."),
-                    c.remplace_volume,
-                    Act::Set(Box::new(|c| c.remplace_volume = !c.remplace_volume)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Bulles de notification dans l'îlot", "Notification pop-ups in the island"),
-                    tr("Les boutons des bulles (répondre, reporter…) ne sont pas repris.", "The buttons of the pop-ups (reply, snooze…) are not carried over."),
-                    c.remplace_bulles,
-                    // L'îlot doit pouvoir les montrer.
-                    Act::Set(Box::new(|c| {
-                        c.remplace_bulles = !c.remplace_bulles;
-                        if c.remplace_bulles {
-                            (c.ilot_notifs, c.ilot_notif_annonce) = (true, true);
-                        }
-                    })),
-                );
-                // Extras du panneau
-                self.label(x, y + 6.0 * self.scale, tr("Panneau de l'îlot", "Island panel"), 16.0, p.text);
-                y += 36.0 * self.scale;
-                let extras: [(&str, &str, bool, fn(&mut Config)); 4] = [
-                    (
-                        tr("Étagère de fichiers", "File shelf"),
-                        tr("Dépose des fichiers sur l'îlot pour les garder sous la main.", "Drop files on the island to keep them at hand."),
-                        c.ilot_etagere,
-                        |c| c.ilot_etagere = !c.ilot_etagere,
-                    ),
-                    (
-                        tr("Historique du presse-papiers", "Clipboard history"),
-                        tr("Les 12 derniers textes copiés, en mémoire seulement.", "The last 12 copied texts, kept in memory only."),
-                        c.ilot_presse,
-                        |c| c.ilot_presse = !c.ilot_presse,
-                    ),
-                    (tr("Bulle « Copié »", "\"Copied\" bubble"), tr("Un petit signe dans l'îlot à chaque copie.", "A small sign in the island on every copy."), c.ilot_bulle_copie, |c| {
-                        c.ilot_bulle_copie = !c.ilot_bulle_copie
-                    }),
-                    (tr("Son du minuteur", "Timer sound"), tr("À la fin du minuteur et de chaque phase du Pomodoro.", "When a timer or Pomodoro phase ends."), c.ilot_son, |c| {
-                        c.ilot_son = !c.ilot_son
-                    }),
-                ];
-                for (label, desc, on, f) in extras {
-                    self.toggle(p, x, &mut y, w, label, desc, on, Act::Set(Box::new(f)));
-                }
-                self.slider(p, x, &mut y, w, tr("Pomodoro : concentration", "Pomodoro: focus"), c.pomodoro_travail, 5, 90, "min", |c, v| c.pomodoro_travail = v);
-                self.slider(p, x, &mut y, w, tr("Pomodoro : pause", "Pomodoro: break"), c.pomodoro_pause, 1, 30, "min", |c, v| c.pomodoro_pause = v);
-                // Météo et performances
-                self.label(x, y + 6.0 * self.scale, tr("Météo et performances", "Weather and performance"), 16.0, p.text);
-                y += 36.0 * self.scale;
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Performances dans la pilule", "Performance in the pill"),
-                    tr("Mesures à choisir dans l'onglet Performances. Un clic dessus ouvre le Gestionnaire des tâches.", "Choose the readings in the Performance tab. Clicking them opens Task Manager."),
-                    c.ilot_perf,
-                    Act::Set(Box::new(|c| c.ilot_perf = !c.ilot_perf)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Mises à jour dans la pilule", "Updates in the pill"),
-                    tr("Une icône avec leur nombre. Ferrisdesk cherche alors toutes les 3 heures.", "An icon with their number. Ferrisdesk then checks every 3 hours."),
-                    c.ilot_maj,
-                    Act::Set(Box::new(|c| c.ilot_maj = !c.ilot_maj)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Météo", "Weather"),
-                    tr("Va en ligne : la position de ta ville est envoyée à open-meteo.com.", "Goes online: your city's location is sent to open-meteo.com."),
-                    c.ilot_meteo,
-                    Act::Set(Box::new(|c| c.ilot_meteo = !c.ilot_meteo)),
-                );
-                if c.ilot_meteo {
-                    let ville = c.meteo_ville.clone();
-                    self.champ_ville(p, x, &mut y, w, &ville);
-                }
-                // Mode discret
-                self.label(x, y + 6.0 * self.scale, tr("Mode discret", "Quiet mode"), 16.0, p.text);
-                y += 34.0 * self.scale;
-                self.label(
-                    x,
-                    y,
-                    tr("L'îlot se cache quand ces applis sont au premier plan.", "The island hides while these apps are in front."),
-                    12.0,
-                    p.sub,
-                );
-                y += 20.0 * self.scale;
-                self.label(
-                    x,
-                    y,
-                    tr("Pour en ajouter : clic droit sur l'îlot pendant que l'appli est devant.", "To add one: right-click the island while the app is in front."),
-                    12.0,
-                    p.sub,
-                );
-                y += 28.0 * self.scale;
-                let list = c.ilot_discret.clone();
-                if list.is_empty() {
-                    self.label(x, y, tr("Aucune appli pour l'instant.", "No app yet."), 12.5, p.text);
-                    y += 26.0 * self.scale;
-                }
-                for app in list {
-                    let a = app.clone();
-                    let label = format!("{app}   ×");
-                    self.button(p, x, &mut y, &label, Act::Set(Box::new(move |c| c.ilot_discret.retain(|x| *x != a))));
-                }
-            }
-            4 => {
-                self.title(p, x, &mut y, "Widgets");
-                self.button_row(
-                    p,
-                    x,
-                    &mut y,
-                    &[
-                        (tr("+ Horloge", "+ Clock"), Act::Widget(0)),
-                        (tr("+ Calendrier", "+ Calendar"), Act::Widget(1)),
-                        (tr("+ Mémo", "+ Memo"), Act::Widget(2)),
-                        (tr("+ Performances", "+ Performance"), Act::Widget(3)),
-                    ],
-                );
-                self.label(
-                    x,
-                    y,
-                    tr("Tire un widget pour le déplacer, ses bords pour le redimensionner. Clic droit : options.", "Drag a widget to move it, its edges to resize it. Right-click: options."),
-                    12.0,
-                    p.sub,
-                );
-                y += 30.0 * self.scale;
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Secondes sur l'horloge", "Seconds on the clock"),
-                    tr("Double-clic sur l'horloge : numérique ou analogique.", "Double-click the clock: digital or analog."),
-                    c.widget_secondes,
-                    Act::Set(Box::new(|c| c.widget_secondes = !c.widget_secondes)),
-                );
-                // Agenda
-                self.label(x, y + 6.0 * self.scale, tr("Agenda du calendrier", "Calendar source"), 16.0, p.text);
-                y += 34.0 * self.scale;
-                let src = if c.agenda_source.is_empty() { tr("Aucun agenda.", "No calendar.").to_string() } else { c.agenda_source.clone() };
-                let shown: String = if src.chars().count() > 70 { format!("{}…", src.chars().take(70).collect::<String>()) } else { src };
-                self.label(x, y, &shown, 12.5, p.text);
-                y += 22.0 * self.scale;
-                let st = crate::agenda::status().lock().map(|s| s.clone()).unwrap_or_default();
-                if !st.is_empty() {
-                    self.label(x, y, &st, 12.0, p.sub);
-                    y += 22.0 * self.scale;
-                }
-                self.label(
-                    x,
-                    y,
-                    tr(
-                        "Pour l'ajouter : copie le lien .ics (Google Agenda : « adresse secrète au format iCal »), puis clic droit sur le calendrier.",
-                        "To add one: copy the .ics link (Google Calendar: \"secret address in iCal format\"), then right-click the calendar.",
-                    ),
-                    12.0,
-                    p.sub,
-                );
-                y += 22.0 * self.scale;
-                self.label(x, y, tr("Le lien n'est envoyé nulle part : Ferrisdesk le lit lui-même toutes les 30 minutes.", "The link is sent nowhere: Ferrisdesk reads it itself every 30 minutes."), 12.0, p.sub);
-            }
-            5 => {
-                self.title(p, x, &mut y, "Dock");
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Afficher le dock", "Show the dock"),
-                    tr("En bas de l'écran : tes applis, et celles qui sont ouvertes.", "At the bottom of the screen: your apps, and the open ones."),
-                    c.dock,
-                    Act::Set(Box::new(|c| c.dock = !c.dock)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Remplacer la barre des tâches de Windows", "Replace the Windows taskbar"),
-                    tr(
-                        "La barre de Windows est cachée tant que Ferrisdesk tourne. Décoche pour la remettre telle quelle.",
-                        "The Windows taskbar is hidden while Ferrisdesk runs. Uncheck to bring it back as it was.",
-                    ),
-                    c.dock_barre,
-                    Act::Set(Box::new(|c| c.dock_barre = !c.dock_barre)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Un dock sur chaque écran", "A dock on every screen"),
-                    tr("Sinon, seulement sur l'écran principal.", "Otherwise, only on the main screen."),
-                    c.dock_tous_ecrans,
-                    Act::Set(Box::new(|c| c.dock_tous_ecrans = !c.dock_tous_ecrans)),
-                );
-                self.couleurs(p, x, &mut y, w, c.dock_couleur, |c, v| c.dock_couleur = v);
-                self.slider(p, x, &mut y, w, tr("Opacité du fond", "Background opacity"), c.dock_opacite, 30, 100, "%", |c, v| c.dock_opacite = v);
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Seulement les fenêtres de l'écran", "Only this screen's windows"),
-                    tr("Chaque dock montre ce qui est ouvert sur son écran.", "Each dock shows what is open on its own screen."),
-                    c.dock_fenetres_ecran,
-                    Act::Set(Box::new(|c| c.dock_fenetres_ecran = !c.dock_fenetres_ecran)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Épingles propres à chaque écran", "Separate pins per screen"),
-                    tr("Garde ou retire une appli sur un écran sans toucher aux autres.", "Keep or remove an app on one screen without touching the others."),
-                    c.dock_par_ecran,
-                    Act::Set(Box::new(|c| c.dock_par_ecran = !c.dock_par_ecran)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Aperçus au survol", "Previews on hover"),
-                    tr("Les fenêtres de l'appli en miniature au-dessus de son icône.", "The app's windows as thumbnails above its icon."),
-                    c.dock_apercus,
-                    Act::Set(Box::new(|c| c.dock_apercus = !c.dock_apercus)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Pastilles", "Badges"),
-                    tr("Corbeille, messages non lus, fenêtres qui réclament l'attention.", "Recycle Bin, unread messages, windows asking for attention."),
-                    c.dock_pastilles,
-                    Act::Set(Box::new(|c| c.dock_pastilles = !c.dock_pastilles)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Heure dans le dock", "Clock in the dock"),
-                    tr(
-                        "Quand le dock remplace la barre des tâches. Sinon, elle reste dans l'îlot.",
-                        "When the dock replaces the taskbar. Otherwise it stays in the island.",
-                    ),
-                    c.dock_heure,
-                    Act::Set(Box::new(|c| c.dock_heure = !c.dock_heure)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Zone de notification dans le dock", "Notification area in the dock"),
-                    tr(
-                        "Icônes des applis, réseau, volume. Sinon, dans un onglet de l'îlot (si la barre est remplacée).",
-                        "App icons, network, volume. Otherwise in an island tab (if the taskbar is replaced).",
-                    ),
-                    c.dock_zone,
-                    Act::Set(Box::new(|c| c.dock_zone = !c.dock_zone)),
-                );
-                self.slider(p, x, &mut y, w, tr("Taille des icônes", "Icon size"), c.dock_taille, 28, 96, "px", |c, v| c.dock_taille = v);
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Effet loupe", "Magnification"),
-                    tr("Les icônes grossissent sous la souris.", "Icons grow under the mouse."),
-                    c.dock_loupe,
-                    Act::Set(Box::new(|c| c.dock_loupe = !c.dock_loupe)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Fenêtres réduites à part", "Separate minimized windows"),
-                    tr("Comme macOS : chaque fenêtre réduite a aussi sa vignette à droite.", "Like macOS: each minimized window also gets a tile on the right."),
-                    c.dock_reduites,
-                    Act::Set(Box::new(|c| c.dock_reduites = !c.dock_reduites)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Masquer automatiquement", "Hide automatically"),
-                    tr("Le dock revient quand la souris touche le bas de l'écran.", "The dock comes back when the mouse touches the bottom of the screen."),
-                    c.dock_auto,
-                    Act::Set(Box::new(|c| c.dock_auto = !c.dock_auto)),
-                );
-                if c.dock_auto {
-                    self.toggle(
-                        p,
-                        x,
-                        &mut y,
-                        w,
-                        tr("Seulement si une fenêtre est maximisée", "Only when a window is maximized"),
-                        tr("Sinon il reste visible. Chaque dock regarde son propre écran.", "Otherwise it stays visible. Each dock watches its own screen."),
-                        c.dock_auto_max,
-                        Act::Set(Box::new(|c| c.dock_auto_max = !c.dock_auto_max)),
-                    );
-                }
-                self.label(
-                    x,
-                    y,
-                    tr(
-                        "Pour garder une appli : clic droit sur son icône → Garder dans le dock, ou dépose son .exe / raccourci sur le dock.",
-                        "To keep an app: right-click its icon → Keep in dock, or drop its .exe / shortcut on the dock.",
-                    ),
-                    12.0,
-                    p.sub,
-                );
-            }
-            8 => {
-                crate::sysinfo::start_perf();
-                self.title(p, x, &mut y, "Performances");
-                self.label(x, y, tr("Où les afficher", "Where to show them"), 16.0, p.text);
-                y += 30.0 * self.scale;
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Dans le dock", "In the dock"),
-                    tr("Icônes animées entre la Corbeille et les notifications.", "Animated icons between the Recycle Bin and the notifications."),
-                    c.dock_perf,
-                    Act::Set(Box::new(|c| c.dock_perf = !c.dock_perf)),
-                );
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Dans l'îlot", "In the island"),
-                    tr("À côté de l'heure. Moins il y a de mesures, plus l'îlot reste petit.", "Next to the clock. The fewer readings, the smaller the island."),
-                    c.ilot_perf,
-                    Act::Set(Box::new(|c| c.ilot_perf = !c.ilot_perf)),
-                );
-                self.button_row(p, x, &mut y, &[(tr("+ Widget Performances sur le bureau", "+ Performance widget on the desktop"), Act::Widget(3))]);
-                y += 6.0 * self.scale;
-                self.label(x, y, tr("Quoi afficher", "What to show"), 16.0, p.text);
-                y += 30.0 * self.scale;
-                let s = self.scale;
-                let (gap, bh) = (6.0 * s, 38.0 * s);
-                let bw = (w - gap * 3.0) / 4.0;
-                for (i, m) in crate::perf::MESURES.into_iter().enumerate() {
-                    let r = (x + (i % 4) as f32 * (bw + gap), y + (i / 4) as f32 * (bh + gap), bw, bh);
-                    let on = c.perf_mesures.contains(&m);
-                    if on {
-                        self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 8.0 * s, p.accent, 0.95);
-                    } else {
-                        let hot = self.hot(r);
-                        self.card(p, r, hot);
-                    }
-                    let tw = self.text.measure(m.nom(), 12.5 * s);
-                    self.label(r.0 + (bw - tw) / 2.0, r.1 + 10.5 * s, m.nom(), 12.5, if on { [255, 255, 255] } else { p.text });
-                    self.hits.push(Hit { r, act: Act::Set(Box::new(move |c| crate::perf::basculer(&mut c.perf_mesures, m))) });
-                }
-                y += 2.0 * (bh + gap) + 8.0 * s;
-                let mesures = crate::sysinfo::perf();
-                let absentes: Vec<&str> = crate::perf::MESURES.iter().filter(|m| mesures.pret && !m.existe(&mesures)).map(|m| m.nom()).collect();
-                if !absentes.is_empty() {
-                    self.label(x, y, &format!("{} {}", tr("Non disponible sur ce PC :", "Not available on this PC:"), absentes.join(", ")), 12.5, p.text);
-                    y += 22.0 * s;
-                }
-                // D'où vient la température du processeur, ou comment l'obtenir.
-                if let Some((_, source)) = crate::capteurs::cpu() {
-                    self.label(x, y, &format!("{} {source}.", tr("Température du CPU lue par", "CPU temperature read by")), 12.0, p.sub);
-                } else if mesures.cpu_temp.is_some() {
-                    self.label(x, y, tr("La température du CPU vient du capteur de la carte mère : elle peut différer un peu de celle de la puce.", "The CPU temperature comes from the motherboard sensor: it may differ slightly from the chip's own."), 12.0, p.sub);
-                } else if mesures.pret {
-                    for l in [
-                        tr("Température du CPU : ta carte mère ne la donne pas à Windows. Ferrisdesk peut la lire", "CPU temperature: your motherboard does not give it to Windows. Ferrisdesk can read it"),
-                        tr("si LibreHardwareMonitor est ouvert, avec Options → Remote Web Server → Run coché.", "while LibreHardwareMonitor is open, with Options → Remote Web Server → Run ticked."),
-                        tr("Core Temp, HWiNFO (mémoire partagée) et MSI Afterburner marchent aussi.", "Core Temp, HWiNFO (shared memory) and MSI Afterburner work too."),
-                    ] {
-                        self.label(x, y, l, 12.0, p.sub);
-                        y += 18.0 * s;
-                    }
-                    y += 8.0 * s;
-                    self.button(p, x, &mut y, tr("Télécharger LibreHardwareMonitor", "Download LibreHardwareMonitor"), Act::PageCapteurs);
-                }
-                y += 24.0 * s;
-            }
-            6 => {
-                self.title(p, x, &mut y, tr("Apparence", "Appearance"));
-                let th = match c.theme {
-                    Theme::Systeme => 0,
-                    Theme::Sombre => 1,
-                    Theme::Clair => 2,
-                };
-                self.segmented(p, x, &mut y, w, tr("Thème des réglages", "Settings theme"), &[tr("Système", "System"), tr("Sombre", "Dark"), tr("Clair", "Light")], th, |i| {
-                    Box::new(move |c: &mut Config| c.theme = [Theme::Systeme, Theme::Sombre, Theme::Clair][i])
-                });
-                let res = match c.couleur_reserve {
-                    CouleurReserve::Sombre => 0,
-                    CouleurReserve::Graphite => 1,
-                    CouleurReserve::BleuNuit => 2,
-                    CouleurReserve::Accent => 3,
-                };
-                self.segmented(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Couleur de la réserve", "Stash color"),
-                    &[tr("Sombre", "Dark"), "Graphite", tr("Bleu nuit", "Midnight"), tr("Accent Windows", "Windows accent")],
-                    res,
-                    |i| Box::new(move |c: &mut Config| c.couleur_reserve = [CouleurReserve::Sombre, CouleurReserve::Graphite, CouleurReserve::BleuNuit, CouleurReserve::Accent][i]),
-                );
-                let dos = if c.dos_rabat == DosRabat::FondEcran { 0 } else { 1 };
-                self.segmented(p, x, &mut y, w, tr("Dos du rabat", "Back of the flap"), &[tr("Fond d'écran en direct", "Live wallpaper"), tr("Papier", "Paper")], dos, |i| {
-                    Box::new(move |c: &mut Config| c.dos_rabat = [DosRabat::FondEcran, DosRabat::Papier][i])
-                });
-            }
-            _ => {
-                self.title(p, x, &mut y, tr("À propos", "About"));
-                let lines = [
-                    format!("Ferrisdesk {}", env!("CARGO_PKG_VERSION")),
-                    tr("Ton bureau Windows, en Rust : rabat, enclos, îlot, dock et widgets.", "Your Windows desktop, in Rust: flap, pens, island, dock and widgets.").to_string(),
-                    tr("Compatible avec la plupart des fonds d'écran animés. Rien ne quitte ton PC, sauf ce que tu actives.", "Works with most animated wallpapers. Nothing leaves your PC except what you turn on.").to_string(),
-                ];
-                for (i, l) in lines.iter().enumerate() {
-                    let (px, col) = if i == 0 { (16.0, p.text) } else { (13.0, p.sub) };
-                    self.label(x, y, l, px, col);
-                    y += 26.0 * s;
-                }
-                y += 12.0 * s;
-                self.toggle(
-                    p,
-                    x,
-                    &mut y,
-                    w,
-                    tr("Chercher les mises à jour", "Check for updates"),
-                    tr("Au démarrage puis toutes les 6 h, sur GitHub. Rien n'est installé sans ton clic.", "At startup, then every 6 h, on GitHub. Nothing is installed without your click."),
-                    c.maj_auto,
-                    Act::Set(Box::new(|c| c.maj_auto = !c.maj_auto)),
-                );
-                use crate::update::Etat;
-                let etat = crate::update::etat();
-                let (msg, col) = match &etat {
-                    Etat::Inconnu => (String::new(), p.sub),
-                    Etat::Verification => (tr("Recherche en cours…", "Checking…").to_string(), p.sub),
-                    Etat::AJour => (tr("Tu as la dernière version.", "You have the latest version.").to_string(), p.sub),
-                    Etat::Disponible(r) => (format!("{} {} {}", tr("La version", "Version"), r.version, tr("est disponible.", "is available.")), p.accent),
-                    Etat::Telechargement => (tr("Téléchargement et installation…", "Downloading and installing…").to_string(), p.sub),
-                    Etat::Installee(_) => (tr("Installée : redémarrage…", "Installed: restarting…").to_string(), p.accent),
-                    Etat::Erreur(m) => (m.clone(), p.sub),
-                };
-                if !msg.is_empty() {
-                    self.label(x, y, &msg, 13.0, col);
-                    y += 30.0 * s;
-                }
-                match &etat {
-                    Etat::Disponible(r) => {
-                        let t = if r.installable() { format!("{} {}", tr("Installer la version", "Install version"), r.version) } else { tr("Ouvrir la page de téléchargement", "Open the download page").to_string() };
-                        self.button(p, x, &mut y, &t, Act::MajInstaller);
-                        self.button(p, x, &mut y, tr("Voir les nouveautés", "See what's new"), Act::MajPage);
-                    }
-                    Etat::Verification | Etat::Telechargement | Etat::Installee(_) => {}
-                    _ => self.button(p, x, &mut y, tr("Chercher maintenant", "Check now"), Act::MajVerifier),
-                }
-                self.button(p, x, &mut y, tr("Remettre les réglages par défaut", "Reset all settings"), Act::Reset);
-            }
+            onglet::GENERAL => self.onglet_general(p, x, &mut y, w, &c),
+            onglet::RABAT => self.onglet_rabat(p, x, &mut y, w, &c),
+            onglet::ENCLOS => self.onglet_enclos(p, x, &mut y, w, &c),
+            onglet::WIDGETS => self.onglet_widgets(p, x, &mut y, w, &c),
+            onglet::ILOT => self.onglet_ilot(p, x, &mut y, w, &c),
+            onglet::DOCK => self.onglet_dock(p, x, &mut y, w, &c),
+            onglet::PERF => self.onglet_perf(p, x, &mut y, w, &c),
+            onglet::RACCOURCIS => self.onglet_raccourcis(p, x, &mut y, w, &c),
+            _ => self.onglet_a_propos(p, x, &mut y, w, &c),
         }
         self.content_h = y - y_start + 24.0 * s;
         // Petite barre de défilement quand le contenu dépasse.
@@ -1202,13 +505,599 @@ impl Ui {
         }
     }
 
+    fn onglet_general(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        const LANGUES: [Langue; 3] = [Langue::Auto, Langue::Fr, Langue::En];
+        const THEMES: [Theme; 3] = [Theme::Systeme, Theme::Sombre, Theme::Clair];
+        self.choix(p, x, y, w, tr("Langue", "Language"), &[tr("Celle de Windows", "Same as Windows"), "Français", "English"], &LANGUES, c.langue, |c, v| c.langue = v);
+        self.choix(p, x, y, w, tr("Thème de cette fenêtre", "Theme of this window"), &[tr("Celui de Windows", "Same as Windows"), tr("Sombre", "Dark"), tr("Clair", "Light")], &THEMES, c.theme, |c, v| c.theme = v);
+        self.section(p, x, y, "Windows");
+        let auto = stash::autostart_enabled();
+        self.toggle(p, x, y, w, tr("Démarrer avec Windows", "Start with Windows"), tr("Ferrisdesk se lance à l'ouverture de session.", "Ferrisdesk starts when you sign in."), auto, Act::Autostart(!auto));
+        self.option(
+            p, x, y, w,
+            tr("Menu clic droit du bureau", "Desktop right-click menu"),
+            tr("Ajoute « Réglages de Ferrisdesk ». Sous Windows 11, il est dans « Afficher plus d'options ».", "Adds “Ferrisdesk settings”. On Windows 11, it is under “Show more options”."),
+            c.menu_bureau,
+            |c| c.menu_bureau = !c.menu_bureau,
+        );
+        self.option(
+            p, x, y, w,
+            tr("Impr écran ouvre la capture", "Print Screen opens screen capture"),
+            tr("Choisis une zone de l'écran, comme avec Win + Maj + S.", "Pick an area of the screen, as with Win + Shift + S."),
+            c.impr_ecran,
+            |c| c.impr_ecran = !c.impr_ecran,
+        );
+        self.section(p, x, y, tr("Réinitialiser", "Reset"));
+        self.note(p, x, y, w, tr("Tes enclos, tes widgets, tes fichiers et tes applis gardées ne changent pas.", "Your pens, widgets, files and kept apps do not change."));
+        self.button(p, x, y, tr("Remettre les réglages par défaut…", "Reset all settings…"), Act::Reset);
+    }
+
+    fn onglet_rabat(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        const COINS: [Coin; 4] = [Coin::HautGauche, Coin::HautDroite, Coin::BasGauche, Coin::BasDroite];
+        const FONDS: [CouleurReserve; 4] = [CouleurReserve::Sombre, CouleurReserve::Graphite, CouleurReserve::BleuNuit, CouleurReserve::Accent];
+        self.toggle_rabat(p, x, y, w, c);
+        if !c.rabat {
+            return self.note(p, x, y, w, tr("Active-le pour voir ses réglages.", "Turn it on to see its settings."));
+        }
+        self.section(p, x, y, tr("Apparence", "Appearance"));
+        self.choix(p, x, y, w, tr("Couleur de la réserve", "Stash color"), &[tr("Noir", "Black"), "Graphite", tr("Bleu nuit", "Midnight"), tr("Accent Windows", "Windows accent")], &FONDS, c.couleur_reserve, |c, v| c.couleur_reserve = v);
+        self.choix(p, x, y, w, tr("Dos du rabat", "Back of the flap"), &[tr("Fond d'écran en direct", "Live wallpaper"), tr("Papier", "Paper")], &[DosRabat::FondEcran, DosRabat::Papier], c.dos_rabat, |c, v| c.dos_rabat = v);
+        self.slider(p, x, y, w, tr("Taille ouvert", "Size when open"), c.taille_ouvert, config::OUVERT_MIN, config::OUVERT_MAX, "px", |c, v| c.taille_ouvert = v);
+        self.slider(p, x, y, w, tr("Taille replié", "Size when folded"), c.taille_ferme, config::FERME_MIN, config::FERME_MAX, "px", |c, v| c.taille_ferme = v);
+        self.section(p, x, y, tr("Emplacement", "Placement"));
+        self.choix(p, x, y, w, tr("Coin de l'écran", "Screen corner"), &[tr("Haut gauche", "Top left"), tr("Haut droite", "Top right"), tr("Bas gauche", "Bottom left"), tr("Bas droite", "Bottom right")], &COINS, c.coin, |c, v| c.coin = v);
+        self.option(
+            p, x, y, w,
+            tr("Toujours au-dessus des fenêtres", "Always on top of windows"),
+            tr("Sinon, le rabat reste sur le bureau, sous les fenêtres.", "Otherwise the flap stays on the desktop, under the windows."),
+            c.au_dessus,
+            |c| c.au_dessus = !c.au_dessus,
+        );
+        self.button(p, x, y, tr("Ouvrir le dossier de la réserve", "Open the stash folder"), Act::OpenStash);
+    }
+
+    fn onglet_enclos(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        self.button_row(
+            p, x, y,
+            vec![
+                (tr("+ Nouvel enclos", "+ New pen"), Act::Enclos(enclos::CMD_NEW)),
+                (tr("+ Enclos d'un dossier…", "+ Folder pen…"), Act::Enclos(enclos::CMD_NEW_FOLDER)),
+                (tr("Ranger le bureau", "Tidy the desktop"), Act::Enclos(enclos::CMD_TIDY)),
+            ],
+        );
+        self.section(p, x, y, tr("Apparence", "Appearance"));
+        let note = tr("Pour tous les enclos. Pour un seul : clic droit dessus → Couleur.", "For all pens. For one only: right-click it → Color.");
+        self.couleurs(p, x, y, w, enclos::couleur_commune(), note, |i, _| Act::Enclos(enclos::CMD_COULEUR + i));
+        self.effet(p, x, y, w, c.enclos_effet, |c, v| c.enclos_effet = v);
+        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.enclos_opacite, 0, 90, "%", |c, v| c.enclos_opacite = v);
+        const TAILLES: [TailleIcones; 3] = [TailleIcones::Petite, TailleIcones::Moyenne, TailleIcones::Grande];
+        self.choix(p, x, y, w, tr("Taille des icônes", "Icon size"), &[tr("Petite", "Small"), tr("Moyenne", "Medium"), tr("Grande", "Large")], &TAILLES, c.enclos_icones, |c, v| c.enclos_icones = v);
+        self.option(
+            p, x, y, w,
+            tr("Masquer la barre de titre", "Hide the title bar"),
+            tr("Pour tous, sauf ceux réglés à part (clic droit sur l'enclos → Barre de titre).", "For all pens, except those set on their own (right-click a pen → Title bar)."),
+            c.enclos_titre_masque,
+            |c| c.enclos_titre_masque = !c.enclos_titre_masque,
+        );
+        if c.enclos_titre_masque {
+            self.option(
+                p, x, y, w,
+                tr("La montrer au passage de la souris", "Show it when the mouse passes over"),
+                tr("Sinon elle reste cachée : déplace l'enclos par son bord haut.", "Otherwise it stays hidden: drag the pen by its top edge."),
+                c.enclos_titre_survol,
+                |c| c.enclos_titre_survol = !c.enclos_titre_survol,
+            );
+        }
+        self.section(p, x, y, tr("Comportement", "Behavior"));
+        self.option(
+            p, x, y, w,
+            tr("Verrouiller les enclos et les widgets", "Lock pens and widgets"),
+            tr("On ne peut plus les déplacer ni changer leur taille.", "They can no longer be moved or resized."),
+            c.enclos_verrou,
+            |c| c.enclos_verrou = !c.enclos_verrou,
+        );
+        self.option(
+            p, x, y, w,
+            tr("Déplier au survol", "Unroll on hover"),
+            tr("Pour les enclos repliés (double-clic sur leur titre).", "For rolled-up pens (double-click their title)."),
+            c.enclos_survol,
+            |c| c.enclos_survol = !c.enclos_survol,
+        );
+        self.option(
+            p, x, y, w,
+            tr("Ranger les nouveaux fichiers du bureau", "Sort new desktop files"),
+            tr("Selon la règle de tri de chaque enclos (clic droit → Règle de tri).", "Using each pen's rule (right-click → Sorting rule)."),
+            c.enclos_tri_auto,
+            |c| c.enclos_tri_auto = !c.enclos_tri_auto,
+        );
+        self.section(p, x, y, tr("Souris sur le bureau vide", "Mouse on the empty desktop"));
+        self.option(
+            p, x, y, w,
+            tr("Dessiner un rectangle", "Draw a rectangle"),
+            tr("Propose d'y créer un enclos ou un widget.", "Offers to create a pen or a widget there."),
+            c.enclos_dessiner,
+            |c| c.enclos_dessiner = !c.enclos_dessiner,
+        );
+        self.option(
+            p, x, y, w,
+            tr("Double-clic pour cacher les enclos", "Double-click to hide the pens"),
+            tr("Un autre double-clic les ramène.", "Double-click again to bring them back."),
+            c.enclos_double_clic,
+            |c| c.enclos_double_clic = !c.enclos_double_clic,
+        );
+        if c.enclos_double_clic {
+            self.option(
+                p, x, y, w,
+                tr("Cacher aussi les icônes du bureau", "Also hide the desktop icons"),
+                tr("Le bureau devient complètement vide.", "The desktop becomes completely empty."),
+                c.enclos_cacher_icones,
+                |c| c.enclos_cacher_icones = !c.enclos_cacher_icones,
+            );
+        }
+    }
+
+    fn onglet_widgets(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        self.button_row(
+            p, x, y,
+            vec![
+                (tr("+ Horloge", "+ Clock"), Act::Widget(0)),
+                (tr("+ Calendrier", "+ Calendar"), Act::Widget(1)),
+                (tr("+ Mémo", "+ Memo"), Act::Widget(2)),
+                (tr("+ Performances", "+ Performance"), Act::Widget(3)),
+            ],
+        );
+        self.note(p, x, y, w, tr("Tire un widget pour le déplacer, ses bords pour changer sa taille. Clic droit : ses options.", "Drag a widget to move it, its edges to resize it. Right-click it for its options."));
+        self.section(p, x, y, tr("Apparence", "Appearance"));
+        let note = tr("Pour tous les widgets. Pour un seul : clic droit dessus → Couleur.", "For all widgets. For one only: right-click it → Color.");
+        self.couleurs(p, x, y, w, crate::widgets::couleur_commune(), note, |i, _| Act::Widget(crate::widgets::CMD_COULEUR + i));
+        self.effet(p, x, y, w, c.widget_effet, |c, v| c.widget_effet = v);
+        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.widget_opacite, 0, 90, "%", |c, v| c.widget_opacite = v);
+        self.section(p, x, y, tr("Horloge", "Clock"));
+        self.option(p, x, y, w, tr("Secondes", "Seconds"), tr("Double-clic sur l'horloge : à aiguilles ou en chiffres.", "Double-click the clock to switch between analog and digital."), c.widget_secondes, |c| c.widget_secondes = !c.widget_secondes);
+        self.section(p, x, y, tr("Agenda du calendrier", "Calendar events"));
+        let s = self.scale;
+        let src = if c.agenda_source.is_empty() { tr("Aucun agenda.", "No calendar.").to_string() } else { c.agenda_source.clone() };
+        let court: String = if src.chars().count() > 70 { format!("{}…", src.chars().take(70).collect::<String>()) } else { src };
+        self.label(x, *y, &court, 12.5, p.text);
+        *y += 22.0 * s;
+        let etat = crate::agenda::status().lock().map(|s| s.clone()).unwrap_or_default();
+        if !etat.is_empty() {
+            self.note(p, x, y, w, &etat);
+        }
+        self.note(
+            p, x, y, w,
+            tr(
+                "Pour l'ajouter : copie son lien .ics (Google Agenda : « adresse secrète au format iCal »), puis clic droit sur le widget Calendrier. Le lien reste sur ton PC ; Ferrisdesk le relit toutes les 30 minutes.",
+                "To add one: copy its .ics link (Google Calendar: “secret address in iCal format”), then right-click the Calendar widget. The link stays on your PC; Ferrisdesk reads it every 30 minutes.",
+            ),
+        );
+    }
+
+    fn onglet_ilot(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        const FORMES: [IlotStyle; 3] = [IlotStyle::Pilule, IlotStyle::Encoche, IlotStyle::Barre];
+        const POSITIONS: [IlotPosition; 3] = [IlotPosition::Gauche, IlotPosition::Centre, IlotPosition::Droite];
+        self.option(
+            p, x, y, w,
+            tr("Afficher l'îlot", "Show the island"),
+            tr("En haut de l'écran. Un clic l'ouvre.", "At the top of the screen. Click it to open it."),
+            c.ilot,
+            |c| c.ilot = !c.ilot,
+        );
+        if !c.ilot {
+            return self.note(p, x, y, w, tr("Active-le pour voir ses réglages.", "Turn it on to see its settings."));
+        }
+        self.option(p, x, y, w, tr("Sur chaque écran", "On every screen"), tr("Sinon, seulement sur l'écran principal.", "Otherwise, only on the main screen."), c.ilot_tous_ecrans, |c| c.ilot_tous_ecrans = !c.ilot_tous_ecrans);
+
+        self.section(p, x, y, tr("Apparence", "Appearance"));
+        self.couleurs(p, x, y, w, Some(c.ilot_couleur), "", |_, v| Act::Set(Box::new(move |c| c.ilot_couleur = v)));
+        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.ilot_opacite, 30, 100, "%", |c, v| c.ilot_opacite = v);
+        self.slider(p, x, y, w, tr("Taille", "Size"), c.ilot_taille, 70, 160, "%", |c, v| c.ilot_taille = v);
+        self.choix(p, x, y, w, tr("Forme", "Shape"), &[tr("Pilule", "Pill"), tr("Encoche", "Notch"), tr("Barre", "Bar")], &FORMES, c.ilot_style, |c, v| c.ilot_style = v);
+        self.choix(p, x, y, w, tr("Position", "Position"), &[tr("Gauche", "Left"), tr("Centre", "Center"), tr("Droite", "Right")], &POSITIONS, c.ilot_position, |c, v| c.ilot_position = v);
+
+        self.section(p, x, y, tr("À côté de l'heure", "Next to the time"));
+        self.option(p, x, y, w, tr("Secondes", "Seconds"), tr("10:42:07 au lieu de 10:42.", "10:42:07 instead of 10:42."), c.ilot_secondes, |c| c.ilot_secondes = !c.ilot_secondes);
+        self.option(p, x, y, w, tr("Date", "Date"), tr("Le jour et le mois.", "The day and month."), c.ilot_date, |c| c.ilot_date = !c.ilot_date);
+        self.option(
+            p, x, y, w,
+            tr("Météo", "Weather"),
+            tr("La position de ta ville est envoyée à open-meteo.com.", "Your city's location is sent to open-meteo.com."),
+            c.ilot_meteo,
+            |c| c.ilot_meteo = !c.ilot_meteo,
+        );
+        if c.ilot_meteo {
+            self.champ_ville(p, x, y, w, &c.meteo_ville);
+        }
+        self.option(p, x, y, w, tr("Cloche des notifications", "Notification bell"), tr("Et leur liste dans l'îlot ouvert.", "And their list in the open island."), c.ilot_notifs, |c| c.ilot_notifs = !c.ilot_notifs);
+        self.option(p, x, y, w, tr("Morceau en cours", "Now playing"), tr("Titre et pochette. L'onglet Lecture est là dans tous les cas.", "Title and cover. The Player tab is there either way."), c.ilot_media, |c| c.ilot_media = !c.ilot_media);
+        self.option(
+            p, x, y, w,
+            tr("Mises à jour des applis", "App updates"),
+            tr("Leur nombre. Ferrisdesk cherche alors toutes les 3 heures.", "How many there are. Ferrisdesk then checks every 3 hours."),
+            c.ilot_maj,
+            |c| c.ilot_maj = !c.ilot_maj,
+        );
+        self.option(p, x, y, w, tr("Batterie", "Battery"), tr("Sur les portables seulement.", "Laptops only."), c.ilot_batterie, |c| c.ilot_batterie = !c.ilot_batterie);
+        self.button(p, x, y, tr("Performances du PC…", "PC performance…"), Act::Tab(onglet::PERF));
+
+        self.section(p, x, y, tr("Volume et notifications", "Volume and notifications"));
+        self.option(
+            p, x, y, w,
+            tr("Volume dans l'îlot", "Volume in the island"),
+            tr("Remplace la barre de volume de Windows, en bas de l'écran.", "Replaces the Windows volume bar at the bottom of the screen."),
+            c.remplace_volume,
+            |c| c.remplace_volume = !c.remplace_volume,
+        );
+        self.option(
+            p, x, y, w,
+            tr("Molette = volume", "Wheel = volume"),
+            tr("Sur l'îlot : molette pour le volume, clic molette pour couper le son.", "On the island: scroll for volume, middle-click to mute."),
+            c.ilot_molette,
+            |c| c.ilot_molette = !c.ilot_molette,
+        );
+        self.option(
+            p, x, y, w,
+            tr("Annoncer les nouvelles notifications", "Announce new notifications"),
+            tr("Elles s'affichent 6 secondes sous l'îlot. Un clic les ouvre.", "They show for 6 seconds under the island. Click to open them."),
+            c.ilot_notif_annonce,
+            |c| c.ilot_notif_annonce = !c.ilot_notif_annonce,
+        );
+        self.option(
+            p, x, y, w,
+            tr("Masquer les bulles de Windows", "Hide the Windows pop-ups"),
+            tr("L'îlot annonce les notifications à leur place, sans leurs boutons (répondre, reporter…).", "The island announces notifications instead, without their buttons (reply, snooze…)."),
+            c.remplace_bulles,
+            // L'îlot doit alors pouvoir les montrer.
+            |c| {
+                c.remplace_bulles = !c.remplace_bulles;
+                if c.remplace_bulles {
+                    (c.ilot_notifs, c.ilot_notif_annonce) = (true, true);
+                }
+            },
+        );
+
+        self.section(p, x, y, tr("Étagère et presse-papiers", "Shelf and clipboard"));
+        self.option(p, x, y, w, tr("Étagère", "Shelf"), tr("Dépose des fichiers sur l'îlot pour les garder sous la main.", "Drop files on the island to keep them at hand."), c.ilot_etagere, |c| c.ilot_etagere = !c.ilot_etagere);
+        self.option(
+            p, x, y, w,
+            tr("Historique du presse-papiers", "Clipboard history"),
+            tr("Les 12 derniers textes copiés, mots de passe compris. Jamais écrits sur le disque.", "The last 12 copied texts, passwords included. Never written to disk."),
+            c.ilot_presse,
+            |c| c.ilot_presse = !c.ilot_presse,
+        );
+        self.option(p, x, y, w, tr("Signaler les copies", "Show when something is copied"), tr("« Copié » s'affiche un instant dans l'îlot.", "“Copied” shows briefly in the island."), c.ilot_bulle_copie, |c| c.ilot_bulle_copie = !c.ilot_bulle_copie);
+
+        self.section(p, x, y, tr("Minuteur", "Timer"));
+        self.option(p, x, y, w, tr("Son à la fin", "Sound at the end"), tr("Du minuteur et de chaque phase du Pomodoro.", "Of the timer and of each Pomodoro phase."), c.ilot_son, |c| c.ilot_son = !c.ilot_son);
+        self.slider(p, x, y, w, tr("Pomodoro : concentration", "Pomodoro: focus"), c.pomodoro_travail, 5, 90, "min", |c, v| c.pomodoro_travail = v);
+        self.slider(p, x, y, w, tr("Pomodoro : pause", "Pomodoro: break"), c.pomodoro_pause, 1, 30, "min", |c, v| c.pomodoro_pause = v);
+
+        self.section(p, x, y, tr("Quand le cacher", "When to hide it"));
+        self.masquer(p, x, y, w, c.ilot_auto, c.ilot_auto_max, tr("L'îlot revient quand la souris touche le haut de l'écran.", "The island comes back when the mouse touches the top of the screen."), |c| c.ilot_auto = !c.ilot_auto, |c| c.ilot_auto_max = !c.ilot_auto_max);
+        self.option(p, x, y, w, tr("Réduire en fine ligne", "Shrink to a thin line"), tr("L'îlot revient quand la souris s'en approche.", "The island comes back when the mouse gets close."), c.ilot_ligne, |c| c.ilot_ligne = !c.ilot_ligne);
+        self.option(p, x, y, w, tr("Cacher en plein écran", "Hide in full screen"), tr("Pendant les jeux, les vidéos et les présentations.", "During games, videos and presentations."), c.ilot_plein_ecran, |c| c.ilot_plein_ecran = !c.ilot_plein_ecran);
+        self.note(p, x, y, w, tr("Il se cache aussi quand l'une de ces applis est devant. Pour en ajouter une : clic droit sur l'îlot pendant que tu l'utilises.", "It also hides while one of these apps is in front. To add one: right-click the island while you are using it."));
+        if c.ilot_discret.is_empty() {
+            self.label(x, *y, tr("Aucune appli.", "No app."), 12.5, p.text);
+            *y += 26.0 * self.scale;
+        }
+        for app in &c.ilot_discret {
+            let a = app.clone();
+            self.button(p, x, y, &format!("{app}   ×"), Act::Set(Box::new(move |c| c.ilot_discret.retain(|x| *x != a))));
+        }
+    }
+
+    fn onglet_dock(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        self.option(
+            p, x, y, w,
+            tr("Afficher le dock", "Show the dock"),
+            tr("En bas de l'écran : les applis que tu gardes et celles qui sont ouvertes.", "At the bottom of the screen: the apps you keep and the open ones."),
+            c.dock,
+            |c| c.dock = !c.dock,
+        );
+        if !c.dock {
+            return self.note(p, x, y, w, tr("Active-le pour voir ses réglages.", "Turn it on to see its settings."));
+        }
+        self.option(
+            p, x, y, w,
+            tr("Remplacer la barre des tâches", "Replace the taskbar"),
+            tr("Celle de Windows est cachée tant que Ferrisdesk tourne.", "The Windows one is hidden while Ferrisdesk runs."),
+            c.dock_barre,
+            |c| c.dock_barre = !c.dock_barre,
+        );
+        self.option(p, x, y, w, tr("Sur chaque écran", "On every screen"), tr("Sinon, seulement sur l'écran principal.", "Otherwise, only on the main screen."), c.dock_tous_ecrans, |c| c.dock_tous_ecrans = !c.dock_tous_ecrans);
+        if c.dock_tous_ecrans {
+            self.option(p, x, y, w, tr("Fenêtres de son écran seulement", "Its own screen's windows only"), tr("Chaque dock montre ce qui est ouvert sur son écran.", "Each dock shows what is open on its screen."), c.dock_fenetres_ecran, |c| c.dock_fenetres_ecran = !c.dock_fenetres_ecran);
+            self.option(p, x, y, w, tr("Applis gardées propres à chaque écran", "Kept apps separate for each screen"), tr("Garder ou retirer une appli ne change que ce dock.", "Keeping or removing an app only changes that dock."), c.dock_par_ecran, |c| c.dock_par_ecran = !c.dock_par_ecran);
+        }
+
+        self.section(p, x, y, tr("Apparence", "Appearance"));
+        self.couleurs(p, x, y, w, Some(c.dock_couleur), "", |_, v| Act::Set(Box::new(move |c| c.dock_couleur = v)));
+        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.dock_opacite, 30, 100, "%", |c, v| c.dock_opacite = v);
+        self.slider(p, x, y, w, tr("Taille des icônes", "Icon size"), c.dock_taille, 28, 96, "px", |c, v| c.dock_taille = v);
+        self.option(p, x, y, w, tr("Effet loupe", "Magnification"), tr("Les icônes grossissent sous la souris.", "Icons grow under the mouse."), c.dock_loupe, |c| c.dock_loupe = !c.dock_loupe);
+
+        self.section(p, x, y, tr("Ce qu'il montre", "What it shows"));
+        self.option(p, x, y, w, tr("Aperçus au survol", "Previews on hover"), tr("Les fenêtres de l'appli, en miniature.", "The app's windows, as thumbnails."), c.dock_apercus, |c| c.dock_apercus = !c.dock_apercus);
+        self.option(p, x, y, w, tr("Pastilles", "Badges"), tr("Messages non lus, fenêtre qui réclame ton attention, Corbeille.", "Unread messages, windows asking for attention, Recycle Bin."), c.dock_pastilles, |c| c.dock_pastilles = !c.dock_pastilles);
+        self.option(p, x, y, w, tr("Fenêtres réduites à part", "Separate minimized windows"), tr("Chacune a aussi sa vignette, à droite.", "Each one also gets its own tile, on the right."), c.dock_reduites, |c| c.dock_reduites = !c.dock_reduites);
+        self.option(
+            p, x, y, w,
+            tr("Zone de notification", "Notification area"),
+            tr("Icônes des applis, réseau et volume. Sinon, elle est dans un onglet de l'îlot.", "App icons, network and volume. Otherwise, it is in an island tab."),
+            c.dock_zone,
+            |c| c.dock_zone = !c.dock_zone,
+        );
+        self.option(p, x, y, w, tr("Heure", "Clock"), tr("Si le dock remplace la barre des tâches. Sinon, elle est dans l'îlot.", "If the dock replaces the taskbar. Otherwise, it is in the island."), c.dock_heure, |c| c.dock_heure = !c.dock_heure);
+        self.button(p, x, y, tr("Performances du PC…", "PC performance…"), Act::Tab(onglet::PERF));
+
+        self.section(p, x, y, tr("Quand le cacher", "When to hide it"));
+        self.masquer(p, x, y, w, c.dock_auto, c.dock_auto_max, tr("Le dock revient quand la souris touche le bas de l'écran.", "The dock comes back when the mouse touches the bottom of the screen."), |c| c.dock_auto = !c.dock_auto, |c| c.dock_auto_max = !c.dock_auto_max);
+        self.note(p, x, y, w, tr("Pour garder une appli : clic droit sur son icône → Garder dans le dock, ou dépose son raccourci sur le dock.", "To keep an app: right-click its icon → Keep in dock, or drop its shortcut on the dock."));
+    }
+
+    fn onglet_perf(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        crate::sysinfo::start_perf();
+        let s = self.scale;
+        self.section(p, x, y, tr("Où les afficher", "Where to show it"));
+        self.option(p, x, y, w, tr("Dans le dock", "In the dock"), tr("Des icônes animées, avant la zone de notification.", "Animated icons, before the notification area."), c.dock_perf, |c| c.dock_perf = !c.dock_perf);
+        self.option(p, x, y, w, tr("Dans l'îlot", "In the island"), tr("À côté de l'heure. Un clic ouvre le Gestionnaire des tâches.", "Next to the time. Click it to open Task Manager."), c.ilot_perf, |c| c.ilot_perf = !c.ilot_perf);
+        self.button(p, x, y, tr("+ Widget Performances", "+ Performance widget"), Act::Widget(3));
+        self.section(p, x, y, tr("Quoi afficher", "What to show"));
+        let (gap, bh) = (6.0 * s, 38.0 * s);
+        let bw = (w - gap * 3.0) / 4.0;
+        for (i, m) in crate::perf::MESURES.into_iter().enumerate() {
+            let r = (x + (i % 4) as f32 * (bw + gap), *y + (i / 4) as f32 * (bh + gap), bw, bh);
+            let act = Act::Set(Box::new(move |c| crate::perf::basculer(&mut c.perf_mesures, m)));
+            self.case(p, r, m.nom(), 12.5, c.perf_mesures.contains(&m), act);
+        }
+        *y += 2.0 * (bh + gap) + 8.0 * s;
+        let mesures = crate::sysinfo::perf();
+        let absentes: Vec<&str> = crate::perf::MESURES.iter().filter(|m| mesures.pret && !m.existe(&mesures)).map(|m| m.nom()).collect();
+        if !absentes.is_empty() {
+            self.label(x, *y, &format!("{} {}", tr("Non disponible sur ce PC :", "Not available on this PC:"), absentes.join(", ")), 12.5, p.text);
+            *y += 24.0 * s;
+        }
+        // D'où vient la température du processeur, ou comment l'obtenir.
+        if let Some((_, source)) = crate::capteurs::cpu() {
+            self.note(p, x, y, w, &format!("{} {source}.", tr("Température du CPU lue par", "CPU temperature read by")));
+        } else if mesures.cpu_temp.is_some() {
+            self.note(p, x, y, w, tr("La température du CPU vient de la carte mère. Elle peut différer un peu de celle de la puce.", "The CPU temperature comes from the motherboard. It may differ slightly from the chip's own."));
+        } else if mesures.pret {
+            self.note(
+                p, x, y, w,
+                tr(
+                    "Ta carte mère ne donne pas la température du CPU à Windows. Ferrisdesk peut la lire si LibreHardwareMonitor est ouvert, avec Options → Remote Web Server → Run coché. Core Temp, HWiNFO (mémoire partagée) et MSI Afterburner marchent aussi.",
+                    "Your motherboard does not give the CPU temperature to Windows. Ferrisdesk can read it while LibreHardwareMonitor is open, with Options → Remote Web Server → Run ticked. Core Temp, HWiNFO (shared memory) and MSI Afterburner work too.",
+                ),
+            );
+            self.button(p, x, y, tr("Télécharger LibreHardwareMonitor", "Download LibreHardwareMonitor"), Act::PageCapteurs);
+        }
+    }
+
+    fn onglet_raccourcis(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        self.option(
+            p, x, y, w,
+            tr("Raccourcis clavier", "Keyboard shortcuts"),
+            tr("Ils marchent partout, même quand une autre appli est devant.", "They work everywhere, even when another app is in front."),
+            c.raccourcis_actifs,
+            |c| c.raccourcis_actifs = !c.raccourcis_actifs,
+        );
+        if !c.raccourcis_actifs {
+            return self.note(p, x, y, w, tr("Active-les pour les voir et les changer.", "Turn them on to see and change them."));
+        }
+        self.note(
+            p, x, y, w,
+            tr(
+                "Pour changer : clique sur une ligne, puis appuie sur les touches. Échap annule, Suppr enlève le raccourci. Si rien ne se passe, Windows ou une autre appli s'en sert déjà.",
+                "To change one: click a line, then press the keys. Escape cancels, Delete removes the shortcut. If nothing happens, Windows or another app already uses it.",
+            ),
+        );
+        self.section(p, x, y, tr("Bureau", "Desktop"));
+        let desc = tr("Les widgets aussi. Échap ou un clic à côté les remet. Tu peux tirer un fichier vers la fenêtre de derrière.", "Widgets too. Escape or a click beside them puts them back. You can drag a file to the window behind.");
+        self.raccourci(p, x, y, w, c, Action::EnclosDevant, desc);
+        self.raccourci(p, x, y, w, c, Action::EnclosCacher, tr("Comme un double-clic sur le bureau vide.", "Like a double-click on the empty desktop."));
+        self.raccourci(p, x, y, w, c, Action::Rabat, tr("Il passe devant les fenêtres jusqu'à ce que tu le refermes.", "It comes in front of the windows until you close it."));
+        self.section(p, x, y, tr("Îlot et dock", "Island and dock"));
+        let desc = if c.ilot { tr("Sur l'écran où est la souris. Le même raccourci le referme.", "On the screen where the mouse is. The same shortcut closes it.") } else { tr("L'îlot est désactivé (onglet Îlot).", "The island is off (Island tab).") };
+        self.raccourci(p, x, y, w, c, Action::Ilot, desc);
+        let desc = if c.ilot && c.ilot_notifs { tr("La liste, dans l'îlot.", "The list, in the island.") } else { tr("Désactivées : « Cloche des notifications », onglet Îlot.", "Off: “Notification bell”, Island tab.") };
+        self.raccourci(p, x, y, w, c, Action::Notifs, desc);
+        let desc = if c.ilot && c.ilot_presse { tr("Les derniers textes copiés, dans l'îlot.", "The last copied texts, in the island.") } else { tr("Désactivé : « Historique du presse-papiers », onglet Îlot.", "Off: “Clipboard history”, Island tab.") };
+        self.raccourci(p, x, y, w, c, Action::Presse, desc);
+        self.raccourci(p, x, y, w, c, Action::Dock, tr("La barre des tâches de Windows revient quand il est masqué.", "The Windows taskbar comes back while it is hidden."));
+        self.section(p, x, y, "Ferrisdesk");
+        self.raccourci(p, x, y, w, c, Action::Reglages, tr("Cette fenêtre.", "This window."));
+        if !c.raccourcis.is_empty() {
+            self.button(p, x, y, tr("Remettre les raccourcis d'origine", "Restore the original shortcuts"), Act::RaccourcisOrigine);
+        }
+    }
+
+    /// Une action et ses touches, à droite. Un clic, puis les touches : c'est changé.
+    #[allow(clippy::too_many_arguments)]
+    fn raccourci(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config, a: Action, desc: &str) {
+        let s = self.scale;
+        let touches = a.touches(c);
+        let saisie = self.capture.as_ref().filter(|k| k.0 == a).map(|k| (k.1.debut.clone(), k.1.refus));
+        let (texte, alerte) = match &saisie {
+            Some((debut, refus)) if debut.is_empty() => (tr("Appuie sur les touches…", "Press the keys…").to_string(), *refus),
+            Some((debut, refus)) => (format!("{debut}…"), *refus),
+            None => (
+                touches.map(raccourcis::texte).unwrap_or_else(|| tr("Aucun", "None").into()),
+                match touches {
+                    Some(_) if a.refuse() => Some(tr("Windows ou une autre appli l'utilise déjà : choisis-en un autre.", "Windows or another app already uses it: pick another one.")),
+                    Some(t) if raccourcis::est_altgr(t) => Some(tr("Ctrl + Alt, c'est aussi AltGr : tu ne pourras plus taper le caractère de cette touche.", "Ctrl + Alt is also AltGr: you can no longer type this key's special character.")),
+                    _ => None,
+                },
+            ),
+        };
+        let fs = 13.0 * s;
+        let bw = (self.text.measure(&texte, fs) + 28.0 * s).max(96.0 * s);
+        let lignes = self.lignes(alerte.unwrap_or(desc), 12.0 * s, w - bw - 48.0 * s);
+        let r = (x, *y, w, (42.0 + 16.0 * lignes.len() as f32) * s);
+        let hot = self.hot(r);
+        self.card(p, r, hot || saisie.is_some());
+        self.label(x + 16.0 * s, *y + 12.0 * s, a.nom(), 14.0, p.text);
+        let accent = if p.dark { [255, 150, 110] } else { [190, 50, 0] };
+        for (i, l) in lignes.iter().enumerate() {
+            self.label(x + 16.0 * s, *y + (32.0 + 16.0 * i as f32) * s, l, 12.0, if alerte.is_some() { accent } else { p.sub });
+        }
+        // La touche : un cadre, plein pendant qu'on attend.
+        let (bh, bx) = (30.0 * s, x + w - bw - 16.0 * s);
+        let by = *y + (r.3 - bh) / 2.0;
+        let col = if saisie.is_some() {
+            self.canvas.fill_round_rect(bx, by, bw, bh, 6.0 * s, p.accent, 0.95);
+            [255, 255, 255]
+        } else {
+            let (t, a) = p.track;
+            self.canvas.fill_round_rect(bx, by, bw, bh, 6.0 * s, t, a);
+            if touches.is_some() { p.text } else { p.sub }
+        };
+        let tw = self.text.measure(&texte, fs);
+        self.label(bx + (bw - tw) / 2.0, by + (bh - fs * 1.3) / 2.0, &texte, 13.0, col);
+        self.hits.push(Hit { r, act: Act::Raccourci(a) });
+        *y += r.3 + 10.0 * s;
+    }
+
+    /// Arrête d'attendre les touches ; les raccourcis reprennent.
+    fn fin_capture(&mut self) {
+        if self.capture.take().is_some() {
+            raccourcis::suspendre(false);
+        }
+    }
+
+    /// Une touche enfoncée (ou relâchée) pendant qu'on choisit un raccourci.
+    fn touche(&mut self, vk: u32, enfoncee: bool) {
+        let Some((a, _)) = self.capture else { return };
+        let mods = raccourcis::mods_enfoncees();
+        let debut = raccourcis::debut(mods);
+        if raccourcis::modificateur(vk) {
+            // (Un refus reste affiché quand on relâche les touches.)
+            let refus = self.capture.take().and_then(|c| c.1.refus).filter(|_| !enfoncee);
+            self.capture = Some((a, Saisie { debut, refus }));
+            return;
+        }
+        // Touche morte, saisie d'un autre alphabet : pas une vraie touche.
+        if !enfoncee || matches!(vk, 0xE5 | 0xE7 | 0xFF) {
+            return;
+        }
+        let t = Touches { mods, touche: vk };
+        const ECHAP: u32 = 0x1B;
+        const RETOUR: u32 = 0x08;
+        const SUPPR: u32 = 0x2E;
+        match (mods, vk) {
+            (0, ECHAP) => {}
+            (0, RETOUR | SUPPR) => raccourcis::choisir(a, None),
+            _ => {
+                if let Some(refus) = raccourcis::deconseillee(t) {
+                    self.capture = Some((a, Saisie { debut, refus: Some(refus) }));
+                    return;
+                }
+                raccourcis::choisir(a, Some(t));
+            }
+        }
+        self.fin_capture();
+    }
+
+    fn onglet_a_propos(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        let s = self.scale;
+        self.label(x, *y, concat!("Ferrisdesk ", env!("CARGO_PKG_VERSION")), 16.0, p.text);
+        *y += 28.0 * s;
+        self.note(p, x, y, w, tr("Range et personnalise le bureau de Windows. Écrit en Rust.", "Organizes and customizes the Windows desktop. Written in Rust."));
+        self.note(
+            p, x, y, w,
+            tr(
+                "Ferrisdesk va en ligne pour chercher ses mises à jour et, si tu t'en sers, pour la météo, ton agenda et les mises à jour de tes applis.",
+                "Ferrisdesk goes online to look for its own updates and, if you use them, for the weather, your calendar and your app updates.",
+            ),
+        );
+        self.section(p, x, y, tr("Mises à jour de Ferrisdesk", "Ferrisdesk updates"));
+        self.option(
+            p, x, y, w,
+            tr("Chercher automatiquement", "Check automatically"),
+            tr("Au démarrage puis toutes les 6 heures, sur GitHub. Rien ne s'installe sans ton clic.", "At startup, then every 6 hours, on GitHub. Nothing is installed without your click."),
+            c.maj_auto,
+            |c| c.maj_auto = !c.maj_auto,
+        );
+        use crate::update::Etat;
+        let etat = crate::update::etat();
+        let (msg, col) = match &etat {
+            Etat::Inconnu => (String::new(), p.sub),
+            Etat::Verification => (tr("Recherche en cours…", "Checking…").to_string(), p.sub),
+            Etat::AJour => (tr("Tu as la dernière version.", "You have the latest version.").to_string(), p.sub),
+            Etat::Disponible(r) => (format!("{} {} {}", tr("La version", "Version"), r.version, tr("est disponible.", "is available.")), p.accent),
+            Etat::Telechargement => (tr("Téléchargement et installation…", "Downloading and installing…").to_string(), p.sub),
+            Etat::Installee(_) => (tr("Installée : redémarrage…", "Installed: restarting…").to_string(), p.accent),
+            Etat::Erreur(m) => (m.clone(), p.sub),
+        };
+        if !msg.is_empty() {
+            self.label(x, *y, &msg, 13.0, col);
+            *y += 30.0 * s;
+        }
+        match &etat {
+            Etat::Disponible(r) => {
+                let t = if r.installable() { format!("{} {}", tr("Installer la version", "Install version"), r.version) } else { tr("Ouvrir la page de téléchargement", "Open the download page").to_string() };
+                self.button(p, x, y, &t, Act::MajInstaller);
+                self.button(p, x, y, tr("Voir les nouveautés", "See what's new"), Act::MajPage);
+            }
+            Etat::Verification | Etat::Telechargement | Etat::Installee(_) => {}
+            _ => self.button(p, x, y, tr("Chercher maintenant", "Check now"), Act::MajVerifier),
+        }
+    }
+
+    /// « Masquer automatiquement », pour l'îlot et pour le dock.
+    #[allow(clippy::too_many_arguments)]
+    fn masquer(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, auto: bool, max: bool, desc: &str, f_auto: fn(&mut Config), f_max: fn(&mut Config)) {
+        self.option(p, x, y, w, tr("Masquer automatiquement", "Hide automatically"), desc, auto, f_auto);
+        if auto {
+            let desc = tr("Sinon il est toujours masqué. Chaque écran est regardé à part.", "Otherwise it is always hidden. Each screen is checked on its own.");
+            self.option(p, x, y, w, tr("Seulement si une fenêtre est maximisée", "Only when a window is maximized"), desc, max, f_max);
+        }
+    }
+
+    fn effet(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, actuel: Effet, poser: fn(&mut Config, Effet)) {
+        const EFFETS: [Effet; 4] = [Effet::VerreDepoli, Effet::VerreTransparent, Effet::Flou, Effet::Teinte];
+        self.choix(p, x, y, w, tr("Effet", "Effect"), &[tr("Verre dépoli", "Frosted glass"), tr("Verre clair", "Clear glass"), "Mica", tr("Plein", "Solid")], &EFFETS, actuel, poser);
+    }
+
+    /// Titre d'un groupe d'options.
+    fn section(&mut self, p: &Pal, x: f32, y: &mut f32, t: &str) {
+        *y += 10.0 * self.scale;
+        self.label(x, *y, t, 16.0, p.text);
+        *y += 32.0 * self.scale;
+    }
+
+    /// Coupe un texte en lignes, entre les mots.
+    fn lignes(&mut self, t: &str, px: f32, max: f32) -> Vec<String> {
+        let mut l = vec![String::new()];
+        for mot in t.split(' ') {
+            let n = l.len() - 1;
+            let essai = if l[n].is_empty() { mot.to_string() } else { format!("{} {mot}", l[n]) };
+            if self.text.measure(&essai, px) > max && !l[n].is_empty() {
+                l.push(mot.to_string());
+            } else {
+                l[n] = essai;
+            }
+        }
+        l
+    }
+
+    /// Petit texte d'explication, sur autant de lignes qu'il faut.
+    fn note(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, t: &str) {
+        for l in self.lignes(t, 12.0 * self.scale, w) {
+            self.label(x, *y, &l, 12.0, p.sub);
+            *y += 17.0 * self.scale;
+        }
+        *y += 9.0 * self.scale;
+    }
+
     fn toggle_rabat(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
         self.toggle(
             p,
             x,
             y,
             w,
-            tr("Rabat", "Flap"),
+            if self.tab == ACCUEIL { tr("Rabat", "Flap") } else { tr("Afficher le rabat", "Show the flap") },
             tr("Un coin du bureau qui se replie, pour ranger des fichiers dessous.", "A corner of the desktop that folds back, to keep files under it."),
             c.rabat,
             Act::Set(Box::new(|c| c.rabat = !c.rabat)),
@@ -1295,57 +1184,95 @@ impl Ui {
         *y += 44.0 * s;
     }
 
-    fn title(&mut self, p: &Pal, x: f32, y: &mut f32, t: &str) {
-        self.label(x, *y, t, 26.0, p.text);
-        *y += 58.0 * self.scale;
-    }
-
     fn card(&mut self, p: &Pal, r: (f32, f32, f32, f32), hot: bool) {
         let (c, a) = if hot { p.card_hot } else { p.card };
         self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 8.0 * self.scale, c, a);
     }
 
-    /// Choix de la couleur du fond, pour l'îlot et pour le dock.
-    fn couleurs(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, actuelle: IlotCouleur, poser: fn(&mut Config, IlotCouleur)) {
-        const C: [IlotCouleur; 5] = [IlotCouleur::Noir, IlotCouleur::Graphite, IlotCouleur::Clair, IlotCouleur::Accent, IlotCouleur::Translucide];
-        let noms = [tr("Noir", "Black"), "Graphite", tr("Clair", "Light"), tr("Accent", "Accent"), tr("Translucide", "Translucent")];
-        let sel = C.iter().position(|c| *c == actuelle).unwrap_or(0);
-        self.segmented(p, x, y, w, tr("Couleur", "Color"), &noms, sel, |i| Box::new(move |c: &mut Config| poser(c, C[i])));
+    /// Choix de la couleur du fond : les mêmes pastilles partout. `actuelle` : `None` si les
+    /// enclos (ou les widgets) n'ont pas tous la même.
+    fn couleurs(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, actuelle: Option<Couleur>, note: &str, act: impl Fn(usize, Couleur) -> Act) {
+        let s = self.scale;
+        self.label(x, *y, tr("Couleur", "Color"), 14.0, p.text);
+        let y_nom = *y;
+        *y += 26.0 * s;
+        let (pas, d) = (42.0 * s, 28.0 * s);
+        let mut montree = actuelle;
+        for (i, c) in COULEURS.into_iter().enumerate() {
+            let r = (x + i as f32 * pas, *y, pas, 38.0 * s);
+            let (cx, cy) = (r.0 + 3.0 * s + d / 2.0, r.1 + r.3 / 2.0);
+            let rond = |k: &mut Canvas, d: f32, rgb, a| k.fill_round_rect(cx - d / 2.0, cy - d / 2.0, d, d, d / 2.0, rgb, a);
+            if actuelle == Some(c) {
+                rond(&mut self.canvas, d + 6.0 * s, p.accent, 1.0);
+                rond(&mut self.canvas, d + 2.0 * s, p.solid, 1.0);
+            }
+            if self.hot(r) {
+                montree = Some(c);
+            }
+            // Un liseré : le noir se perdrait sur un fond sombre, le blanc sur un fond clair.
+            let lisere = if self.hot(r) { 0.7 } else { 0.35 };
+            rond(&mut self.canvas, d, p.text, lisere);
+            rond(&mut self.canvas, d - 2.0 * s, c.rgb(), 1.0);
+            self.hits.push(Hit { r, act: act(i, c) });
+        }
+        let nom = montree.map(Couleur::nom).unwrap_or(tr("Plusieurs", "Mixed"));
+        let lw = self.text.measure(nom, 13.0 * s);
+        self.label(x + w - lw, y_nom + 1.0 * s, nom, 13.0, p.sub);
+        *y += 44.0 * s;
+        if note.is_empty() {
+            *y += 10.0 * s;
+        } else {
+            self.note(p, x, y, w, note);
+            *y += 6.0 * s;
+        }
     }
 
-    fn segmented(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, label: &str, opts: &[&str], sel: usize, make: impl Fn(usize) -> Box<dyn Fn(&mut Config)>) {
+    /// Un choix parmi `valeurs`, en boutons côte à côte.
+    #[allow(clippy::too_many_arguments)]
+    fn choix<T: Copy + PartialEq + 'static>(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, label: &str, noms: &[&str], valeurs: &[T], actuelle: T, poser: fn(&mut Config, T)) {
         let s = self.scale;
+        *y += 6.0 * s;
         self.label(x, *y, label, 14.0, p.text);
         *y += 26.0 * s;
-        let n = opts.len() as f32;
         let gap = 6.0 * s;
-        let bw = (w - gap * (n - 1.0)) / n;
-        let bh = 38.0 * s;
-        for (i, o) in opts.iter().enumerate() {
-            let r = (x + i as f32 * (bw + gap), *y, bw, bh);
-            if i == sel {
-                self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 8.0 * s, p.accent, 0.95);
-            } else {
-                let hot = self.hot(r);
-                self.card(p, r, hot);
-            }
-            let col = if i == sel { [255, 255, 255] } else { p.text };
-            let fs = 13.0 * s;
-            let tw = self.text.measure(o, fs);
-            let all = |_: i32, _: i32| true;
-            self.text.draw(&mut self.canvas, r.0 + (r.2 - tw) / 2.0, r.1 + (bh - fs * 1.3) / 2.0, o, fs, col, 1.0, &all);
-            self.hits.push(Hit { r, act: Act::Set(make(i)) });
+        let bw = (w - gap * (noms.len() as f32 - 1.0)) / noms.len() as f32;
+        for (i, (nom, v)) in noms.iter().zip(valeurs.iter().copied()).enumerate() {
+            let r = (x + i as f32 * (bw + gap), *y, bw, 38.0 * s);
+            self.case(p, r, nom, 13.0, v == actuelle, Act::Set(Box::new(move |c| poser(c, v))));
         }
-        *y += bh + 24.0 * s;
+        *y += 38.0 * s + 16.0 * s;
+    }
+
+    /// Un bouton à deux états : choisi ou non.
+    fn case(&mut self, p: &Pal, r: (f32, f32, f32, f32), nom: &str, px: f32, choisi: bool, act: Act) {
+        let s = self.scale;
+        if choisi {
+            self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 8.0 * s, p.accent, 0.95);
+        } else {
+            let hot = self.hot(r);
+            self.card(p, r, hot);
+        }
+        let tw = self.text.measure(nom, px * s);
+        self.label(r.0 + (r.2 - tw) / 2.0, r.1 + (r.3 - px * 1.3 * s) / 2.0, nom, px, if choisi { [255, 255, 255] } else { p.text });
+        self.hits.push(Hit { r, act });
+    }
+
+    /// Une option à cocher qui change un réglage.
+    #[allow(clippy::too_many_arguments)]
+    fn option(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, label: &str, desc: &str, on: bool, f: fn(&mut Config)) {
+        self.toggle(p, x, y, w, label, desc, on, Act::Set(Box::new(f)));
     }
 
     fn toggle(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, label: &str, desc: &str, on: bool, act: Act) {
         let s = self.scale;
-        let r = (x, *y, w, 58.0 * s);
+        let lignes = self.lignes(desc, 12.0 * s, w - 92.0 * s);
+        let r = (x, *y, w, (42.0 + 16.0 * lignes.len() as f32) * s);
         let hot = self.hot(r);
         self.card(p, r, hot);
         self.label(x + 16.0 * s, *y + 12.0 * s, label, 14.0, p.text);
-        self.label(x + 16.0 * s, *y + 32.0 * s, desc, 12.0, p.sub);
+        for (i, l) in lignes.iter().enumerate() {
+            self.label(x + 16.0 * s, *y + (32.0 + 16.0 * i as f32) * s, l, 12.0, p.sub);
+        }
         // Interrupteur
         let (sw, sh) = (44.0 * s, 22.0 * s);
         let sx = x + w - sw - 16.0 * s;
@@ -1393,26 +1320,20 @@ impl Ui {
     }
 
     /// Plusieurs boutons côte à côte.
-    fn button_row(&mut self, p: &Pal, x: f32, y: &mut f32, list: &[(&str, Act)]) {
+    fn button_row(&mut self, p: &Pal, x: f32, y: &mut f32, list: Vec<(&str, Act)>) {
         let s = self.scale;
         let mut bx = x;
         let y0 = *y;
         for (label, act) in list {
-            let act = match act {
-                Act::Enclos(c) => Act::Enclos(*c),
-                Act::Widget(c) => Act::Widget(*c),
-                _ => continue,
-            };
             let mut yy = y0;
             let fs = 13.0 * s;
             let tw = self.text.measure(label, fs);
             self.button(p, bx, &mut yy, label, act);
             bx += tw + 36.0 * s + 8.0 * s;
         }
-        *y = y0 + 36.0 * s + 18.0 * s;
+        *y = y0 + 36.0 * s + 14.0 * s;
     }
 
-    /// Champ de texte (cliquer ouvre une vraie zone de saisie par-dessus).
     /// Champ de la ville, dessiné et tapé ici même, avec son bouton Chercher.
     fn champ_ville(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, ville: &str) {
         let s = self.scale;
@@ -1525,6 +1446,9 @@ impl Ui {
 
     /// Applique l'action `i`. Renvoie vrai si un réglage a changé.
     fn activate(&mut self, i: usize, mx: f32) -> bool {
+        if !matches!(self.hits.get(i).map(|h| &h.act), Some(Act::Slider { .. })) {
+            self.fin_capture();
+        }
         let Some(h) = self.hits.get(i) else { return false };
         match &h.act {
             Act::Tab(t) => {
@@ -1550,6 +1474,16 @@ impl Ui {
                 stash::set_autostart(*on);
                 false
             }
+            Act::Raccourci(a) => {
+                self.capture = Some((*a, Saisie::default()));
+                raccourcis::suspendre(true);
+                false
+            }
+            Act::RaccourcisOrigine => {
+                config::update(|c| c.raccourcis.clear());
+                raccourcis::appliquer();
+                false
+            }
             Act::OpenStash => {
                 stash::open(&stash::stash_dir());
                 false
@@ -1561,8 +1495,11 @@ impl Ui {
                 false
             }
             Act::Reset => {
-                config::reset();
-                true
+                // Hors de cet emprunt : la question ouvre une fenêtre.
+                unsafe {
+                    let _ = PostMessageW(self.hwnd, WM_REMETTRE, WPARAM(0), LPARAM(0));
+                }
+                false
             }
             Act::City => {
                 self.saisie.get_or_insert_with(String::new);
@@ -1638,6 +1575,31 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
         match msg {
             WM_ERASEBKGND => LRESULT(1),
             WM_REDESSINER => {
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_REMETTRE => {
+                let q = wide(tr(
+                    "Remettre les réglages par défaut ?\n\nTes enclos, tes widgets, tes fichiers et tes applis gardées ne changent pas.",
+                    "Reset all settings?\n\nYour pens, widgets, files and kept apps do not change.",
+                ));
+                if MessageBoxW(hwnd, PCWSTR(q.as_ptr()), w!("Ferrisdesk"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
+                    config::reset();
+                    changed(hwnd);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            // Choix d'un raccourci : toutes les touches vont à lui, même Alt + F4.
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP if with_ui(|u| u.capture.is_some()) == Some(true) => {
+                with_ui(|u| u.touche(wp.0 as u32, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)));
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            // Les restes d'une combinaison avec Alt : ni bip, ni menu de la fenêtre.
+            WM_SYSCHAR | WM_SYSKEYUP if with_ui(|u| u.tab) == Some(onglet::RACCOURCIS) => LRESULT(0),
+            WM_KILLFOCUS => {
+                with_ui(|u| u.fin_capture());
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
             }
@@ -1739,6 +1701,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 if with_ui(|u| u.tab) == Some(ACCUEIL) {
                     config::update(|c| c.accueil_fait = true);
                 }
+                with_ui(|u| u.fin_capture());
                 UI.with(|u| {
                     if let Ok(mut g) = u.try_borrow_mut() {
                         *g = None;
@@ -1757,6 +1720,27 @@ const WM_MOUSELEAVE_: u32 = 0x02A3;
 mod tests {
     use super::*;
 
+    /// La fenêtre, sans fenêtre : pour dessiner et cliquer hors écran.
+    fn essai(tab: usize) -> Ui {
+        Ui {
+            hwnd: HWND::default(),
+            scale: 1.0,
+            glass: false,
+            canvas: Canvas::new(W as i32, H as i32),
+            surface: unsafe { Surface::new(1, 1) },
+            text: Text::new(),
+            tab,
+            hits: Vec::new(),
+            hover: None,
+            drag: None,
+            scroll: 0.0,
+            content_h: 0.0,
+            saisie: None,
+            viser_ville: false,
+            capture: None,
+        }
+    }
+
     /// Dessine chaque onglet hors écran :
     /// `FERRISDESK_RENDU=dossier cargo test --release rendu_reglages -- --ignored`
     #[test]
@@ -1764,30 +1748,84 @@ mod tests {
     fn rendu_reglages() {
         crate::sysinfo::start_perf();
         std::thread::sleep(std::time::Duration::from_millis(1500));
-        for tab in (0..9).chain([ACCUEIL]) {
-            let mut u = Ui {
-                hwnd: HWND::default(),
-                scale: 1.0,
-                glass: false,
-                canvas: Canvas::new(W as i32, H as i32),
-                surface: unsafe { Surface::new(1, 1) },
-                text: Text::new(),
-                tab,
-                hits: Vec::new(),
-                hover: None,
-                drag: None,
-                scroll: 0.0,
-                content_h: 0.0,
-                saisie: None,
-            viser_ville: false,
-            };
+        for tab in onglet::ORDRE.into_iter().chain([ACCUEIL]) {
+            let mut u = essai(tab);
             let pal = palette();
             let [r, g, b] = pal.solid;
             u.canvas.px.fill(0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32);
+            u.draw_content(&pal);
+            // Tout l'onglet d'un coup, même ce qu'il faut faire défiler.
+            u.canvas = Canvas::new(W as i32, (u.content_h.ceil() as i32).max(H as i32));
+            u.canvas.px.fill(0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32);
+            u.hits.clear();
             u.draw_sidebar(&pal);
             u.draw_content(&pal);
             crate::render::enregistrer(&u.canvas, &format!("reglages{tab}"));
         }
+    }
+
+    /// Choisir un raccourci au clavier (l'état des touches n'est changé que pour ce test) :
+    /// `FERRISDESK_RENDU=dossier cargo test --release choix_raccourci -- --ignored`
+    #[test]
+    #[ignore]
+    fn choix_raccourci() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{SetKeyboardState, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT};
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        config::update(|c| *c = Config::default());
+        let mut u = essai(onglet::RACCOURCIS);
+        let dessiner = |u: &mut Ui, nom: &str| {
+            let pal = palette();
+            let [r, g, b] = pal.solid;
+            u.canvas = Canvas::new(W as i32, 900);
+            u.canvas.px.fill(0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32);
+            u.hits.clear();
+            u.draw_sidebar(&pal);
+            u.draw_content(&pal);
+            crate::render::enregistrer(&u.canvas, nom);
+        };
+        let tenir = |l: &[u16]| {
+            let mut e = [0u8; 256];
+            l.iter().for_each(|v| e[*v as usize] = 0x80);
+            unsafe { SetKeyboardState(&e).unwrap() };
+        };
+        let cliquer = |u: &mut Ui, a: Action| {
+            let i = u.hits.iter().position(|h| matches!(h.act, Act::Raccourci(b) if a == b)).unwrap();
+            u.activate(i, 0.0);
+        };
+        let (win, ctrl, alt, maj) = (VK_LWIN.0, VK_CONTROL.0, VK_MENU.0, VK_SHIFT.0);
+        dessiner(&mut u, "raccourcis0");
+        // Une combinaison qui gênerait est refusée, puis une bonne est prise.
+        cliquer(&mut u, Action::Dock);
+        tenir(&[ctrl]);
+        u.touche(ctrl as u32, true);
+        assert_eq!(u.capture.as_ref().unwrap().1.debut, "Ctrl + ");
+        u.touche('C' as u32, true);
+        assert!(u.capture.as_ref().unwrap().1.refus.is_some());
+        dessiner(&mut u, "raccourcis1");
+        tenir(&[win, alt]);
+        u.touche(alt as u32, true);
+        u.touche('J' as u32, true);
+        assert!(u.capture.is_none());
+        assert_eq!(Action::Dock.touches(&config::get()).map(raccourcis::texte).as_deref(), Some("Win + Alt + J"));
+        // Suppr l'enlève ; Échap ne change rien.
+        cliquer(&mut u, Action::Notifs);
+        tenir(&[]);
+        u.touche(0x2E, true);
+        assert_eq!(Action::Notifs.touches(&config::get()), None);
+        cliquer(&mut u, Action::Rabat);
+        u.touche(0x1B, true);
+        assert!(u.capture.is_none() && Action::Rabat.touches(&config::get()).is_some());
+        // Ctrl + Alt : permis, avec un avertissement.
+        cliquer(&mut u, Action::Rabat);
+        tenir(&[ctrl, alt, maj]);
+        u.touche('K' as u32, true);
+        dessiner(&mut u, "raccourcis2");
+        let i = u.hits.iter().position(|h| matches!(h.act, Act::RaccourcisOrigine)).unwrap();
+        u.activate(i, 0.0);
+        assert!(config::get().raccourcis.is_empty());
+        tenir(&[]);
+        config::update(|c| c.raccourcis_actifs = false);
+        raccourcis::appliquer();
     }
 
     /// Taper une ville, valider, puis en choisir une autre (en ligne, dossier d'essai) :
@@ -1797,22 +1835,8 @@ mod tests {
     fn saisie_ville() {
         assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
         config::update(|c| (c.ilot_meteo, c.meteo_ville) = (true, String::new()));
-        let mut u = Ui {
-            hwnd: HWND::default(),
-            scale: 1.0,
-            glass: false,
-            canvas: Canvas::new(W as i32, H as i32),
-            surface: unsafe { Surface::new(1, 1) },
-            text: Text::new(),
-            tab: 3,
-            hits: Vec::new(),
-            hover: None,
-            drag: None,
-            scroll: 0.0,
-            content_h: 0.0,
-            saisie: None,
-            viser_ville: true,
-        };
+        let mut u = essai(onglet::ILOT);
+        u.viser_ville = true;
         let dessiner = |u: &mut Ui, nom: &str| {
             let pal = palette();
             let [r, g, b] = pal.solid;

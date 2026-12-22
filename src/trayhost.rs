@@ -10,8 +10,9 @@
 //! tâches de remplacement (RetroBar, Cairo...).
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -66,6 +67,7 @@ const NIF_MESSAGE: u32 = 0x1;
 const NIF_ICON: u32 = 0x2;
 const NIF_TIP: u32 = 0x4;
 const NIF_STATE: u32 = 0x8;
+const NIF_INFO: u32 = 0x10;
 const NIF_GUID: u32 = 0x20;
 const NIS_HIDDEN: u32 = 0x1;
 
@@ -79,6 +81,43 @@ struct Host {
     icons: Vec<TrayIcon>,
     notify: HWND,
     notify_msg: u32,
+}
+
+/// Une bulle demandée par l'icône d'une appli, pour lui rendre le clic.
+struct Bulle {
+    owner: isize,
+    id: u32,
+    callback: u32,
+    version: u32,
+    titre: String,
+    texte: String,
+}
+
+/// Les dernières bulles, de la plus ancienne à la plus récente.
+static BULLES: Mutex<VecDeque<Bulle>> = Mutex::new(VecDeque::new());
+
+/// L'appli dont la bulle a ce titre et ce texte reçoit le clic, comme de Windows. Faux si
+/// aucune ne correspond.
+pub fn cliquer_bulle(titre: &str, texte: &str) -> bool {
+    let Ok(mut l) = BULLES.lock() else { return false };
+    // Sans titre, Windows met le texte (ou le nom de l'appli) à la place.
+    let meme = |b: &Bulle| if b.titre.is_empty() { b.texte == titre || b.texte == texte } else { b.titre == titre && b.texte == texte };
+    let Some(b) = l.iter().rposition(meme).and_then(|i| l.remove(i)) else { return false };
+    const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
+    unsafe {
+        let h = HWND(b.owner as *mut c_void);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let _ = AllowSetForegroundWindow(pid);
+        let (wp, lp) = if b.version >= 4 {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            (((p.y as u32 & 0xFFFF) << 16 | (p.x as u32 & 0xFFFF)) as usize, ((b.id & 0xFFFF) << 16 | NIN_BALLOONUSERCLICK) as isize)
+        } else {
+            (b.id as usize, NIN_BALLOONUSERCLICK as isize)
+        };
+        b.callback != 0 && PostMessageW(h, b.callback, WPARAM(wp), LPARAM(lp)).is_ok()
+    }
 }
 
 thread_local! {
@@ -241,6 +280,15 @@ fn handle(data: &TrayData) {
                 if n.uFlags & NIF_MESSAGE != 0 {
                     ic.callback = n.uCallbackMessage;
                 }
+                let texte = crate::notifs::propre(&read_tip(&n.szInfo));
+                if n.uFlags & NIF_INFO != 0 && !texte.is_empty() {
+                    if let Ok(mut l) = BULLES.lock() {
+                        l.push_back(Bulle { owner: owner.0 as isize, id: ic.id, callback: ic.callback, version: ic.version, titre: crate::notifs::propre(&read_tip(&n.szInfoTitle)), texte });
+                        while l.len() > 40 {
+                            l.pop_front();
+                        }
+                    }
+                }
                 if n.uFlags & NIF_TIP != 0 {
                     ic.tip = read_tip(&n.szTip);
                 }
@@ -340,5 +388,34 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             return LRESULT(res as isize);
         }
         DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Le clic sur une bulle arrive à la bonne appli, une seule fois.
+    #[test]
+    fn clic_rendu_a_l_appli() {
+        unsafe {
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0, HWND::default(), HMENU::default(), None, None).unwrap();
+            let bulle = |id, callback, version, titre: &str, texte: &str| Bulle { owner: h.0 as isize, id, callback, version, titre: titre.into(), texte: texte.into() };
+            BULLES.lock().unwrap().extend([bulle(3, WM_APP + 1, 0, "Orbit", "Mise à jour prête"), bulle(4, WM_APP + 2, 4, "Harbor", "Mise à jour prête"), bulle(5, WM_APP + 3, 0, "", "Sans titre")]);
+            let recu = || {
+                let mut m = MSG::default();
+                PeekMessageW(&mut m, h, WM_APP, WM_APP + 9, PM_REMOVE).as_bool().then_some((m.message - WM_APP, m.wParam.0, m.lParam.0))
+            };
+            assert!(!cliquer_bulle("Vinyl", "Mise à jour prête"));
+            assert_eq!(recu(), None);
+            assert!(cliquer_bulle("Orbit", "Mise à jour prête"));
+            assert_eq!(recu(), Some((1, 3, 0x405)));
+            assert!(!cliquer_bulle("Orbit", "Mise à jour prête"), "déjà cliquée");
+            assert!(cliquer_bulle("Harbor", "Mise à jour prête"));
+            assert!(matches!(recu(), Some((2, _, l)) if l == (4 << 16 | 0x405)));
+            assert!(cliquer_bulle("Sans titre", ""));
+            assert_eq!(recu(), Some((3, 5, 0x405)));
+            let _ = DestroyWindow(h);
+        }
     }
 }

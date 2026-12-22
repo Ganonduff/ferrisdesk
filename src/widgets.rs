@@ -24,10 +24,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::agenda;
 use crate::config::{self, Langue};
-use crate::enclos::{self, Entry, Teinte, TEINTES};
+use crate::config::{Couleur, COULEURS};
+use crate::enclos::{self, Entry};
 use crate::i18n::{langue, tr};
 use crate::render::{Canvas, Text};
-use crate::{extras, reglages, stash, Surface};
+use crate::{devant, extras, reglages, stash, Surface};
 
 /// L'agenda a été relu : les calendriers se redessinent.
 pub const WM_AGENDA: u32 = WM_APP + 30;
@@ -62,6 +63,8 @@ impl Kind {
     }
 }
 
+pub const CMD_COULEUR: usize = 100;
+
 /// Entrées de menu pour créer un widget, numérotées à partir de `base`.
 pub fn menu_sortes(base: u32) -> Vec<Entry<'static>> {
     SORTES.iter().enumerate().map(|(i, k)| Entry::Item(base + i as u32, k.nom(), false)).collect()
@@ -80,14 +83,14 @@ pub struct WidgetData {
     pub kind: Kind,
     pub places: HashMap<String, [i32; 4]>,
     pub verrouille: bool,
-    pub teinte: Teinte,
+    pub teinte: Couleur,
     pub analogique: bool,
     pub todos: Vec<Todo>,
 }
 
 impl Default for WidgetData {
     fn default() -> Self {
-        Self { id: 0, kind: Kind::Horloge, places: HashMap::new(), verrouille: false, teinte: Teinte::Sombre, analogique: false, todos: Vec::new() }
+        Self { id: 0, kind: Kind::Horloge, places: HashMap::new(), verrouille: false, teinte: Couleur::Noir, analogique: false, todos: Vec::new() }
     }
 }
 
@@ -208,9 +211,9 @@ pub fn shutdown() {
 
 pub fn config_changed() {
     for h in hwnds() {
-        let t = with_w(h, |w| w.data.teinte).unwrap_or(Teinte::Sombre);
+        let t = with_w(h, |w| w.data.teinte).unwrap_or(Couleur::Noir);
         unsafe {
-            enclos::apply_glass(h, t);
+            enclos::apply_glass(h, t, config::get().widget_effet);
             let _ = InvalidateRect(h, None, false);
         }
     }
@@ -226,6 +229,29 @@ pub fn agenda_changed() {
 }
 
 /// Crée un widget (rang dans SORTES), à une place libre.
+/// La couleur des widgets, s'ils ont tous la même (sans widget : celle du prochain).
+pub fn couleur_commune() -> Option<Couleur> {
+    let l: Vec<Couleur> = with(|st| st.list.iter().map(|w| w.data.teinte).collect()).unwrap_or_default();
+    let c = l.first().copied().unwrap_or(config::get().widget_couleur);
+    l.iter().all(|x| *x == c).then_some(c)
+}
+
+fn tout_colorer(c: Couleur) {
+    config::update(|k| k.widget_couleur = c);
+    with(|st| st.list.iter_mut().for_each(|w| w.data.teinte = c));
+    save();
+    config_changed();
+    reglages::refresh();
+}
+
+/// Commande des réglages : créer un widget, ou `CMD_COULEUR` + rang pour tous les colorer.
+pub fn command(cmd: usize) {
+    match cmd.checked_sub(CMD_COULEUR).and_then(|i| COULEURS.get(i)) {
+        Some(c) => tout_colorer(*c),
+        None => create(cmd),
+    }
+}
+
 pub fn create(kind: usize) {
     create_at(kind, None);
 }
@@ -234,7 +260,7 @@ pub fn create(kind: usize) {
 pub fn create_at(kind: usize, place: Option<[i32; 4]>) {
     let kind = SORTES.get(kind).copied().unwrap_or(Kind::Horloge);
     let Some((id, n)) = with(|st| (st.list.iter().map(|w| w.data.id).max().unwrap_or(0) + 1, st.list.len() as i32)) else { return };
-    let mut d = WidgetData { id, kind, ..Default::default() };
+    let mut d = WidgetData { id, kind, teinte: config::get().widget_couleur, ..Default::default() };
     if kind == Kind::Memo {
         d.todos = vec![Todo { texte: tr("Clic sur + pour ajouter une tâche", "Click + to add a task").into(), fait: false }];
     }
@@ -328,9 +354,9 @@ fn open_window(d: WidgetData) {
             couvert: false,
         };
         with(|st| st.list.push(w));
-        enclos::apply_glass(hwnd, teinte);
+        enclos::apply_glass(hwnd, teinte, config::get().widget_effet);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        devant::ranger(hwnd);
         match kind {
             Kind::Horloge => SetTimer(hwnd, TICK, 1000, None),
             Kind::Calendrier => SetTimer(hwnd, TICK, 60_000, None),
@@ -434,8 +460,8 @@ impl Widget {
         let (w, h) = (self.canvas.w, self.canvas.h);
         let cfg = config::get();
         let tint = self.data.teinte.rgb();
-        let fg = self.data.teinte.text();
-        let alpha = cfg.enclos_effet.voile(cfg.enclos_opacite);
+        let fg = self.data.teinte.texte();
+        let alpha = cfg.widget_effet.voile(cfg.widget_opacite);
         let (wf, hf) = (w as f32, h as f32);
         self.canvas.px.fill(0);
         self.canvas.fill_round_rect(0.0, 0.0, wf, hf, 0.0, tint, alpha);
@@ -444,7 +470,7 @@ impl Widget {
         self.canvas.fill_round_rect(0.0, hf - 1.0, wf, 1.0, 0.0, edge, 0.04);
         self.canvas.fill_round_rect(0.0, 0.0, 1.0, hf, 0.0, edge, 0.05);
         self.canvas.fill_round_rect(wf - 1.0, 0.0, 1.0, hf, 0.0, edge, 0.05);
-        if cfg.enclos_effet == config::Effet::VerreTransparent {
+        if cfg.widget_effet == config::Effet::VerreTransparent {
             self.canvas.reflets(self.scale);
         }
         self.buttons.clear();
@@ -838,7 +864,7 @@ fn finish_edit(hwnd: HWND, keep: bool) {
 
 fn menu(hwnd: HWND, item: Option<usize>) {
     let Some(d) = with_w(hwnd, |w| w.data.clone()) else { return };
-    let teintes: Vec<Entry> = TEINTES.iter().enumerate().map(|(i, t)| Entry::Item(100 + i as u32, t.label(), *t == d.teinte)).collect();
+    let teintes: Vec<Entry> = COULEURS.iter().enumerate().map(|(i, t)| Entry::Item(100 + i as u32, t.nom(), *t == d.teinte)).collect();
     let mut e: Vec<Entry> = Vec::new();
     if let Some(i) = item {
         if d.kind == Kind::Memo && i < d.todos.len() {
@@ -862,6 +888,7 @@ fn menu(hwnd: HWND, item: Option<usize>) {
         }
         Kind::Perf => e.push(Entry::Sub(tr("Mesures affichées", "Shown readings"), crate::perf::menu(50))),
     }
+    e.push(Entry::Sep);
     e.push(Entry::Sub(tr("Couleur", "Color"), teintes));
     e.push(Entry::Item(8, tr("Verrouiller", "Lock"), d.verrouille));
     e.push(Entry::Sep);
@@ -918,7 +945,7 @@ fn menu(hwnd: HWND, item: Option<usize>) {
             with_w(hwnd, |w| w.data.verrouille = !w.data.verrouille);
             save();
         }
-        9 => reglages::open_tab(4),
+        9 => reglages::open_tab(reglages::onglet::WIDGETS),
         10 => {
             with(|st| st.list.retain(|w| w.hwnd != hwnd));
             save();
@@ -946,10 +973,10 @@ fn menu(hwnd: HWND, item: Option<usize>) {
             }
         }
         100..=199 => {
-            if let Some(t) = TEINTES.get((cmd - 100) as usize) {
+            if let Some(t) = COULEURS.get((cmd - 100) as usize) {
                 with_w(hwnd, |w| w.data.teinte = *t);
                 save();
-                unsafe { enclos::apply_glass(hwnd, *t) };
+                unsafe { enclos::apply_glass(hwnd, *t, config::get().widget_effet) };
             }
         }
         _ => {}
@@ -1060,9 +1087,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 LRESULT(0)
             }
             WM_WINDOWPOSCHANGING => {
-                let pos = &mut *(lp.0 as *mut WINDOWPOS);
-                pos.hwndInsertAfter = HWND_BOTTOM;
-                pos.flags &= !SWP_NOZORDER;
+                devant::garder_au_fond(lp);
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => {

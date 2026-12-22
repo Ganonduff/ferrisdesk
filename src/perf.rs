@@ -65,7 +65,7 @@ pub fn basculer(choix: &mut Vec<Mesure>, m: Mesure) {
 
 /// Entrées de menu « Mesures affichées », numérotées à partir de `base`.
 pub fn menu(base: u32) -> Vec<Entry<'static>> {
-    let choix = crate::config::get().perf_mesures;
+    let choix = crate::config::get().perf_mesures.clone();
     MESURES.iter().enumerate().map(|(i, m)| Entry::Item(base + i as u32, m.nom(), choix.contains(m))).collect()
 }
 

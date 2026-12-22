@@ -68,7 +68,7 @@ pub struct Etat {
 impl Etat {
     /// Applis à mettre à jour, sans celles que l'utilisateur a masquées.
     pub fn visibles(&self) -> Vec<Appli> {
-        let masquees = config::get().maj_masquees;
+        let masquees = config::get().maj_masquees.clone();
         self.applis.iter().filter(|a| !masquees.contains(&a.id)).cloned().collect()
     }
 
@@ -213,7 +213,7 @@ pub fn chercher(forcer: bool) {
 
 /// Met à jour ces applis (toutes si `cle` est None), l'une après l'autre.
 pub fn installer(cle: Option<u32>) {
-    let masquees = config::get().maj_masquees;
+    let masquees = config::get().maj_masquees.clone();
     let choisies = changer(|e| {
         let v: Vec<Appli> = e.applis.iter().filter(|a| match cle {
             Some(c) => a.cle() == c && !matches!(e.statuts.get(&a.id), Some(Statut::EnFile | Statut::EnCours)),
@@ -398,7 +398,7 @@ pub fn terminal() {
     unsafe {
         let _ = AllocConsole();
         let _ = SetConsoleOutputCP(65001);
-        let _ = SetConsoleTitleW(windows::core::PCWSTR(tr("Ferrisdesk — Mises à jour", "Ferrisdesk — Updates").encode_utf16().chain([0]).collect::<Vec<u16>>().as_ptr()));
+        let _ = SetConsoleTitleW(windows::core::PCWSTR(tr("Mises à jour des applis", "App updates").encode_utf16().chain([0]).collect::<Vec<u16>>().as_ptr()));
         let _ = SetConsoleCtrlHandler(Some(touche_arret), true);
     }
     let console = |n: &str| std::fs::OpenOptions::new().read(true).write(true).open(n);
@@ -418,7 +418,7 @@ pub fn terminal() {
             }
         }
     });
-    let _ = writeln!(ecran, "\x1b[1mFerrisdesk\x1b[0m — {}\r", tr("mises à jour des applis (winget)", "app updates (winget)"));
+    let _ = writeln!(ecran, "\x1b[1mFerrisdesk\x1b[0m : {}\r", tr("mises à jour des applis (winget)", "app updates (winget)"));
     let _ = writeln!(ecran, "\x1b[90m{}\x1b[0m\r", tr("Ctrl+C : passer à la suivante. Fermer la fenêtre : tout arrêter.", "Ctrl+C: skip to the next one. Close the window: stop everything."));
     let programme = std::env::var("FERRISDESK_WINGET").unwrap_or_else(|_| "winget.exe".into());
     let alias = std::env::var("LOCALAPPDATA").map(|d| format!("{d}\\Microsoft\\WindowsApps\\winget.exe")).unwrap_or_default();

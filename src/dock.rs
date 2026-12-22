@@ -259,6 +259,15 @@ fn chacun(mut f: impl FnMut(&mut Dock)) {
     }
 }
 
+/// Repasse devant les autres fenêtres « toujours visibles ».
+pub(crate) fn remonter() {
+    for h in docks() {
+        unsafe {
+            let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
 pub(crate) fn recomposer() {
     chacun(|d| {
         d.refresh();
@@ -273,7 +282,7 @@ fn epingles(ecran: &str) -> Vec<String> {
     let c = config::get();
     match c.dock_apps_ecran.get(ecran) {
         Some(v) if c.dock_par_ecran => v.clone(),
-        _ => c.dock_apps,
+        _ => c.dock_apps.clone(),
     }
 }
 
@@ -603,6 +612,24 @@ fn lnk_target(p: &std::path::Path) -> Option<String> {
     }
 }
 
+/// L'identité du programme visé par un raccourci. Le dock la demande chaque seconde pour chaque
+/// appli gardée : le raccourci n'est relu que si le fichier a changé.
+fn identite_raccourci(p: &str) -> String {
+    type Lus = std::collections::HashMap<String, (std::time::SystemTime, String)>;
+    thread_local!(static LUS: std::cell::RefCell<Lus> = Default::default());
+    let chemin = std::path::Path::new(p);
+    let date = std::fs::metadata(chemin).and_then(|m| m.modified()).ok();
+    if let Some(id) = LUS.with(|l| l.borrow().get(p).filter(|v| Some(v.0) == date).map(|v| v.1.clone())) {
+        return id;
+    }
+    // Raccourci d'une appli web : son identité est celle de l'appli, pas celle du navigateur.
+    let id = lnk_app_id(chemin).map(|i| format!("pwa:{i}")).unwrap_or_else(|| appid::identity(&lnk_target(chemin).unwrap_or_default()));
+    if let Some(d) = date.filter(|_| !id.is_empty()) {
+        LUS.with(|l| l.borrow_mut().insert(p.to_string(), (d, id.clone())));
+    }
+    id
+}
+
 /// L'identifiant (AppUserModelID) d'un raccourci d'appli web de Chrome/Edge, s'il en est un.
 /// C'est celui que portent ses fenêtres ; le `--app-id=` de la ligne de commande ne convient
 /// pas, car Chrome en retire des lettres pour fabriquer l'identifiant.
@@ -780,9 +807,7 @@ impl Dock {
                     p = new;
                 }
             }
-            let target = if p.to_lowercase().ends_with(".lnk") { lnk_target(std::path::Path::new(&p)).unwrap_or_default() } else { p.clone() };
-            // Raccourci d'une appli web : son identité est celle de l'appli, pas celle du navigateur.
-            let id = if p.to_lowercase().ends_with(".lnk") { lnk_app_id(std::path::Path::new(&p)).map(|i| format!("pwa:{i}")) } else { None }.unwrap_or_else(|| appid::identity(&target));
+            let id = if p.to_lowercase().ends_with(".lnk") { identite_raccourci(&p) } else { appid::identity(&p) };
             // Une même appli gardée deux fois (raccourci et .exe) n'a qu'une icône.
             if id.is_empty() || !pins.iter().any(|x| x.1 == id) {
                 pins.push((p, id));
@@ -954,6 +979,7 @@ impl Dock {
         let b = self.taille();
         let fg = self.look().fg;
         let larg = self.canvas.w;
+        let mut zone = RECT { left: i32::MAX, top: i32::MAX, right: 0, bottom: 0 };
         for (i, (x, y, w, px)) in self.fonds.iter().enumerate() {
             for (j, rangee) in px.chunks_exact(*w as usize).enumerate() {
                 let d = ((y + j as i32) * larg + x) as usize;
@@ -963,8 +989,9 @@ impl Dock {
             if let Some(t) = self.tuiles.get(i) {
                 perf::tuile_dock(&mut self.canvas, &mut self.text, t, *x as f32, *y as f32 + h as f32 / 2.0, b, fg);
             }
+            zone = RECT { left: zone.left.min(*x), top: zone.top.min(*y), right: zone.right.max(x + w), bottom: zone.bottom.max(y + h) };
         }
-        self.present();
+        self.presenter_zone(zone);
     }
 
     /// Les couleurs choisies pour le fond du dock (les mêmes choix que l'îlot).
@@ -1329,6 +1356,39 @@ impl Dock {
         }
     }
 
+    /// Envoie à Windows seulement un rectangle de l'image (les petites icônes animées).
+    fn presenter_zone(&mut self, z: RECT) {
+        let (w, h) = (self.canvas.w, self.canvas.h);
+        let z = RECT { left: z.left.max(0), top: z.top.max(0), right: z.right.min(w), bottom: z.bottom.min(h) };
+        unsafe {
+            if self.surface.bits.is_null() || self.canvas.px.len() != (w * h) as usize || z.right <= z.left {
+                return;
+            }
+            let n = (z.right - z.left) as usize;
+            for y in z.top..z.bottom {
+                let d = (y * w + z.left) as usize;
+                std::ptr::copy_nonoverlapping(self.canvas.px.as_ptr().add(d), self.surface.bits.add(d), n);
+            }
+            let (dst, src, sz) = (POINT { x: self.win.0, y: self.win.1 }, POINT::default(), SIZE { cx: w, cy: h });
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                pptDst: &dst,
+                psize: &sz,
+                hdcSrc: self.surface.dc,
+                pptSrc: &src,
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: &z,
+                ..Default::default()
+            };
+            if UpdateLayeredWindowIndirect(self.hwnd, &info).as_bool() {
+                return;
+            }
+        }
+        self.present();
+    }
+
     fn present(&mut self) {
         let (w, h) = (self.canvas.w, self.canvas.h);
         unsafe {
@@ -1536,7 +1596,7 @@ fn menu(hwnd: HWND, i: usize) {
                         }
                     }
                 }
-                9 => reglages::open_tab(5),
+                9 => reglages::open_tab(reglages::onglet::DOCK),
                 _ => {}
             }
         }
@@ -1561,7 +1621,7 @@ fn menu(hwnd: HWND, i: usize) {
                 5 => {
                     extras::run("taskmgr.exe");
                 }
-                9 => reglages::open_tab(8),
+                9 => reglages::open_tab(reglages::onglet::PERF),
                 n @ 100.. => {
                     if let Some(m) = perf::MESURES.get((n - 100) as usize) {
                         config::update(|c| perf::basculer(&mut c.perf_mesures, *m));
@@ -1577,7 +1637,7 @@ fn menu(hwnd: HWND, i: usize) {
                 1 => {
                     extras::run("shell:Downloads");
                 }
-                9 => reglages::open_tab(5),
+                9 => reglages::open_tab(reglages::onglet::DOCK),
                 _ => {}
             }
         }
@@ -1607,7 +1667,7 @@ fn menu(hwnd: HWND, i: usize) {
                     config::update(|c| c.corbeille_cachee = !cachee);
                     corbeille::cacher_icone_bureau(!cachee);
                 }
-                9 => reglages::open_tab(5),
+                9 => reglages::open_tab(reglages::onglet::DOCK),
                 _ => {}
             }
         }
@@ -1617,7 +1677,7 @@ fn menu(hwnd: HWND, i: usize) {
             e.push(settings);
             match show_checked(hwnd, &e) {
                 4 => extras::open_uri(w!("ms-settings:dateandtime")),
-                9 => reglages::open_tab(5),
+                9 => reglages::open_tab(reglages::onglet::DOCK),
                 _ => {}
             }
         }
@@ -1628,15 +1688,23 @@ fn menu(hwnd: HWND, i: usize) {
             }
             e.push((0, String::new(), false));
             e.push(settings);
+            e.push((7, tr("Masquer le dock", "Hide the dock").into(), false));
             match show_checked(hwnd, &e) {
                 5 => {
                     extras::run("taskmgr.exe");
+                }
+                // Hors de la procédure de cette fenêtre, qui va être détruite.
+                7 => {
+                    config::update(|c| c.dock = false);
+                    reglages::prevenir();
+                    reglages::refresh();
+                    return;
                 }
                 6 => {
                     config::update(|c| c.dock_barre = false);
                     config_changed();
                 }
-                9 => reglages::open_tab(5),
+                9 => reglages::open_tab(reglages::onglet::DOCK),
                 _ => {}
             }
         }
@@ -1844,7 +1912,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     None => {
                         let e = vec![(9, tr("Réglages du dock…", "Dock settings…").to_string(), false)];
                         if show_checked(hwnd, &e) == 9 {
-                            reglages::open_tab(5);
+                            reglages::open_tab(reglages::onglet::DOCK);
                         }
                     }
                 }
@@ -2047,13 +2115,87 @@ pub(crate) mod tests {
     #[ignore]
     fn rendu_couleurs() {
         assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
-        use config::IlotCouleur::*;
-        for (n, (c, o)) in [(Noir, 62), (Graphite, 64), (Clair, 80), (Accent, 90), (Translucide, 64)].into_iter().enumerate() {
+        use config::Couleur::*;
+        for (n, (c, o)) in [(Noir, 62), (Graphite, 64), (Clair, 80), (Accent, 90), (Bleu, 80)].into_iter().enumerate() {
             config::update(|k| (k.dock_couleur, k.dock_opacite, k.dock_perf) = (c, o, true));
             let mesures = crate::perf::tests::exemple();
             let applis = [("A", true), ("B", true), ("C", false)].map(|(n, o)| (n.to_string(), Image { w: 1, h: 1, px: vec![0xFF40_90E0] }, o, o));
             crate::render::enregistrer(&vitrine(applis.into(), &mesures), &format!("couleur{n}"));
         }
+    }
+
+    /// Ce que coûte une image de l'animation des performances, en entier et en partie (fenêtre
+    /// hors de l'écran) : `cargo test --release cout_animation -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cout_animation() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        config::update(|k| (k.dock, k.dock_perf) = (true, true));
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            crate::sysinfo::start_perf();
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let mut d = Dock::nouveau(HWND::default(), &ecrans::tous()[0].cle);
+            d.relayout();
+            d.refresh();
+            let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            d.hwnd = CreateWindowExW(ex, w!("STATIC"), w!(""), WS_POPUP, -30000, -30000, 10, 10, HWND::default(), HMENU::default(), HINSTANCE::default(), None).unwrap();
+            d.win.0 = -30000;
+            let _ = ShowWindow(d.hwnd, SW_SHOWNOACTIVATE);
+            d.draw();
+            assert!(!d.fonds.is_empty());
+            let zone = RECT { left: d.fonds[0].0, top: d.fonds[0].1, right: d.fonds[0].0 + d.fonds[0].2, bottom: d.canvas.h };
+            assert!(zone.right > zone.left);
+            let chrono = |f: &mut dyn FnMut()| {
+                let t = std::time::Instant::now();
+                (0..300).for_each(|_| f());
+                t.elapsed().as_secs_f64() * 1000.0 / 300.0
+            };
+            println!("tout redessiner : {:.2} ms", chrono(&mut || d.draw()));
+            println!("tuiles, tout envoyer : {:.2} ms", chrono(&mut || { d.animer_perf(); d.present() }));
+            println!("tuiles, zone seule : {:.2} ms", chrono(&mut || d.animer_perf()));
+            println!("envoi seul, entier : {:.2} ms ; zone : {:.2} ms", chrono(&mut || d.present()), chrono(&mut || d.presenter_zone(zone)));
+            let _ = DestroyWindow(d.hwnd);
+        }
+    }
+
+    /// Ce que coûte la mise à jour du dock, faite chaque seconde, avec 15 raccourcis gardés :
+    /// `cargo test --release cout_seconde -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cout_seconde() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        fn raccourcis(dir: &std::path::Path, out: &mut Vec<String>) {
+            for p in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+                if p.is_dir() {
+                    raccourcis(&p, out);
+                } else if p.extension().is_some_and(|e| e == "lnk") {
+                    out.push(p.display().to_string());
+                }
+            }
+        }
+        let mut pins = Vec::new();
+        raccourcis(&PathBuf::from(std::env::var("PROGRAMDATA").unwrap()).join("Microsoft\\Windows\\Start Menu\\Programs"), &mut pins);
+        pins.truncate(15);
+        config::update(|k| (k.dock, k.dock_perf, k.dock_apps) = (true, false, pins.clone()));
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        let mut d = Dock::nouveau(HWND::default(), &ecrans::tous()[0].cle);
+        d.relayout();
+        d.refresh();
+        let chrono = |f: &mut dyn FnMut()| {
+            let t = std::time::Instant::now();
+            (0..40).for_each(|_| f());
+            t.elapsed().as_secs_f64() * 1000.0 / 40.0
+        };
+        println!("raccourcis : {} ; fenêtres : {}", pins.len(), app_windows().len());
+        println!("refresh : {:.2} ms", chrono(&mut || d.refresh()));
+        println!("dont raccourcis : {:.2} ms", chrono(&mut || pins.iter().for_each(|p| { std::hint::black_box((lnk_target(std::path::Path::new(p)), lnk_app_id(std::path::Path::new(p)))); })));
+        println!("dont fenêtres : {:.2} ms", chrono(&mut || app_windows().into_iter().for_each(|h| { std::hint::black_box((exe_of(h), appmenu::app_id(h))); })));
+        println!("dont corbeille : {:.2} ms", chrono(&mut || { std::hint::black_box((pastilles::corbeille_pleine(), stash::telechargements_dir(), media::volume())); }));
+        println!("îlot, plein écran et maximisée : {:.2} ms", chrono(&mut || { std::hint::black_box((crate::ilot::fullscreen_app(&d.mon), fenetre_maximisee(d.hmon), taskbars())); }));
+        println!("enclos, relecture du bureau (toutes les 2 s) : {:.2} ms", chrono(&mut || crate::enclos::poll()));
     }
 
     /// Dessine le dock de chaque écran hors écran :

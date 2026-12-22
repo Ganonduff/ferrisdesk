@@ -5,132 +5,160 @@
 <h1 align="center">Ferrisdesk</h1>
 
 <p align="center">
-  <b>Ton bureau Windows, en Rust.</b><br>
-  Un coin qui se replie, des enclos de verre pour tes icônes, un îlot, un dock et des widgets — dans une petite appli native.
+  <b>Range et personnalise ton bureau Windows.</b><br>
+  Des groupes d'icônes, un dock, un îlot en haut de l'écran, des widgets et un coin qui se replie pour tes fichiers.
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> ·
-  <a href="https://ganonduff.github.io/ferrisdesk/">Site web</a>
+  <a href="https://github.com/Ganonduff/ferrisdesk/releases/latest"><b>Télécharger</b></a> ·
+  <a href="https://ganonduff.github.io/ferrisdesk/">Site web</a> ·
+  <a href="README.md">English</a>
 </p>
 
 <p align="center">
-  <img src="docs/img/desktop.png" alt="Un bureau avec Ferrisdesk : enclos en verre clair, rabat ouvert, îlot, deux widgets et le dock">
+  <img src="docs/img/desktop.png" alt="Un bureau avec Ferrisdesk : des enclos, le rabat ouvert, l'îlot, deux widgets et le dock">
   <br><sub>Image dessinée par le code de Ferrisdesk, avec des applis, des fichiers et un fond inventés.</sub>
 </p>
 
----
+Ferrisdesk est une appli pour Windows 10 et 11, écrite en Rust. Tu actives seulement les parties que tu veux, et
+Windows redevient comme avant quand tu la quittes. Elle est compatible avec la plupart des fonds d'écran animés.
 
-Ferrisdesk est une boîte à outils de bureau pour **Windows 10 / 11**, écrite en Rust avec l'API Win32 brute
-(aucune bibliothèque d'interface : tout est dessiné à la main dans des fenêtres transparentes). Elle est
-**compatible avec la plupart des fonds d'écran animés** : le dos du coin replié affiche ton fond d'écran **en direct**.
+C'est une version de départ (0.2), faite par une seule personne. Si quelque chose ne marche pas,
+[ouvre un ticket](https://github.com/Ganonduff/ferrisdesk/issues).
 
-> **État : version de départ (0.2).** Elle tourne tous les jours chez l'auteur, mais il reste des aspérités.
-> Les retours et les tickets sont les bienvenus.
+## Installer
 
-## Ce qu'il y a dedans
+1. Télécharge `ferrisdesk.exe` depuis la [dernière version](https://github.com/Ganonduff/ferrisdesk/releases/latest) et mets-le dans un dossier que tu garderas.
+2. Lance-le. Il n'y a pas d'installateur. SmartScreen peut afficher un avertissement, car le fichier n'est pas signé : *Informations complémentaires* → *Exécuter quand même*.
+3. Choisis ce que tu veux activer dans la fenêtre d'accueil.
 
-| Fonction | Ce qu'elle fait |
+Il te faut Windows 10 version 2004 ou plus récent, en 64 bits. Windows 11 est préférable : sous Windows 10, certains
+effets de verre manquent, et une bordure jaune peut apparaître autour de l'écran quand le rabat est ouvert.
+
+**Pour l'enlever :** dans Réglages → Général, décoche *Démarrer avec Windows* et *Menu clic droit du bureau*. Fais un
+clic droit dans le rabat ouvert et choisis *Tout remettre sur le bureau*. Quitte ensuite avec l'icône près de l'horloge,
+puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
+
+## Ce que ça fait
+
+### Enclos (groupes d'icônes)
+
+- Un enclos est un cadre sur le bureau qui contient des icônes. Un enclos *groupe* a ses propres fichiers ; un enclos *dossier* montre un dossier existant.
+- Dessine un rectangle sur le bureau vide pour en créer un.
+- Les nouveaux fichiers du bureau peuvent être rangés dans les enclos selon leur type.
+- Double-clic sur un titre pour replier l'enclos. Double-clic sur le bureau vide pour tous les cacher.
+- Chaque enclos peut avoir sa couleur et son style de titre.
+
+### Dock
+
+- Montre les applis que tu gardes et celles qui sont ouvertes, sur chaque écran, avec un aperçu des fenêtres et le nombre de messages non lus.
+- Peut remplacer la barre des tâches de Windows. Il affiche alors la zone de notification et l'heure.
+- Peut se cacher tout le temps, ou seulement si une fenêtre est maximisée.
+
+### Îlot
+
+- Une petite barre en haut de l'écran avec l'heure, les notifications, le morceau en cours et, si tu veux, la météo.
+- Un clic ouvre le calendrier, la lecture et le volume de chaque appli, le minuteur et le Pomodoro, l'historique du presse-papiers, une étagère pour tes fichiers et des réglages rapides (Wi-Fi, Bluetooth, luminosité…).
+- Peut remplacer la barre de volume et les bulles de notification de Windows.
+- Liste les mises à jour de tes applis (par winget) et installe celles que tu choisis dans un terminal visible.
+
+### Widgets
+
+- Horloge, calendrier (avec les événements d'un fichier ou d'un lien `.ics`), mémo à cocher et performances du PC.
+
+### Rabat
+
+- Replie un coin du bureau pour garder des fichiers dessous. Dépose des fichiers sur le coin pour les y mettre.
+- Le dos du rabat montre ton fond d'écran en direct, même animé.
+
+### Raccourcis clavier
+
+Ils marchent dans toutes les applis. Tu peux changer ou enlever chacun d'eux dans Réglages → Raccourcis.
+
+| Touches | Ce que ça fait |
 |---|---|
-| **Rabat** | Replie un coin du bureau pour y ranger des fichiers. Le dos du rabat montre ton fond d'écran **en direct**, même animé. Glisse des fichiers sur le coin pour les ranger : chacun reste où tu le poses. |
-| **Enclos** | Des cadres en verre posés sur le bureau, qui regroupent tes icônes. Un enclos « groupe » garde ses fichiers dans son propre dossier ; un enclos « dossier » montre un dossier existant (Téléchargements…). Double-clic sur le titre pour le replier, double-clic sur le bureau vide pour cacher les enclos (et les icônes), règles de tri, dessine un rectangle pour en créer un (ou un widget). Clic droit sur une icône : le menu complet de Windows. Chaque enclos a sa police de titre, sa taille, son style et son alignement, et peut masquer sa barre de titre. Verre dépoli, verre clair, Mica ou plein. |
-| **Îlot** | Une pilule, une encoche ou une barre en haut de l'écran : notifications, heure, morceau en cours, batterie, minuteur. Un clic ouvre des onglets : Heure (calendrier et agenda), Lecture (média + volume), Applis, Notifications (celles de Windows : lire, ouvrir, effacer), Minuteur (compte à rebours, Pomodoro, chronomètre), Étagère (fichiers déposés dessus), Presse-papiers, Contrôles (Wi-Fi, Bluetooth, mode sombre, luminosité, capture, verrouillage). Météo et performances du PC en option. Il peut remplacer la barre de volume et les bulles de notification de Windows, et se masquer quand une fenêtre est maximisée. |
-| **Dock** | Un dock à la macOS : applis gardées, Téléchargements et Corbeille, puis applis ouvertes avec un point (dans l'ordre d'ouverture, comme la barre des tâches), icônes déplaçables à la souris, effet loupe, aperçu des fenêtres au survol, pastilles (non lus, attention), un dock par écran. Clic droit sur une appli : ses éléments récents et les commandes natives de la fenêtre ; la Corbeille montre sa vraie icône vide ou pleine et peut être vidée, restaurée ou cachée du bureau. Il peut se masquer toujours, ou seulement si une fenêtre est maximisée. Il peut **remplacer la barre des tâches** de Windows — il héberge alors lui-même la **zone de notification** (icônes des applis, réseau, volume, heure). |
-| **Widgets** | Horloge analogique ou numérique, calendrier avec les événements d'un fichier ou lien `.ics`, mémo à cocher, performances du PC. |
-| **Mises à jour de tes applis** | Un onglet de l'îlot liste les mises à jour de tes applis installées (par winget), à installer une par une ou toutes ensemble dans un terminal visible, à masquer si tu n'en veux pas, et dit si Windows Update en a en attente. Il ne cherche que quand tu l'ouvres. |
-| **Performances** | CPU, GPU, RAM, VRAM, températures (celle du CPU, si la carte mère ne la donne pas à Windows, est lue dans LibreHardwareMonitor, Core Temp, HWiNFO ou MSI Afterburner quand l'un d'eux est ouvert), vitesses de téléchargement et d'envoi, avec de petites icônes animées — dans le dock, l'îlot ou un widget. Tu choisis quoi afficher. |
-| **Réglages** | Une fenêtre en verre dépoli avec des onglets, en français et en anglais. |
-| **Mises à jour** | Cherche les releases GitHub au démarrage puis toutes les 6 heures (désactivable), et installe une nouvelle version en un clic après avoir vérifié sa somme SHA-256. |
+| `Win + Alt + E` | Fait passer les enclos et les widgets devant tes fenêtres. Un clic à côté ou Échap les remet à leur place. |
+| `Win + Alt + X` | Cache ou montre les enclos. |
+| `Win + Alt + C` | Ouvre ou ferme le rabat, devant tes fenêtres. |
+| `Win + Alt + I` | Ouvre l'îlot. |
+| `Win + Alt + A` | Ouvre les notifications dans l'îlot. |
+| `Win + Alt + V` | Ouvre l'historique du presse-papiers dans l'îlot. |
+| `Win + Alt + O` | Ouvre les réglages. |
 
-## Compiler
+### Performances du PC
 
-1. Installe Rust depuis <https://rustup.rs> (chaîne **MSVC** par défaut). Si les « Build Tools » de Visual Studio
-   manquent, rustup les propose ; il faut la charge de travail **Développement Desktop en C++**
-   (elle apporte le linker et le SDK Windows qui intègre l'icône).
-2. Dans ce dossier :
+- Processeur, carte graphique, mémoire, températures et vitesse du réseau, dans le dock, l'îlot ou un widget.
+- Si Windows ne peut pas lire la température du processeur, Ferrisdesk la prend dans LibreHardwareMonitor, Core Temp, HWiNFO ou MSI Afterburner quand l'un d'eux est ouvert.
 
-   ```powershell
-   cargo build --release
-   ```
+Toute l'appli est en français et en anglais.
 
-3. Lance `target\release\ferrisdesk.exe`. Une icône apparaît dans la zone de notification ; son menu ouvre les réglages.
+## Tes fichiers
 
-Configuration requise : **Windows 10 version 2004 ou plus récent** (la fenêtre est exclue de la capture d'écran),
-**Windows 11 recommandé** (sur Windows 10, une bordure jaune peut apparaître autour de l'écran quand le rabat est ouvert).
+- Les fichiers d'un enclos groupe sont déplacés dans `%LOCALAPPDATA%\Ferrisdesk\Enclos`. Quand Ferrisdesk se ferme ou plante, ils reviennent sur le bureau, puis reprennent leur place au lancement suivant.
+- Les fichiers du rabat sont dans `%LOCALAPPDATA%\Ferrisdesk\Reserve`. Ils y restent quand Ferrisdesk est fermé.
+- Un enclos dossier ne déplace jamais rien.
+- Ctrl+Z dans l'Explorateur annule un déplacement. Un fichier du même nom est renommé, jamais écrasé.
 
-## Utilisation
+Si Ferrisdesk se ferme tout seul, `%LOCALAPPDATA%\Ferrisdesk\ferrisdesk.log` dit pourquoi.
 
-| Action | Résultat |
+## Ce qui va en ligne
+
+- **Mises à jour de Ferrisdesk :** il interroge GitHub au démarrage, puis toutes les 6 heures. Tu peux le désactiver. Rien ne s'installe sans ton clic, et la somme SHA-256 du fichier est vérifiée avant.
+- **Météo**, si tu l'actives : la position de ta ville est envoyée à open-meteo.com.
+- **Agenda**, si tu ajoutes un lien : Ferrisdesk le télécharge directement.
+- **Mises à jour des applis**, si tu t'en sers : ce sont winget et Windows Update qui cherchent.
+
+Il n'y a ni compte ni suivi.
+
+## Bon à savoir
+
+- Le rabat ne marche que sur l'écran principal. Le dock et l'îlot marchent sur tous.
+- Le dock reste en bas de l'écran.
+- Le dessin est fait par le processeur : compte quelques pour cent d'un cœur quand le rabat est ouvert sur un fond animé.
+- Si le rabat disparaît derrière le bureau, active *Toujours au-dessus des fenêtres* dans Réglages → Rabat.
+- `Win+D` peut cacher le rabat sur certaines versions de Windows. Clique sur l'icône près de l'horloge pour le ramener.
+- `ferrisdesk.exe --accueil` rouvre la fenêtre d'accueil.
+
+## Le compiler toi-même
+
+Il te faut [Rust](https://rustup.rs) (version MSVC) et la charge de travail *Développement Desktop en C++* des Build Tools de Visual Studio.
+
+```powershell
+git clone https://github.com/Ganonduff/ferrisdesk
+cd ferrisdesk
+cargo build --release
+```
+
+Le programme est `target\release\ferrisdesk.exe`.
+
+<details>
+<summary>Comment le code fonctionne</summary>
+
+Ferrisdesk utilise directement l'API Win32, sans bibliothèque d'interface. Les noms et les commentaires du code sont en français.
+
+- **Fond d'écran en direct sur le rabat.** Le rabat est une fenêtre transparente au-dessus du bureau, exclue de la capture d'écran (`SetWindowDisplayAffinity`). Quand il est ouvert, l'appli capture cette zone avec Windows.Graphics.Capture : elle obtient donc ce qu'il y a sous le rabat.
+- **Zone de notification.** Les applis envoient leurs icônes à la fenêtre nommée `Shell_TrayWnd`. Ferrisdesk en crée une devant celle de l'Explorateur, lit chaque message, puis le transmet : l'Explorateur garde ses icônes.
+- **Après un plantage.** Un deuxième `ferrisdesk.exe`, sans fenêtre, attend en arrière-plan. Si le premier s'arrête, il ramène la barre des tâches et les fichiers.
+
+| Fichier | Rôle |
 |---|---|
-| Survoler le coin | Le rabat se soulève un peu |
-| Tirer le coin vers le bas / la gauche | Ouvre ou referme la réserve ; le rabat suit la souris |
-| Déposer des fichiers sur le coin | Ils vont dans la réserve |
-| Double-clic sur un élément | L'ouvre |
-| Glisser un élément hors de la zone sombre | Le pose sur le bureau, dans un enclos, un dossier ou une appli, là où tu le lâches |
-| Premier lancement | Une fenêtre d'accueil demande quoi activer. `ferrisdesk.exe --accueil` la rouvre |
-| Ctrl + glisser une appli de l'îlot | La déplace, dans l'onglet Applis ou autour de l'heure |
-| Icône de la zone de notification | Clic gauche : ouvre / ferme le rabat. Clic droit : dossier de la réserve, enclos, îlot, dock, remplacement de la barre des tâches, réglages, quitter |
+| `main.rs`, `capture.rs`, `stash.rs` | rabat, capture en direct, fichiers de la réserve |
+| `enclos.rs`, `titre.rs`, `devant.rs` | enclos |
+| `dock.rs`, `trayhost.rs`, `panneau.rs` | dock, zone de notification, ses panneaux |
+| `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs` | îlot, notifications, volume |
+| `widgets.rs`, `agenda.rs` | widgets, agenda |
+| `sysinfo.rs`, `capteurs.rs`, `perf.rs` | mesures du PC et météo |
+| `logiciels.rs`, `update.rs` | mises à jour des applis et de Ferrisdesk |
+| `reglages.rs`, `config.rs`, `raccourcis.rs` | réglages, raccourcis clavier |
+| `gardien.rs` | remet Windows comme avant |
+| `render.rs` | dessin : formes, images, texte |
 
-Les fichiers sont réellement déplacés dans `%LOCALAPPDATA%\Ferrisdesk\Reserve`. Si l'app se ferme, rien n'est perdu.
-Les déplacements passent par le shell Windows : **Ctrl+Z dans l'Explorateur** les annule, et les doublons sont renommés au lieu d'être écrasés.
-Les enclos vivent dans `%LOCALAPPDATA%\Ferrisdesk\Enclos`. Quand Ferrisdesk se ferme **ou plante**, leurs fichiers reviennent sur le bureau
-et la barre des tâches de Windows réapparaît ; au lancement suivant, ils reprennent leur place. Les enclos liés à un dossier ne bougent pas.
-
-Si Ferrisdesk se ferme tout seul, `%LOCALAPPDATA%\Ferrisdesk\ferrisdesk.log` dit pourquoi
-(erreur interne, plantage, ou fermeture normale).
-
-## Comment ça marche (en bref)
-
-- **Fonds animés.** La fenêtre **ne s'attache pas** à la couche du fond d'écran (WorkerW), où dessinent les fonds animés.
-  C'est une fenêtre transparente gardée juste au-dessus du bureau, et **exclue de la capture d'écran**
-  (`SetWindowDisplayAffinity`). Pendant que le coin est survolé ou ouvert, l'app capture la zone avec
-  **Windows.Graphics.Capture** — elle est invisible pour la capture, donc elle obtient ce qu'il y a *dessous* : le fond animé.
-- **Zone de notification.** Les applis envoient leurs icônes à la fenêtre nommée `Shell_TrayWnd`. Ferrisdesk en crée une
-  devant celle de l'Explorateur, lit chaque message, puis le transmet tel quel — l'Explorateur garde donc toutes ses icônes
-  et rien n'est perdu si Ferrisdesk s'arrête. C'est la méthode des barres des tâches de remplacement.
-- **Barre des tâches.** Quand le dock la remplace, la barre de Windows est cachée (et remise exactement comme avant quand tu
-  décoches l'option ou que tu quittes). Si Ferrisdesk plante ou est tué,
-  un petit gardien (un deuxième `ferrisdesk.exe`, sans fenêtre) s'en charge.
-
-```
-src/main.rs      fenêtre principale, souris, glisser-déposer, menus, zone de notification
-src/capture.rs   capture en direct (Direct3D 11 + Windows.Graphics.Capture)
-src/render.rs    rendu logiciel : pli, icônes, texte (BGRA prémultiplié)
-src/stash.rs     dossier de la réserve, déplacements, icônes, démarrage auto, dossier de données
-src/enclos.rs    enclos : cadres de verre d'icônes sur le bureau
-src/ilot.rs      l'îlot
-src/bulles.rs    volume et bulles de Windows repris par l'îlot
-src/notifs.rs    les notifications de Windows, lues pour l'îlot
-src/dessins.rs   les icônes dessinées des raccourcis système
-src/dock.rs      le dock (et le remplacement de la barre des tâches)
-src/gardien.rs   remet Windows comme avant à la fermeture ou après un plantage
-src/trayhost.rs  hôte de la zone de notification
-src/widgets.rs   horloge, calendrier, mémo, performances
-src/sysinfo.rs   mesures du PC et météo ; src/perf.rs les dessine
-src/capteurs.rs  température du CPU lue dans un logiciel de capteurs
-src/glisser.rs   réception des glisser-déposer (l'icône suit la souris)
-src/update.rs    mises à jour depuis les releases GitHub
-src/vitrine.rs   dessine l'image ci-dessus (tests seulement)
-src/reglages.rs  fenêtre de réglages
-assets/          icône (make_icon.py la dessine : Python pur, sans dépendance)
-docs/            le site GitHub Pages
-```
-
-## Limites connues
-
-- Le rabat fonctionne sur l'écran principal pour l'instant ; docks et îlots existent sur chaque écran.
-- Le rendu se fait sur le processeur : quelques pourcents d'un cœur quand le rabat est ouvert (fond animé).
-- Si le rabat disparaît derrière le bureau (selon la version de Windows et ton programme de fonds animés), active
-  **Toujours au-dessus des fenêtres** dans Réglages → Général.
-- `Win+D` peut masquer le rabat sur certaines versions de Windows : clique l'icône de notification pour le faire revenir.
-
-## À propos du nom
-
-*Ferris* est la mascotte non officielle de la communauté Rust ; *desk*, c'est le bureau. Ferrisdesk est un projet personnel
-indépendant, **sans lien avec le projet Rust ni la Rust Foundation**. Ferrisdesk lit seulement ce que Windows affiche à l'écran.
+</details>
 
 ## Licence
 
-**Gratuit pour un usage personnel et non commercial. Tous les autres droits sont réservés.** Tu peux utiliser les versions
-publiées ici, lire le code et le compiler pour toi, mais pas vendre ni redistribuer Ferrisdesk, ni réutiliser son code,
-sans permission. Le texte complet est dans [LICENSE](LICENSE).
+Gratuit pour un usage personnel et non commercial. Tu peux lire le code et le compiler pour toi, mais pas vendre ni
+redistribuer Ferrisdesk, ni réutiliser son code, sans permission. Tous les autres droits sont réservés : voir [LICENSE](LICENSE).
+
+*Ferris* est la mascotte non officielle de la communauté Rust. Ferrisdesk est un projet personnel, sans lien avec le
+projet Rust ni la Rust Foundation.

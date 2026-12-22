@@ -27,7 +27,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{self, IlotCouleur, IlotPosition, IlotStyle};
+use crate::config::{self, Couleur, IlotPosition, IlotStyle};
 use crate::extras::{self, Controls, Mode, Timer, TimerEvent};
 use crate::i18n::{langue, tr};
 use crate::media::{self, Cmd, Media};
@@ -60,12 +60,12 @@ const ANNONCE_MS: u128 = 6000;
 const P_LECTURE: u8 = 0;
 const P_MINUTEUR: u8 = 1;
 const P_ETAGERE: u8 = 2;
-const P_PRESSE: u8 = 3;
+pub const P_PRESSE: u8 = 3;
 const P_CONTROLES: u8 = 4;
 const P_APPLIS: u8 = 5;
 const P_METEO: u8 = 6;
 const P_MAJ: u8 = 7;
-const P_NOTIFS: u8 = 8;
+pub const P_NOTIFS: u8 = 8;
 const P_CACHEES: u8 = 9;
 const P_HEURE: u8 = 10;
 
@@ -237,6 +237,8 @@ struct Island {
     vol: (f32, bool),
     media: Media,
     hidden: bool,
+    /// Ouvert par un raccourci : il se montre même devant une appli en plein écran.
+    demande: bool,
     /// Nombre de mesures de performances qui tiennent dans l'îlot replié.
     perf_max: usize,
     /// Une fenêtre est maximisée sur cet écran.
@@ -352,9 +354,14 @@ pub fn peut_annoncer() -> bool {
 /// Ouvre l'onglet Notifications de l'îlot (celui de l'écran de la souris). Faux si
 /// l'îlot ou ses notifications sont désactivés.
 pub fn ouvrir_notifs() -> bool {
-    let c = config::get();
+    ouvrir(Some(P_NOTIFS), false)
+}
+
+/// Ouvre l'îlot de l'écran où est la souris, sur cette page (`None` : celle d'avant).
+/// `bascule` : s'il y est déjà, il se referme. Faux si l'îlot ou cette page sont désactivés.
+pub fn ouvrir(page: Option<u8>, bascule: bool) -> bool {
     let tous = ilots();
-    if !c.ilot || !c.ilot_notifs || tous.is_empty() {
+    if !config::get().ilot || tous.is_empty() {
         return false;
     }
     let mut p = POINT::default();
@@ -364,10 +371,34 @@ pub fn ouvrir_notifs() -> bool {
     let ici = IL.with(|s| s.try_borrow().ok().and_then(|g| g.iter().find(|i| unsafe { PtInRect(&i.mon, p) }.as_bool()).map(|i| i.hwnd)));
     let _p = pour(ici.unwrap_or(tous[0]));
     with(|i| {
-        i.page = P_NOTIFS;
+        let page = page.unwrap_or(i.page);
+        if !i.pages().iter().any(|x| x.0 == page) {
+            return false;
+        }
+        if bascule && i.expanded && i.page == page {
+            i.expanded = false;
+            i.left_at = Some(Instant::now());
+            i.start_anim();
+            return true;
+        }
+        i.page = page;
+        i.annonce = None;
+        i.preparer();
+        i.demande = true;
         i.hold_open(8);
-    });
-    true
+        i.slow_tick(); // il était peut-être caché par une appli en plein écran
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Repasse devant les autres fenêtres « toujours visibles ».
+pub(crate) fn remonter() {
+    for h in ilots() {
+        unsafe {
+            let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
 }
 
 /// Les icônes de la zone de notification ont changé (onglet Applis cachées).
@@ -478,6 +509,7 @@ impl Island {
             vol: media::volume().unwrap_or((0.5, false)),
             media: media::current(),
             hidden: false,
+            demande: false,
             perf_max: usize::MAX,
             maximisee: false,
             rentre: 0.0,
@@ -677,20 +709,14 @@ fn look() -> Look {
 }
 
 /// Les couleurs d'un fond (îlot ou dock) et de ce qui s'écrit dessus.
-pub(crate) fn look_de(couleur: IlotCouleur, opacite: u32) -> Look {
-    let a = opacite as f32 / 100.0;
-    let accent = reglages::accent();
+pub(crate) fn look_de(couleur: Couleur, opacite: u32) -> Look {
+    let (alpha, blanc) = (opacite as f32 / 100.0, [255, 255, 255]);
     match couleur {
-        IlotCouleur::Noir => Look { bg: [0, 0, 0], alpha: a, fg: [255, 255, 255], accent },
-        IlotCouleur::Graphite => Look { bg: [42, 42, 46], alpha: a, fg: [255, 255, 255], accent },
-        IlotCouleur::Clair => Look { bg: [246, 246, 248], alpha: a, fg: [22, 22, 26], accent },
-        IlotCouleur::Accent => Look {
-            bg: [(accent[0] as f32 * 0.55) as u8, (accent[1] as f32 * 0.55) as u8, (accent[2] as f32 * 0.55) as u8],
-            alpha: a,
-            fg: [255, 255, 255],
-            accent: [255, 255, 255],
-        },
-        IlotCouleur::Translucide => Look { bg: [16, 16, 20], alpha: a * 0.55, fg: [255, 255, 255], accent },
+        // Noir pur : l'encoche se confond avec le bord de l'écran.
+        Couleur::Noir => Look { bg: [0, 0, 0], alpha, fg: blanc, accent: reglages::accent() },
+        Couleur::Graphite | Couleur::Clair => Look { bg: couleur.rgb(), alpha, fg: couleur.texte(), accent: reglages::accent() },
+        // Sur un fond coloré, la couleur d'accent se verrait mal.
+        _ => Look { bg: couleur.rgb(), alpha, fg: blanc, accent: blanc },
     }
 }
 
@@ -731,19 +757,20 @@ impl Island {
     /// Onglets du panneau (selon les options).
     fn pages(&self) -> Vec<(u8, char)> {
         let cfg = config::get();
-        let mut v = vec![(P_HEURE, IC_HEURE), (P_LECTURE, IC_HOME), (P_APPLIS, IC_APPS)];
+        // Les plus consultés d'abord.
+        let mut v = Vec::new();
         if cfg.ilot_notifs {
             v.push((P_NOTIFS, IC_NOTIF));
         }
-        v.push((P_MINUTEUR, IC_TIMER));
+        if cfg.ilot_meteo {
+            v.push((P_METEO, IC_CLOUD));
+        }
+        v.extend([(P_HEURE, IC_HEURE), (P_APPLIS, IC_APPS), (P_LECTURE, IC_HOME), (P_MINUTEUR, IC_TIMER)]);
         if cfg.ilot_etagere {
             v.push((P_ETAGERE, IC_SHELF));
         }
         if cfg.ilot_presse {
             v.push((P_PRESSE, IC_CLIP));
-        }
-        if cfg.ilot_meteo {
-            v.push((P_METEO, IC_CLOUD));
         }
         // Les applis cachées de la zone de notification, quand le dock ne les montre pas.
         if trayhost::running() && !(cfg.dock && cfg.dock_zone) {
@@ -848,10 +875,15 @@ impl Island {
         for i in 0..nl.min(40) {
             out.push((100 + i as u8, 20.0 * k));
         }
-        // La cloche, juste à gauche de l'heure.
+        // La cloche puis la météo, à gauche de la date et de l'heure.
         if cfg.ilot_notifs {
             let n = notifs::compte().0;
             out.push((10, 16.0 * k + if n > 0 { 4.0 * k + self.text.measure(&nombre(n), 12.0 * k) } else { 0.0 }));
+        }
+        if cfg.ilot_meteo {
+            if let Some(m) = crate::sysinfo::meteo() {
+                out.push((8, 22.0 * k + self.bold.measure(&format!("{:.0}°", m.temp), 12.5 * k)));
+            }
         }
         out.push((2, self.bold.measure(&clock, 13.0 * k)));
         for i in nl..self.pill_apps.len().min(40) {
@@ -863,11 +895,6 @@ impl Island {
         }
         if cfg.ilot_etagere && !self.shelf.is_empty() {
             out.push((6, 20.0 * k + self.text.measure(&self.shelf.len().to_string(), 12.0 * k)));
-        }
-        if cfg.ilot_meteo {
-            if let Some(m) = crate::sysinfo::meteo() {
-                out.push((8, 22.0 * k + self.bold.measure(&format!("{:.0}°", m.temp), 12.5 * k)));
-            }
         }
         if cfg.ilot_maj {
             let n = logiciels::etat().compte();
@@ -894,7 +921,7 @@ impl Island {
             let tient = if barre {
                 // À droite de l'heure, elle-même au milieu.
                 let h = out.iter().position(|i| i.0 == 2).unwrap_or(0);
-                let droite = largeur(&out, &|c| matches!(c, 3 | 5 | 6 | 8 | 9 | 12)) + largeur(&out[h..], &|c| c >= 100);
+                let droite = largeur(&out, &|c| matches!(c, 3 | 5 | 6 | 9 | 12)) + largeur(&out[h..], &|c| c >= 100);
                 droite + out[h].1 / 2.0 + 24.0 * k < ecran / 2.0
             } else {
                 largeur(&out, &|_| true) + 100.0 * k < ecran
@@ -969,7 +996,9 @@ impl Island {
             Languette::Annonce => {
                 let Some((_, n)) = self.annonce.clone() else { return };
                 let r = (x + 4.0 * k, bas, w - 8.0 * k, h - 4.0 * k);
-                if self.hover_act == Some(Act::Ouvrir(P_NOTIFS)) {
+                // Un clic fait la même chose que sur la notification de Windows.
+                let act = Act::NotifOuvrir(n.id);
+                if self.hover_act == Some(act) {
                     self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 12.0 * k, lk.fg, 0.09 * op);
                 }
                 self.icone_notif(&n, x + 14.0 * k, cy - 12.0 * k, 24.0 * k, op, lk);
@@ -982,7 +1011,7 @@ impl Island {
                     self.label(true, tx, cy - 16.5 * k, &titre, 12.5 * k, lk.fg, op);
                     self.label(false, tx, cy - 0.5 * k, &texte, 11.5 * k, lk.fg, 0.8 * op);
                 }
-                self.buttons.push((r, Act::Ouvrir(P_NOTIFS)));
+                self.buttons.push((r, act));
             }
         }
     }
@@ -1146,7 +1175,8 @@ impl Island {
             self.last_app = a.clone();
         }
         let quiet = fg.as_ref().is_some_and(|a| cfg.ilot_discret.contains(a));
-        let hide = quiet || (cfg.ilot_plein_ecran && fullscreen_app(&self.mon));
+        self.demande &= self.expanded;
+        let hide = !self.demande && (quiet || (cfg.ilot_plein_ecran && fullscreen_app(&self.mon)));
         if hide != self.hidden {
             self.hidden = hide;
             unsafe {
@@ -1280,6 +1310,7 @@ impl Island {
             Act::NotifOuvrir(id) => {
                 notifs::ouvrir(id);
                 self.expanded = false;
+                self.annonce = None;
             }
             Act::NotifRetirer(id) => notifs::retirer(id),
             Act::NotifsVider => notifs::tout_retirer(),
@@ -1603,17 +1634,17 @@ impl Island {
         let items = self.items();
         let cy = bar_h / 2.0;
         let cw = self.canvas.w as f32;
-        let right: Vec<(u8, f32)> = items.iter().copied().filter(|i| matches!(i.0, 3 | 5 | 6 | 8 | 9 | 12)).collect();
+        let right: Vec<(u8, f32)> = items.iter().copied().filter(|i| matches!(i.0, 3 | 5 | 6 | 9 | 12)).collect();
         let mut rx = cw - 16.0 * k - right.iter().map(|i| i.1 + 14.0 * k).sum::<f32>() + 14.0 * k;
         self.draw_row(lk, &right, &mut rx, cy, 14.0 * k, 1.0);
         for it in items.iter().filter(|i| matches!(i.0, 1 | 7)) {
             let mut x = 16.0 * k;
             self.draw_row(lk, &[*it], &mut x, cy, 0.0, 1.0);
         }
-        // Au centre : l'heure, la cloche et les applis épinglées de chaque côté.
+        // Au centre : l'heure, la cloche, la météo et les applis épinglées de chaque côté.
         if let Some(h) = items.iter().position(|i| i.0 == 2) {
             let gap = 14.0 * k;
-            let autour = |v: &[(u8, f32)]| v.iter().copied().filter(|i| i.0 == 10 || i.0 >= 100).collect::<Vec<_>>();
+            let autour = |v: &[(u8, f32)]| v.iter().copied().filter(|i| matches!(i.0, 8 | 10) || i.0 >= 100).collect::<Vec<_>>();
             let mut centre = autour(&items[..h]);
             let mut x = (cw - items[h].1) / 2.0 - centre.iter().map(|i| i.1 + gap).sum::<f32>();
             centre.push(items[h]);
@@ -2160,7 +2191,7 @@ impl Island {
     fn page_apps(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
         let k = self.k;
         let (cx, cy, cw, _ch) = c;
-        let apps = config::get().ilot_apps;
+        let apps = config::get().ilot_apps.clone();
         let cell = 66.0 * k;
         let cols = ((cw / cell).floor() as usize).max(1);
         let gx = (cw - cols as f32 * cell) / 2.0;
@@ -2839,6 +2870,7 @@ fn island_menu(hwnd: HWND) {
     let mut entries: Vec<(u32, String, bool)> = Vec::new();
     if !app.is_empty() {
         entries.push((3, quiet_label, quiet));
+        entries.push((0, String::new(), false));
     }
     entries.push((1, tr("Réglages de l'îlot…", "Island settings…").into(), false));
     entries.push((2, tr("Masquer l'îlot", "Hide the island").into(), false));
@@ -2846,7 +2878,11 @@ fn island_menu(hwnd: HWND) {
         let Ok(m) = CreatePopupMenu() else { return };
         for (id, label, checked) in &entries {
             let wl: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-            let flags = if *checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let flags = match (*id, *checked) {
+                (0, _) => MF_SEPARATOR,
+                (_, true) => MF_STRING | MF_CHECKED,
+                _ => MF_STRING,
+            };
             let _ = AppendMenuW(m, flags, *id as usize, windows::core::PCWSTR(wl.as_ptr()));
         }
         let cmd = suivre_menu(hwnd, m);
@@ -2862,7 +2898,7 @@ fn island_menu(hwnd: HWND) {
                 });
                 reglages::refresh();
             }
-            1 => reglages::open_tab(3),
+            1 => reglages::open_tab(reglages::onglet::ILOT),
             2 => {
                 config::update(|c| c.ilot = false);
                 // L'îlot se détruit hors de sa propre procédure.
@@ -3256,7 +3292,7 @@ mod tests {
         notifs::tests::exemples();
         let faire = |nom: &str, page: Option<u8>, f: &dyn Fn(&mut config::Config), g: &dyn Fn(&mut Island)| {
             config::update(|c| {
-                *c = config::Config { ilot_meteo: true, ilot_taille: 140, ilot_date: true, ilot_couleur: IlotCouleur::Graphite, ilot_opacite: 80, ..Default::default() };
+                *c = config::Config { ilot_meteo: true, ilot_taille: 140, ilot_date: true, ilot_couleur: Couleur::Graphite, ilot_opacite: 80, ..Default::default() };
                 c.ilot_pilule_droite = vec!["sys:calc".into()];
                 f(c);
             });
@@ -3280,6 +3316,8 @@ mod tests {
         let rien = |_: &mut config::Config| {};
         let b = faire("onglet_heure", Some(P_HEURE), &rien, &|_| {});
         assert!(b.iter().any(|b| b.1 == Act::Mois(1)));
+        let onglets: Vec<u8> = b.iter().filter_map(|b| if let Act::Tab(p) = b.1 { Some(p) } else { None }).collect();
+        assert_eq!(onglets, [P_NOTIFS, P_METEO, P_HEURE, P_APPLIS, P_LECTURE, P_MINUTEUR, P_ETAGERE, P_PRESSE, P_MAJ, P_CONTROLES]);
         let b = faire("onglet_notifs", Some(P_NOTIFS), &rien, &|i| i.hover_act = Some(Act::NotifOuvrir(2)));
         assert_eq!(b.iter().filter(|b| matches!(b.1, Act::NotifRetirer(_))).count(), 4);
         for (nom, p) in [("lecture", P_LECTURE), ("applis", P_APPLIS), ("meteo", P_METEO), ("controles", P_CONTROLES), ("minuteur", P_MINUTEUR)] {
@@ -3304,13 +3342,18 @@ mod tests {
         crate::sysinfo::exemple_meteo();
         faire("onglet_meteo2", Some(P_METEO), &rien, &|_| {});
         faire("onglet_meteo_petit", Some(P_METEO), &|c| c.ilot_taille = 100, &|_| {});
-        faire("onglet_lecture_vide", Some(P_LECTURE), &|c| (c.ilot_media, c.ilot_couleur) = (false, IlotCouleur::Clair), &|i| i.media = Media::default());
+        faire("onglet_lecture_vide", Some(P_LECTURE), &|c| (c.ilot_media, c.ilot_couleur) = (false, Couleur::Clair), &|i| i.media = Media::default());
         for (nom, s) in [("pilule", IlotStyle::Pilule), ("encoche", IlotStyle::Encoche), ("barre", IlotStyle::Barre)] {
             notifs::tests::exemples();
             let b = faire(nom, None, &|c| c.ilot_style = s, &|_| {});
             // La cloche est à gauche de l'heure.
             let x = |p| b.iter().find(|b| b.1 == Act::Ouvrir(p)).unwrap().0 .0;
             assert!(x(P_NOTIFS) < x(P_HEURE));
+            // La météo, entre les deux.
+            crate::sysinfo::exemple_meteo();
+            let b = faire(&format!("meteo_{nom}"), None, &|c| c.ilot_style = s, &|_| {});
+            let x = |p| b.iter().find(|b| b.1 == Act::Ouvrir(p)).unwrap().0 .0;
+            assert!(x(P_NOTIFS) < x(P_METEO) && x(P_METEO) < x(P_HEURE));
         }
         crate::sysinfo::simuler(crate::perf::tests::exemple());
         for (nom, s) in [("perf_pilule", IlotStyle::Pilule), ("perf_encoche", IlotStyle::Encoche), ("perf_barre", IlotStyle::Barre)] {
@@ -3340,7 +3383,7 @@ mod tests {
         for (nom, style) in [("pilule", IlotStyle::Pilule), ("encoche", IlotStyle::Encoche), ("barre", IlotStyle::Barre)] {
             let b = faire(&format!("annonce_{nom}"), None, &|c| c.ilot_style = style, &|i| i.annonce = Some((Instant::now(), notifs::liste()[0].clone())));
             // Sous l'îlot, pas sur sa ligne.
-            assert!(b.iter().any(|b| b.1 == Act::Ouvrir(P_NOTIFS) && b.0 .1 > 30.0));
+            assert!(b.iter().any(|b| matches!(b.1, Act::NotifOuvrir(_)) && b.0 .1 > 30.0));
             faire(&format!("volume_{nom}"), None, &|c| c.ilot_style = style, &|i| (i.vol, i.vol_flash) = ((0.62, false), Some(Instant::now())));
         }
         faire("deplace", Some(P_APPLIS), &rien, &|i| i.deplace = Some(Deplace { id: "sys:explorer".into(), pilule: false, x: 470.0, y: 150.0 }));
@@ -3377,7 +3420,7 @@ mod tests {
         };
         poser(&mut i);
         let place = |i: &Island, a: Act| i.buttons.iter().find(|b| b.1 == a).map(|b| (b.0 .0 + b.0 .2 / 2.0, b.0 .1 + b.0 .3 / 2.0)).unwrap();
-        let cotes = || (config::get().ilot_pilule_gauche, config::get().ilot_pilule_droite);
+        let cotes = || (config::get().ilot_pilule_gauche.clone(), config::get().ilot_pilule_droite.clone());
         // L'Explorateur passe avant le Bureau, puis à gauche de l'heure, puis tout au bout.
         i.deplace = Some(Deplace { id: "sys:explorer".into(), pilule: true, x: 0.0, y: 0.0 });
         let (x, y) = place(&i, Act::PillApp(1));
@@ -3394,11 +3437,11 @@ mod tests {
         // Dans l'onglet Applis : la première va à la place de la troisième.
         (i.page, i.expanded, i.open.x) = (P_APPLIS, true, 100.0);
         poser(&mut i);
-        let avant = config::get().ilot_apps;
+        let avant = config::get().ilot_apps.clone();
         i.deplace = Some(Deplace { id: avant[0].clone(), pilule: false, x: 0.0, y: 0.0 });
         let (x, y) = place(&i, Act::App(2));
         i.deplacer(x, y);
-        let apres = config::get().ilot_apps;
+        let apres = config::get().ilot_apps.clone();
         assert_eq!((apres[2].clone(), apres.len()), (avant[0].clone(), avant.len()));
         // Un raccourci système retiré d'un ancien fichier de réglages revient.
         assert!(config::APPLIS_SYSTEME.iter().all(|id| apres.iter().any(|a| a == id)));
@@ -3490,6 +3533,56 @@ mod tests {
             (i.hover, i.left_at) = (true, None);
             vivre(&mut i, 800);
             assert_eq!(i.rentre, 0.0);
+        }
+    }
+
+    /// Un vrai îlot, ouvert puis refermé par ses raccourcis (visible 2 s) :
+    /// `cargo test ouvrir_reel -- --ignored` (LOCALAPPDATA doit désigner un dossier d'essai.)
+    #[test]
+    #[ignore]
+    fn ouvrir_reel() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        config::update(|c| *c = config::Config::default());
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        assert!(!ouvrir(None, true), "pas encore d'îlot");
+        create(&ecrans::tous()[0].cle);
+        let h = ilots()[0];
+        let _p = pour(h);
+        let etat = || with(|i| (i.expanded, i.page)).unwrap();
+        let attendre = |ms: u64| {
+            let t = Instant::now();
+            let mut m = MSG::default();
+            while t.elapsed() < Duration::from_millis(ms) {
+                unsafe {
+                    while PeekMessageW(&mut m, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(ouvrir(Some(P_PRESSE), true));
+        attendre(700);
+        assert_eq!(etat(), (true, P_PRESSE));
+        // Un autre raccourci change de page, sans refermer ; le même referme.
+        assert!(ouvrir(Some(P_NOTIFS), true));
+        assert_eq!(etat(), (true, P_NOTIFS));
+        assert!(ouvrir(None, true));
+        attendre(500);
+        assert_eq!(etat(), (false, P_NOTIFS));
+        // Caché par une appli en plein écran : il se montre quand même.
+        with(|i| i.hidden = true);
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
+            assert!(ouvrir(None, true) && IsWindowVisible(h).as_bool());
+        }
+        // Page désactivée.
+        config::update(|c| c.ilot_presse = false);
+        assert!(!ouvrir(Some(P_PRESSE), true));
+        unsafe {
+            let _ = DestroyWindow(h);
         }
     }
 

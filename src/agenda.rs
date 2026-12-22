@@ -240,7 +240,7 @@ pub fn events(from: i64, to: i64) -> Vec<Event> {
 /// Relit la source si elle est vieille de plus de 30 minutes (ou si `force`).
 /// `notify` reçoit `msg` quand c'est fait.
 pub fn refresh(force: bool, notify: HWND, msg: u32) {
-    let src = config::get().agenda_source;
+    let src = config::get().agenda_source.clone();
     if src.trim().is_empty() {
         return;
     }

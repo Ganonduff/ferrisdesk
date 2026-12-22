@@ -13,7 +13,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::dock::{activate, win_title};
-use crate::enclos::{apply_glass, Teinte};
+use crate::config::{Couleur, Effet};
+use crate::enclos::apply_glass;
 use crate::render::{Canvas, Text};
 use crate::{ecrans, Surface};
 
@@ -91,7 +92,7 @@ fn creer() {
         let Ok(hwnd) = CreateWindowExW(ex, w!("FerrisdeskApercu"), w!(""), WS_POPUP | WS_THICKFRAME, 0, 0, 10, 10, HWND::default(), HMENU::default(), hinst, None) else {
             return;
         };
-        apply_glass(hwnd, Teinte::Sombre);
+        apply_glass(hwnd, Couleur::Noir, Effet::VerreDepoli);
         A.with(|a| {
             *a.borrow_mut() = Some(Apercu {
                 hwnd,

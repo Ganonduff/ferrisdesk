@@ -3,6 +3,9 @@
 
 use std::collections::HashMap;
 use std::f32::consts::FRAC_1_SQRT_2;
+use std::sync::{Arc, Mutex};
+
+use ab_glyph::{Font, FontVec, ScaleFont};
 
 pub struct Canvas {
     pub w: i32,
@@ -50,8 +53,6 @@ impl Canvas {
         );
     }
 
-    /// Mélange d'un pixel déjà prémultiplié, avec une opacité globale.
-    #[inline]
     /// Reflets d'une vitre : lumière en haut, bande oblique, bords brillants.
     pub fn reflets(&mut self, s: f32) {
         let (w, h) = (self.w as f32, self.h as f32);
@@ -77,6 +78,8 @@ impl Canvas {
         }
     }
 
+    /// Mélange d'un pixel déjà prémultiplié, avec une opacité globale.
+    #[inline]
     pub fn blend_premul(&mut self, x: i32, y: i32, s: u32, op: f32) {
         if x < 0 || y < 0 || x >= self.w || y >= self.h {
             return;
@@ -128,7 +131,6 @@ impl Canvas {
         }
     }
 
-    /// Trait antialiasé d'épaisseur `w`, aux bouts arrondis.
     /// Rectangle collé par le haut à autre chose : seuls les coins du bas sont arrondis.
     pub fn fill_bas_arrondi(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, rgb: [u8; 3], a: f32) {
         let r = r.min(w / 2.0).min(h).max(0.0);
@@ -148,6 +150,7 @@ impl Canvas {
         }
     }
 
+    /// Trait antialiasé d'épaisseur `w`, aux bouts arrondis.
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, rgb: [u8; 3], a: f32) {
         let r = w / 2.0;
         let (minx, maxx) = (x0.min(x1) - r - 1.0, x0.max(x1) + r + 1.0);
@@ -287,11 +290,80 @@ pub fn draw_fold(c: &mut Canvas, d: f32, scale: f32, capture: Option<&[u8]>, fli
 }
 
 // ---------------------------------------------------------------------------
-// Texte (police système chargée avec fontdue)
+// Texte (polices de Windows, lues avec ab_glyph)
+
+/// Un caractère dessiné à une taille donnée.
+struct Glyphe {
+    avance: f32,
+    /// Coin haut-gauche de l'image par rapport au point d'écriture (y vers le bas).
+    x: f32,
+    y: f32,
+    w: usize,
+    h: usize,
+    couverture: Vec<u8>,
+}
+
+/// Une police et ses caractères déjà dessinés, communs à toutes les fenêtres.
+struct Police {
+    font: FontVec,
+    cache: HashMap<(char, u32), Glyphe>,
+}
+
+/// Au-delà, on repart de zéro (les animations de taille en créent beaucoup).
+const GLYPHES_MAX: usize = 3000;
+
+/// Polices ouvertes, par nom de fichier : une seule copie pour tout le programme.
+static POLICES: Mutex<Vec<(String, Arc<Mutex<Police>>)>> = Mutex::new(Vec::new());
+
+impl Police {
+    fn ouvrir(fichier: &str) -> Option<Arc<Mutex<Police>>> {
+        let mut l = POLICES.lock().ok()?;
+        if let Some((_, p)) = l.iter().find(|(n, _)| n == fichier) {
+            return Some(p.clone());
+        }
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        let octets = std::fs::read(format!("{windir}\\Fonts\\{fichier}")).ok()?;
+        let p = Arc::new(Mutex::new(Police { font: FontVec::try_from_vec(octets).ok()?, cache: HashMap::new() }));
+        l.push((fichier.to_string(), p.clone()));
+        Some(p)
+    }
+
+    /// Échelle d'ab_glyph (hauteur de ligne) pour une taille `px` du cadratin.
+    fn echelle(&self, px: f32) -> f32 {
+        px * self.font.height_unscaled() / self.font.units_per_em().unwrap_or(2048.0)
+    }
+
+    fn ascent(&self, px: f32) -> f32 {
+        self.font.as_scaled(self.echelle(px)).ascent()
+    }
+
+    fn glyphe(&mut self, ch: char, px: f32) -> &Glyphe {
+        if self.cache.len() > GLYPHES_MAX {
+            self.cache.clear();
+        }
+        let echelle = self.echelle(px);
+        let font = &self.font;
+        self.cache.entry((ch, (px * 10.0) as u32)).or_insert_with(|| {
+            let id = font.glyph_id(ch);
+            let avance = font.as_scaled(echelle).h_advance(id);
+            let mut g = Glyphe { avance, x: 0.0, y: 0.0, w: 0, h: 0, couverture: Vec::new() };
+            if let Some(o) = font.outline_glyph(id.with_scale(echelle)) {
+                let b = o.px_bounds();
+                (g.x, g.y, g.w, g.h) = (b.min.x, b.min.y, b.width() as usize, b.height() as usize);
+                g.couverture = vec![0; g.w * g.h];
+                o.draw(|x, y, c| {
+                    if let Some(p) = g.couverture.get_mut(y as usize * g.w + x as usize) {
+                        *p = (c * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                });
+            }
+            g
+        })
+    }
+}
 
 pub struct Text {
-    font: Option<fontdue::Font>,
-    cache: HashMap<(char, u32), (fontdue::Metrics, Vec<u8>)>,
+    police: Option<Arc<Mutex<Police>>>,
 }
 
 impl Text {
@@ -301,53 +373,43 @@ impl Text {
 
     /// Police système au choix (la première trouvée), ex. Segoe UI Semibold.
     pub fn with_fonts(files: &[&str]) -> Self {
-        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-        let font = files.iter().find_map(|f| {
-            let bytes = std::fs::read(format!("{windir}\\Fonts\\{f}")).ok()?;
-            fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()
-        });
-        Self { font, cache: HashMap::new() }
+        Self { police: files.iter().find_map(|f| Police::ouvrir(f)) }
     }
 
-    fn glyph(&mut self, ch: char, px: f32) -> Option<&(fontdue::Metrics, Vec<u8>)> {
-        let font = self.font.as_ref()?;
-        let key = (ch, (px * 10.0) as u32);
-        Some(self.cache.entry(key).or_insert_with(|| font.rasterize(ch, px)))
+    fn police(&self) -> Option<std::sync::MutexGuard<'_, Police>> {
+        self.police.as_ref()?.lock().ok()
     }
 
     /// Hauteur au-dessus de la ligne de base, pour cette taille.
     pub fn ascent(&self, px: f32) -> f32 {
-        self.font.as_ref().and_then(|f| f.horizontal_line_metrics(px)).map(|m| m.ascent).unwrap_or(px * 0.8)
+        self.police().map(|p| p.ascent(px)).unwrap_or(px * 0.8)
     }
 
     pub fn measure(&mut self, s: &str, px: f32) -> f32 {
-        s.chars().filter_map(|ch| self.glyph(ch, px).map(|g| g.0.advance_width)).sum()
+        let Some(mut p) = self.police() else { return 0.0 };
+        s.chars().map(|ch| p.glyphe(ch, px).avance).sum()
     }
 
     /// Dessine `s` avec le haut du texte en `y`.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, c: &mut Canvas, x: f32, y: f32, s: &str, px: f32, rgb: [u8; 3], op: f32, clip: &dyn Fn(i32, i32) -> bool) {
-        let ascent = self
-            .font
-            .as_ref()
-            .and_then(|f| f.horizontal_line_metrics(px))
-            .map(|m| m.ascent)
-            .unwrap_or(px * 0.8);
-        let baseline = y + ascent;
+        let Some(mut p) = self.police() else { return };
+        let base = y + p.ascent(px);
         let mut pen = x;
         for ch in s.chars() {
-            let Some((m, bmp)) = self.glyph(ch, px) else { continue };
-            let gx = (pen + m.xmin as f32).round() as i32;
-            let gy = (baseline - m.height as f32 - m.ymin as f32).round() as i32;
-            for j in 0..m.height {
-                for i in 0..m.width {
-                    let cov = bmp[j * m.width + i] as f32 / 255.0;
+            let g = p.glyphe(ch, px);
+            let gx = (pen + g.x).round() as i32;
+            let gy = (base + g.y).round() as i32;
+            for j in 0..g.h {
+                for i in 0..g.w {
+                    let cov = g.couverture[j * g.w + i] as f32 / 255.0;
                     let (px_, py_) = (gx + i as i32, gy + j as i32);
                     if cov > 0.0 && clip(px_, py_) {
                         c.blend(px_, py_, rgb, cov * op);
                     }
                 }
             }
-            pen += m.advance_width;
+            pen += g.avance;
         }
     }
 
@@ -408,4 +470,35 @@ pub fn enregistrer(c: &Canvas, nom: &str) {
     v.extend(c.h.to_le_bytes());
     v.extend(fond.px.iter().flat_map(|p| p.to_le_bytes()));
     std::fs::write(format!("{dossier}/{nom}.raw"), v).unwrap();
+}
+
+#[cfg(test)]
+mod tests_memoire {
+    use super::*;
+
+    fn prive() -> f64 {
+        use windows::Win32::System::ProcessStatus::*;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        unsafe {
+            GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, m.cb).unwrap();
+        }
+        m.PrivateUsage as f64 / 1048576.0
+    }
+
+    /// Ce que coûte chaque police : `cargo test --release memoire_polices -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn memoire_polices() {
+        for f in ["segoeui.ttf", "seguisb.ttf", "segoeuib.ttf", "SegoeIcons.ttf", "segmdl2.ttf", "seguisym.ttf"] {
+            let a = prive();
+            let t0 = std::time::Instant::now();
+            let t = Text::with_fonts(&[f]);
+            println!("{f} : {:.1} Mo, {} ms", prive() - a, t0.elapsed().as_millis());
+            let b = prive();
+            let t2 = Text::with_fonts(&[f]);
+            println!("   deuxieme fois : {:.1} Mo", prive() - b);
+            drop((t, t2));
+        }
+    }
 }

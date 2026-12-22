@@ -11,6 +11,7 @@ mod bulles;
 mod bureau;
 mod capture;
 mod capteurs;
+mod action_notif;
 mod agenda;
 mod apercu;
 mod appmenu;
@@ -18,6 +19,7 @@ mod appid;
 mod config;
 mod corbeille;
 mod demarrer;
+mod devant;
 mod dessins;
 mod dock;
 mod ecrans;
@@ -36,12 +38,14 @@ mod panneau;
 mod pastilles;
 mod perf;
 mod places;
+mod raccourcis;
 mod reglages;
 mod render;
 mod stash;
 mod sysinfo;
 mod titre;
 mod trayhost;
+mod uac;
 mod update;
 #[cfg(test)]
 mod vitrine;
@@ -67,6 +71,8 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use config::{CouleurReserve, DosRabat};
+use enclos::Entry;
+use raccourcis::Action;
 use i18n::tr;
 use render::{Canvas, Text};
 
@@ -89,8 +95,11 @@ fn flips() -> (bool, bool) {
     (c.left(), c.bottom())
 }
 
+/// Ouvert par un raccourci, le rabat passe devant les fenêtres jusqu'à ce qu'il se referme.
+static RABAT_DEVANT: AtomicBool = AtomicBool::new(false);
+
 fn topmost() -> bool {
-    config::get().au_dessus
+    config::get().au_dessus || RABAT_DEVANT.load(Ordering::Relaxed)
 }
 
 /// Couleur du fond de la réserve selon les réglages.
@@ -419,6 +428,16 @@ impl App {
 
     // --- animation / capture ----------------------------------------------
 
+    /// Un point de la réserve ouverte, près du coin de l'écran.
+    fn dans_la_reserve(&self) -> POINT {
+        let (left, bottom) = flips();
+        let k = (self.open_d * 0.25) as i32;
+        POINT {
+            x: self.pos.0 + if left { k } else { self.size - k },
+            y: self.pos.1 + if bottom { self.size - k } else { k },
+        }
+    }
+
     fn set_open(&mut self, open: bool) {
         self.open = open;
         self.target = if open { self.open_d } else if self.hovering { self.hover_d } else { self.closed_d };
@@ -475,6 +494,12 @@ impl App {
                 let _ = KillTimer(self.hwnd, TIMER_ID);
             }
             self.timer_on = false;
+            // Refermé : il se repose sur le bureau.
+            if !self.open && RABAT_DEVANT.swap(false, Ordering::Relaxed) && !topmost() {
+                unsafe {
+                    let _ = SetWindowPos(self.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
         }
     }
 
@@ -649,6 +674,58 @@ fn montrer_rabat(hwnd: HWND) {
     }
 }
 
+/// Un raccourci clavier a été tapé.
+fn raccourci(hwnd: HWND, a: Action) {
+    if a != Action::EnclosDevant {
+        devant::quitter();
+    }
+    match a {
+        Action::EnclosDevant => {
+            if !devant::basculer() {
+                tray_bulle(hwnd, tr("Aucun enclos ni widget", "No pen or widget"), tr("Dessine un rectangle sur le bureau vide pour en créer un.", "Draw a rectangle on the empty desktop to create one."));
+            }
+        }
+        Action::EnclosCacher => enclos::toggle_hidden(),
+        Action::Rabat => raccourci_rabat(hwnd),
+        Action::Ilot | Action::Notifs | Action::Presse => {
+            let page = match a {
+                Action::Notifs => Some(ilot::P_NOTIFS),
+                Action::Presse => Some(ilot::P_PRESSE),
+                _ => None,
+            };
+            // Désactivé : on montre où l'activer.
+            if !ilot::ouvrir(page, true) {
+                reglages::open_tab(reglages::onglet::ILOT);
+            }
+        }
+        Action::Dock => {
+            config::update(|c| c.dock = !c.dock);
+            dock::config_changed();
+            reglages::refresh();
+        }
+        Action::Reglages => reglages::open(),
+    }
+}
+
+/// Ouvre le rabat devant les fenêtres, ou le referme s'il est ouvert et bien en vue.
+fn raccourci_rabat(hwnd: HWND) {
+    if !config::get().rabat {
+        config::update(|c| c.rabat = true);
+        montrer_rabat(hwnd);
+        reglages::refresh();
+    }
+    let Some((ouvert, coin)) = with_app(|a| (a.open, a.dans_la_reserve())) else { return };
+    unsafe {
+        if ouvert && WindowFromPoint(coin) == hwnd {
+            with_app(|a| a.set_open(false));
+        } else {
+            RABAT_DEVANT.store(true, Ordering::Relaxed);
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            with_app(|a| a.set_open(true));
+        }
+    }
+}
+
 fn tray_menu(hwnd: HWND) {
     let rabat = config::get().rabat;
     let open = with_app(|a| a.open).unwrap_or(false);
@@ -656,30 +733,45 @@ fn tray_menu(hwnd: HWND) {
         update::Etat::Disponible(r) => Some(format!("{} {}…", tr("Mettre à jour vers", "Update to"), r.version)),
         _ => None,
     };
-    let mut entrees: Vec<(u32, &str, bool)> = Vec::new();
+    let c = config::get();
+    let mut e: Vec<Entry> = Vec::new();
     if let Some(m) = &maj {
-        entrees.push((14, m.as_str(), false));
-        entrees.push((0, "", false));
+        e.push(Entry::Item(14, m, false));
+        e.push(Entry::Sep);
     }
-    entrees.extend_from_slice(&[
-            (1, if !rabat { tr("Afficher le rabat", "Show the flap") } else if open { tr("Fermer le rabat", "Close the flap") } else { tr("Ouvrir le rabat", "Open the flap") }, false),
-            (2, tr("Ouvrir le dossier de la réserve", "Open the stash folder"), false),
-            (0, "", false),
-            (6, tr("Nouvel enclos", "New pen"), false),
-            (7, tr("Nouvel enclos dossier…", "New folder pen…"), false),
-            (8, if enclos::hidden() { tr("Montrer les enclos", "Show pens") } else { tr("Cacher les enclos", "Hide pens") }, false),
-            (9, tr("Verrouiller les enclos", "Lock pens"), config::get().enclos_verrou),
-            (0, "", false),
-            (10, tr("Afficher l'îlot", "Show the island"), config::get().ilot),
-            (11, tr("Nouveau widget…", "New widget…"), false),
-            (12, tr("Afficher le dock", "Show the dock"), config::get().dock),
-            (13, tr("Le dock remplace la barre des tâches", "The dock replaces the taskbar"), config::get().dock_barre),
-            (0, "", false),
-            (3, tr("Réglages…", "Settings…"), false),
-            (0, "", false),
-            (5, tr("Quitter", "Quit"), false),
+    let rabat_nom = match (rabat, open) {
+        (false, _) => tr("Afficher le rabat", "Show the flap"),
+        (_, true) => tr("Fermer le rabat", "Close the flap"),
+        _ => tr("Ouvrir le rabat", "Open the flap"),
+    };
+    let cacher = if enclos::hidden() { tr("Montrer les enclos", "Show pens") } else { tr("Cacher les enclos", "Hide pens") };
+    let [rabat_nom, devant, cacher, le_dock, reglages] = [
+        (rabat_nom, Action::Rabat),
+        (tr("Enclos devant les fenêtres", "Pens in front of windows"), Action::EnclosDevant),
+        (cacher, Action::EnclosCacher),
+        (tr("Afficher le dock", "Show the dock"), Action::Dock),
+        (tr("Réglages…", "Settings…"), Action::Reglages),
+    ]
+    .map(|(nom, a)| raccourcis::avec(nom, a));
+    e.extend([
+        Entry::Item(1, &rabat_nom, false),
+        Entry::Item(2, tr("Ouvrir le dossier de la réserve", "Open the stash folder"), false),
+        Entry::Sep,
+        Entry::Item(6, tr("Nouvel enclos", "New pen"), false),
+        Entry::Item(7, tr("Nouvel enclos dossier…", "New folder pen…"), false),
+        Entry::Sub(tr("Nouveau widget", "New widget"), widgets::menu_sortes(30)),
+        Entry::Item(15, &devant, false),
+        Entry::Item(8, &cacher, false),
+        Entry::Item(9, tr("Verrouiller les enclos et les widgets", "Lock pens and widgets"), c.enclos_verrou),
+        Entry::Sep,
+        Entry::Item(10, tr("Afficher l'îlot", "Show the island"), c.ilot),
+        Entry::Item(12, &le_dock, c.dock),
+        Entry::Item(13, tr("Le dock remplace la barre des tâches", "The dock replaces the taskbar"), c.dock_barre),
+        Entry::Sep,
+        Entry::Item(3, &reglages, false),
+        Entry::Item(5, tr("Quitter Ferrisdesk", "Quit Ferrisdesk"), false),
     ]);
-    let cmd = menu(hwnd, &entrees);
+    let cmd = enclos::show_menu(hwnd, &e);
     match cmd {
         1 if !rabat => {
             config::update(|c| c.rabat = true);
@@ -690,6 +782,7 @@ fn tray_menu(hwnd: HWND) {
             with_app(|a| a.set_open(!a.open));
         }
         2 => stash::open(&stash::stash_dir()),
+        15 => raccourci(hwnd, Action::EnclosDevant),
         3 => reglages::open(),
         6 => enclos::command(enclos::CMD_NEW),
         7 => enclos::command(enclos::CMD_NEW_FOLDER),
@@ -702,7 +795,7 @@ fn tray_menu(hwnd: HWND) {
             config::update(|c| c.ilot = !c.ilot);
             ilot::config_changed();
         }
-        11 => reglages::open_tab(4),
+        30..=39 => widgets::create((cmd - 30) as usize),
         12 => {
             config::update(|c| c.dock = !c.dock);
             dock::config_changed();
@@ -711,7 +804,7 @@ fn tray_menu(hwnd: HWND) {
             config::update(|c| c.dock_barre = !c.dock_barre);
             dock::config_changed();
         }
-        14 => reglages::open_tab(7),
+        14 => reglages::open_tab(reglages::onglet::A_PROPOS),
         5 => unsafe {
             let _ = DestroyWindow(hwnd);
         },
@@ -850,7 +943,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
 
             widgets::WM_WIDGET_CMD => {
-                widgets::create(wp.0);
+                widgets::command(wp.0);
                 LRESULT(0)
             }
 
@@ -989,6 +1082,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 .flatten();
                 if let Some(p) = to_open {
                     stash::open(&p);
+                    // Venu devant par un raccourci, il couvrirait ce qu'on vient d'ouvrir.
+                    if RABAT_DEVANT.load(Ordering::Relaxed) {
+                        with_app(|a| a.set_open(false));
+                    }
                 }
                 LRESULT(0)
             }
@@ -1077,7 +1174,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                     WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
                     // Clic sur la bulle « nouvelle version » : l'onglet À propos.
-                    0x405 => reglages::open_tab(7),
+                    0x405 => reglages::open_tab(reglages::onglet::A_PROPOS),
                     _ => {}
                 }
                 LRESULT(0)
@@ -1098,7 +1195,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 match wp.0 {
                     1 => {
                         if let update::Etat::Disponible(r) = update::etat() {
-                            tray_bulle(hwnd, tr("Mise à jour disponible", "Update available"), &format!("Ferrisdesk {} — {}", r.version, tr("clique pour l'installer", "click to install it")));
+                            tray_bulle(hwnd, tr("Mise à jour disponible", "Update available"), &format!("Ferrisdesk {} : {}", r.version, tr("clique pour l'installer", "click to install it")));
                         }
                     }
                     2 => {
@@ -1120,6 +1217,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 dock::config_changed();
                 bulles::config_changed();
                 touche_capture(hwnd);
+                if raccourcis::appliquer() {
+                    reglages::refresh();
+                }
                 with_app(|a| {
                     a.relayout();
                     a.set_open(a.open);
@@ -1140,6 +1240,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
             WM_HOTKEY if wp.0 == TOUCHE_CAPTURE as usize => {
                 extras::open_uri(w!("ms-screenclip:"));
+                LRESULT(0)
+            }
+            WM_HOTKEY => {
+                match raccourcis::action(wp.0) {
+                    Some(a) => raccourci(hwnd, a),
+                    // Échap : ferme d'abord le menu ouvert, puis les enclos.
+                    None if extras::menu_ouvert() => {
+                        let _ = EndMenu();
+                    }
+                    None => devant::quitter(),
+                }
                 LRESULT(0)
             }
 
@@ -1306,7 +1417,9 @@ fn main() {
         ilot::config_changed();
         dock::config_changed();
         bulles::config_changed();
+        uac::surveiller();
         touche_capture(hwnd);
+        raccourcis::init(hwnd);
         SetTimer(hwnd, POLL_TIMER, 2000, None);
         stash::menu_bureau(config::get().menu_bureau);
         if !config::get().accueil_fait || args.iter().any(|a| a == "--accueil") {
@@ -1327,6 +1440,73 @@ fn main() {
         journal::log("Boucle de messages terminée : Ferrisdesk s'arrête");
         if RELANCE.load(Ordering::Relaxed) {
             std::process::exit(gardien::CODE_RELANCE);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "system" fn inerte(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, m, wp, lp) }
+    }
+
+    /// Le vrai rabat, ouvert devant les fenêtres par son raccourci, puis refermé (visible 3 s,
+    /// dossier d'essai) : `cargo test --release rabat_devant_reel -- --ignored`
+    #[test]
+    #[ignore]
+    fn rabat_devant_reel() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        config::update(|c| *c = config::Config::default());
+        let attendre = |ms: u128| {
+            let t = std::time::Instant::now();
+            let mut m = MSG::default();
+            while t.elapsed().as_millis() < ms {
+                unsafe {
+                    while PeekMessageW(&mut m, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = OleInitialize(None);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            RegisterClassExW(&WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: w!("EssaiRabat"), ..Default::default() });
+            let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let h = CreateWindowExW(ex, w!("EssaiRabat"), w!(""), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None).unwrap();
+            let app = App::new(h);
+            APP.with(|a| *a.borrow_mut() = Some(app));
+            montrer_rabat(h);
+            attendre(200);
+            let dessus = || GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            let ouvert = || with_app(|a| a.open).unwrap();
+            assert!(!dessus() && !ouvert());
+            raccourci(h, Action::Rabat);
+            attendre(900);
+            assert!(dessus() && ouvert());
+            let coin = with_app(|a| a.dans_la_reserve()).unwrap();
+            assert!(WindowFromPoint(coin) == h, "il est bien devant");
+            raccourci(h, Action::Rabat);
+            attendre(1200);
+            assert!(!ouvert() && !dessus(), "refermé, il se repose sur le bureau");
+            // Ouvert sur le bureau mais couvert par une fenêtre : le raccourci le fait venir.
+            with_app(|a| a.set_open(true));
+            attendre(700);
+            let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let cache = CreateWindowExW(ex, w!("STATIC"), w!(""), WS_POPUP | WS_VISIBLE, coin.x - 60, coin.y - 60, 120, 120, HWND::default(), HMENU::default(), hinst, None).unwrap();
+            let _ = SetWindowPos(cache, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            assert!(!dessus());
+            raccourci(h, Action::Rabat);
+            assert!(ouvert() && dessus() && WindowFromPoint(coin) == h);
+            // (Sans la procédure du rabat : sa fermeture remettrait Windows comme avant.)
+            APP.with(|a| *a.borrow_mut() = None);
+            SetWindowLongPtrW(h, GWLP_WNDPROC, inerte as *const () as isize);
+            let _ = DestroyWindow(cache);
+            let _ = DestroyWindow(h);
         }
     }
 }

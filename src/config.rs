@@ -3,11 +3,12 @@
 //! Tout le programme lit les réglages avec `get()` et les change avec
 //! `update()`, qui les enregistre aussitôt.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::stash;
+use crate::i18n::tr;
+use crate::{reglages, stash};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -105,14 +106,59 @@ pub enum IlotStyle {
     Barre,
 }
 
+/// Couleur du fond : les mêmes choix pour les enclos, les widgets, l'îlot et le dock.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
-pub enum IlotCouleur {
+pub enum Couleur {
+    /// (« sombre » dans les fichiers : le nom d'origine, chez les enclos.)
+    #[serde(rename = "sombre", alias = "noir")]
     Noir,
     Graphite,
     Clair,
+    Bleu,
+    Vert,
+    Violet,
+    Rouge,
     Accent,
-    Translucide,
+}
+
+pub const COULEURS: [Couleur; 8] = [Couleur::Noir, Couleur::Graphite, Couleur::Clair, Couleur::Bleu, Couleur::Vert, Couleur::Violet, Couleur::Rouge, Couleur::Accent];
+
+impl Couleur {
+    pub fn nom(self) -> &'static str {
+        match self {
+            Couleur::Noir => tr("Noir", "Black"),
+            Couleur::Graphite => tr("Graphite", "Graphite"),
+            Couleur::Clair => tr("Clair", "Light"),
+            Couleur::Bleu => tr("Bleu", "Blue"),
+            Couleur::Vert => tr("Vert", "Green"),
+            Couleur::Violet => tr("Violet", "Purple"),
+            Couleur::Rouge => tr("Rouge", "Red"),
+            Couleur::Accent => tr("Accent de Windows", "Windows accent"),
+        }
+    }
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Couleur::Noir => [14, 14, 18],
+            Couleur::Graphite => [42, 42, 46],
+            Couleur::Clair => [246, 246, 250],
+            Couleur::Bleu => [18, 56, 120],
+            Couleur::Vert => [18, 86, 58],
+            Couleur::Violet => [70, 38, 112],
+            Couleur::Rouge => [112, 28, 40],
+            Couleur::Accent => reglages::accent().map(|v| (v as f32 * 0.6) as u8),
+        }
+    }
+
+    /// Couleur du texte posé dessus.
+    pub fn texte(self) -> [u8; 3] {
+        if self == Couleur::Clair {
+            [24, 24, 30]
+        } else {
+            [250, 250, 252]
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -160,6 +206,8 @@ pub struct Config {
     pub enclos_icones: TailleIcones,
     #[serde(alias = "fences_effet")]
     pub enclos_effet: Effet,
+    /// Couleur des nouveaux enclos (chacun peut ensuite avoir la sienne).
+    pub enclos_couleur: Couleur,
     /// Opacité de la teinte des enclos, en %.
     #[serde(alias = "fences_opacite")]
     pub enclos_opacite: u32,
@@ -178,7 +226,7 @@ pub struct Config {
     // --- Îlot ---
     pub ilot: bool,
     pub ilot_style: IlotStyle,
-    pub ilot_couleur: IlotCouleur,
+    pub ilot_couleur: Couleur,
     pub ilot_position: IlotPosition,
     /// Taille de l'îlot, en %.
     pub ilot_taille: u32,
@@ -242,7 +290,7 @@ pub struct Config {
     /// Taille des icônes du dock, en pixels à 100 %.
     pub dock_taille: u32,
     /// Couleur du fond (les mêmes que l'îlot) et son opacité, en %.
-    pub dock_couleur: IlotCouleur,
+    pub dock_couleur: Couleur,
     pub dock_opacite: u32,
     /// Les icônes grossissent sous la souris.
     pub dock_loupe: bool,
@@ -286,6 +334,10 @@ pub struct Config {
     pub menu_bureau: bool,
     /// La touche Impr écran ouvre la capture de Windows.
     pub impr_ecran: bool,
+    /// Raccourcis clavier (voir raccourcis.rs). Ici, seulement ceux qui ont été changés ;
+    /// `null` : l'action n'en a pas.
+    pub raccourcis_actifs: bool,
+    pub raccourcis: std::collections::BTreeMap<String, Option<crate::raccourcis::Touches>>,
 
     // --- Mises à jour ---
     /// Cherche une nouvelle version sur GitHub au démarrage, puis toutes les 6 heures.
@@ -296,6 +348,10 @@ pub struct Config {
     pub agenda_source: String,
     /// L'horloge affiche les secondes.
     pub widget_secondes: bool,
+    /// Couleur des nouveaux widgets, effet et opacité de tous.
+    pub widget_couleur: Couleur,
+    pub widget_effet: Effet,
+    pub widget_opacite: u32,
 }
 
 impl Default for Config {
@@ -317,6 +373,7 @@ impl Default for Config {
             enclos_survol: true,
             enclos_icones: TailleIcones::Moyenne,
             enclos_effet: Effet::VerreDepoli,
+            enclos_couleur: Couleur::Noir,
             enclos_opacite: 35,
             enclos_verrou: false,
             enclos_dessiner: true,
@@ -324,7 +381,7 @@ impl Default for Config {
             enclos_titre_survol: true,
             ilot: true,
             ilot_style: IlotStyle::Pilule,
-            ilot_couleur: IlotCouleur::Noir,
+            ilot_couleur: Couleur::Noir,
             ilot_position: IlotPosition::Centre,
             ilot_taille: 100,
             ilot_opacite: 100,
@@ -360,7 +417,7 @@ impl Default for Config {
             meteo_lon: 0.0,
             dock: true,
             dock_taille: 48,
-            dock_couleur: IlotCouleur::Noir,
+            dock_couleur: Couleur::Noir,
             dock_opacite: 62,
             dock_loupe: true,
             dock_reduites: true,
@@ -383,9 +440,14 @@ impl Default for Config {
             ilot_tous_ecrans: true,
             menu_bureau: true,
             impr_ecran: true,
+            raccourcis_actifs: true,
+            raccourcis: Default::default(),
             maj_auto: true,
             agenda_source: String::new(),
             widget_secondes: true,
+            widget_couleur: Couleur::Noir,
+            widget_effet: Effet::VerreDepoli,
+            widget_opacite: 35,
         }
     }
 }
@@ -409,11 +471,32 @@ fn neuf() -> Config {
     Config { enclos_double_clic: false, ilot_presse: false, ..Config::default() }
 }
 
+/// Réglages enregistrés par une version précédente, remis au format actuel.
+fn migrer(mut v: serde_json::Value) -> serde_json::Value {
+    let Some(o) = v.as_object_mut() else { return v };
+    // « Translucide » était du noir à 55 % : l'opacité, à côté, fait la même chose.
+    for (couleur, opacite) in [("ilot_couleur", "ilot_opacite"), ("dock_couleur", "dock_opacite")] {
+        if o.get(couleur).is_some_and(|c| c == "translucide") {
+            let a = o.get(opacite).and_then(|a| a.as_u64()).unwrap_or(100);
+            o.insert(couleur.into(), "sombre".into());
+            o.insert(opacite.into(), (a * 55 / 100).into());
+        }
+    }
+    // Les widgets suivaient l'effet et l'opacité des enclos.
+    for (widget, enclos, ancien) in [("widget_effet", "enclos_effet", "fences_effet"), ("widget_opacite", "enclos_opacite", "fences_opacite")] {
+        if let (None, Some(x)) = (o.get(widget), o.get(enclos).or(o.get(ancien)).cloned()) {
+            o.insert(widget.into(), x);
+        }
+    }
+    v
+}
+
 fn load() -> Config {
     let mut c = neuf();
     if let Ok(txt) = std::fs::read_to_string(path()) {
         c.accueil_fait = true; // fichier illisible : pas un nouvel utilisateur pour autant
-        if let Ok(c) = serde_json::from_str::<Config>(&txt) {
+        let lu = serde_json::from_str(&txt).map(migrer);
+        if let Ok(c) = lu.and_then(serde_json::from_value::<Config>) {
             return c.clamped();
         }
     }
@@ -442,6 +525,7 @@ impl Config {
         self.taille_ouvert = self.taille_ouvert.clamp(OUVERT_MIN, OUVERT_MAX);
         self.taille_ferme = self.taille_ferme.clamp(FERME_MIN, FERME_MAX);
         self.enclos_opacite = self.enclos_opacite.min(90);
+        self.widget_opacite = self.widget_opacite.min(90);
         self.ilot_taille = self.ilot_taille.clamp(70, 160);
         self.ilot_opacite = self.ilot_opacite.clamp(30, 100);
         self.pomodoro_travail = self.pomodoro_travail.clamp(5, 90);
@@ -465,33 +549,72 @@ fn save(c: &Config) {
     }
 }
 
-fn cell() -> &'static Mutex<Config> {
-    static C: OnceLock<Mutex<Config>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(load()))
+fn cell() -> &'static Mutex<Arc<Config>> {
+    static C: OnceLock<Mutex<Arc<Config>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(Arc::new(load())))
 }
 
-/// Copie des réglages actuels.
-pub fn get() -> Config {
+/// Les réglages actuels (partagés, pas recopiés : chaque image dessinée les lit).
+pub fn get() -> Arc<Config> {
     cell().lock().map(|c| c.clone()).unwrap_or_default()
 }
 
 /// Change les réglages et les enregistre.
 pub fn update(f: impl FnOnce(&mut Config)) {
     if let Ok(mut c) = cell().lock() {
-        f(&mut c);
-        *c = c.clone().clamped();
+        let mut n = Config::clone(&c);
+        f(&mut n);
+        *c = Arc::new(n.clamped());
         save(&c);
     }
 }
 
-/// Remet tous les réglages par défaut.
+/// Remet les réglages par défaut. Ce que l'utilisateur a rangé ou ajouté (applis gardées,
+/// ville, agenda...) n'est pas un réglage : on le garde. L'état d'origine de la barre des
+/// tâches aussi, sinon on ne saurait plus la remettre.
 pub fn reset() {
-    update(|c| *c = Config { accueil_fait: true, ..neuf() });
+    update(|c| {
+        let a = std::mem::take(c);
+        *c = Config {
+            accueil_fait: true,
+            barre_etat_origine: a.barre_etat_origine,
+            corbeille_cachee: a.corbeille_cachee,
+            dock_apps: a.dock_apps,
+            dock_apps_ecran: a.dock_apps_ecran,
+            dock_par_ecran: a.dock_par_ecran,
+            ilot_apps: a.ilot_apps,
+            ilot_pilule_gauche: a.ilot_pilule_gauche,
+            ilot_pilule_droite: a.ilot_pilule_droite,
+            ilot_discret: a.ilot_discret,
+            maj_masquees: a.maj_masquees,
+            meteo_ville: a.meteo_ville,
+            meteo_lat: a.meteo_lat,
+            meteo_lon: a.meteo_lon,
+            agenda_source: a.agenda_source,
+            ..neuf()
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un fichier de la 0.2.7 garde son aspect : couleurs, widgets, « translucide ».
+    #[test]
+    fn reglages_d_avant() {
+        let lire = |t: &str| serde_json::from_value::<Config>(migrer(serde_json::from_str(t).unwrap())).unwrap().clamped();
+        let c = lire(r#"{"ilot_couleur": "translucide", "ilot_opacite": 90, "dock_couleur": "noir", "dock_opacite": 62, "enclos_effet": "verre_transparent", "enclos_opacite": 20}"#);
+        assert_eq!((c.ilot_couleur, c.ilot_opacite), (Couleur::Noir, 49));
+        assert_eq!((c.dock_couleur, c.dock_opacite), (Couleur::Noir, 62));
+        assert_eq!((c.widget_effet, c.widget_opacite), (Effet::VerreTransparent, 20));
+        // Déjà réglés à part : on n'y touche plus.
+        let c = lire(r#"{"enclos_effet": "flou", "widget_effet": "teinte", "widget_opacite": 70}"#);
+        assert_eq!((c.enclos_effet, c.widget_effet, c.widget_opacite), (Effet::Flou, Effet::Teinte, 70));
+        // Ce qu'on enregistre se relit.
+        let v = serde_json::to_value(Config { dock_couleur: Couleur::Bleu, ..Default::default() }).unwrap();
+        assert_eq!(serde_json::from_value::<Config>(migrer(v)).unwrap().dock_couleur, Couleur::Bleu);
+    }
 
     /// Nouvel utilisateur, utilisateur d'avant l'accueil, fichier illisible. Lancé avec un
     /// LOCALAPPDATA d'essai : `cargo test premier_lancement -- --ignored`

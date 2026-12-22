@@ -32,7 +32,7 @@ pub struct Notif {
     pub titre: String,
     pub texte: String,
     /// Arrivée, en centaines de nanosecondes depuis 1601 (UTC).
-    quand: i64,
+    pub quand: i64,
     pub icone: Option<Arc<Image>>,
 }
 
@@ -106,13 +106,27 @@ pub fn tout_retirer() {
     envoyer(Cmd::Retirer(ids));
 }
 
-/// Ouvre l'appli qui a envoyé la notification, puis retire celle-ci.
+/// Fait ce que ferait un clic sur la notification de Windows (ou, sans action connue, ouvre
+/// l'appli qui l'a envoyée), puis la retire.
 pub fn ouvrir(id: u32) {
     let Some(n) = liste().into_iter().find(|n| n.id == id) else { return };
-    if stash::appli_existe(&n.app_id) {
-        crate::extras::run(&format!("shell:AppsFolder\\{}", n.app_id));
-        retirer(id);
+    unsafe {
+        // Le clic nous donne le droit de passer devant : on le cède à l'appli.
+        use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let faite = crate::action_notif::declencher(&n);
+        if !faite && stash::appli_existe(&n.app_id) {
+            crate::extras::run(&format!("shell:AppsFolder\\{}", n.app_id));
+        } else if !faite {
+            return;
+        }
+        retirer(id);
+    });
 }
 
 impl Notif {
@@ -260,7 +274,7 @@ fn lire(u: &UserNotification, id: u32, icones: &mut HashMap<String, Option<Arc<I
 }
 
 /// Une seule ligne, sans espaces en double.
-fn propre(t: &str) -> String {
+pub(crate) fn propre(t: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

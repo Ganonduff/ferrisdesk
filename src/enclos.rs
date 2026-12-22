@@ -29,12 +29,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{self, Effet, TailleIcones};
+use crate::config::{self, Couleur, Effet, TailleIcones, COULEURS};
 use crate::i18n::tr;
 use crate::render::{Canvas, Text};
 use crate::menu_shell::{self, Choix};
 use crate::titre::{Cote, Rendu, Style};
-use crate::{glisser, reglages, stash, Surface};
+use crate::{devant, glisser, reglages, stash, Surface};
 
 /// Message envoyé à la fenêtre principale par le crochet souris : double-clic quelque part.
 pub const WM_DESKTOP_DBLCLK: u32 = WM_APP + 4;
@@ -50,6 +50,8 @@ pub const CMD_NEW: usize = 1;
 pub const CMD_NEW_FOLDER: usize = 2;
 pub const CMD_TIDY: usize = 3;
 pub const CMD_TOGGLE: usize = 4;
+/// Couleur de tous les enclos (+ rang dans `COULEURS`).
+pub const CMD_COULEUR: usize = 100;
 
 const PEEK_TIMER: usize = 7;
 const ANIM_TIMER: usize = 8;
@@ -110,57 +112,6 @@ impl Regle {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "snake_case")]
-pub enum Teinte {
-    Sombre,
-    Clair,
-    Bleu,
-    Vert,
-    Violet,
-    Rouge,
-    Accent,
-}
-
-pub(crate) const TEINTES: [Teinte; 7] = [Teinte::Sombre, Teinte::Clair, Teinte::Bleu, Teinte::Vert, Teinte::Violet, Teinte::Rouge, Teinte::Accent];
-
-impl Teinte {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Teinte::Sombre => tr("Sombre", "Dark"),
-            Teinte::Clair => tr("Clair", "Light"),
-            Teinte::Bleu => tr("Bleu", "Blue"),
-            Teinte::Vert => tr("Vert", "Green"),
-            Teinte::Violet => tr("Violet", "Purple"),
-            Teinte::Rouge => tr("Rouge", "Red"),
-            Teinte::Accent => tr("Accent Windows", "Windows accent"),
-        }
-    }
-
-    pub(crate) fn rgb(self) -> [u8; 3] {
-        match self {
-            Teinte::Sombre => [14, 14, 18],
-            Teinte::Clair => [246, 246, 250],
-            Teinte::Bleu => [18, 56, 120],
-            Teinte::Vert => [18, 86, 58],
-            Teinte::Violet => [70, 38, 112],
-            Teinte::Rouge => [112, 28, 40],
-            Teinte::Accent => {
-                let a = reglages::accent();
-                [(a[0] as f32 * 0.6) as u8, (a[1] as f32 * 0.6) as u8, (a[2] as f32 * 0.6) as u8]
-            }
-        }
-    }
-
-    pub(crate) fn text(self) -> [u8; 3] {
-        if self == Teinte::Clair {
-            [24, 24, 30]
-        } else {
-            [250, 250, 252]
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct EnclosData {
@@ -169,7 +120,7 @@ pub struct EnclosData {
     /// `None` : enclos « groupe » (son propre dossier). Sinon : vue d'un dossier existant.
     pub dossier: Option<PathBuf>,
     pub regle: Regle,
-    pub teinte: Teinte,
+    pub teinte: Couleur,
     pub replie: bool,
     /// Verrouillée : ne bouge plus et ne change plus de taille.
     pub verrouille: bool,
@@ -181,7 +132,7 @@ pub struct EnclosData {
 
 impl Default for EnclosData {
     fn default() -> Self {
-        Self { id: 0, nom: String::new(), dossier: None, regle: Regle::Aucune, teinte: Teinte::Sombre, replie: false, verrouille: false, titre: Style::default(), places: HashMap::new() }
+        Self { id: 0, nom: String::new(), dossier: None, regle: Regle::Aucune, teinte: Couleur::Noir, replie: false, verrouille: false, titre: Style::default(), places: HashMap::new() }
     }
 }
 
@@ -341,8 +292,7 @@ fn save() {
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static HOOK: AtomicIsize = AtomicIsize::new(0);
 
-pub fn init(main: HWND) {
-    MAIN.store(main.0 as isize, Ordering::Relaxed);
+fn classe() {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class = WNDCLASSEXW {
@@ -356,6 +306,11 @@ pub fn init(main: HWND) {
         };
         RegisterClassExW(&class);
     }
+}
+
+pub fn init(main: HWND) {
+    MAIN.store(main.0 as isize, Ordering::Relaxed);
+    classe();
     // Les icônes du bureau ont pu rester cachées si Ferrisdesk a été fermé de force.
     show_desktop_icons(true);
     let seen = stash::list_dir(&stash::desktop_dir()).into_iter().collect();
@@ -368,6 +323,7 @@ pub fn init(main: HWND) {
 }
 
 pub fn shutdown() {
+    devant::quitter();
     show_desktop_icons(true);
     let h = HOOK.swap(0, Ordering::Relaxed);
     if h != 0 {
@@ -390,8 +346,7 @@ pub fn shutdown() {
 /// Les réglages des enclos ont changé : on redessine et on réapplique l'effet.
 pub fn config_changed() {
     update_hook();
-    let hwnds: Vec<HWND> = with(|st| st.enclos.iter().map(|f| f.hwnd).collect()).unwrap_or_default();
-    for h in hwnds {
+    for h in hwnds() {
         unsafe {
             apply_effect(h);
             let _ = InvalidateRect(h, None, false);
@@ -416,7 +371,7 @@ pub fn reclip() {
 /// couverte par le rabat (écran), ou `None` si rien n'est couvert.
 pub fn corner_clip(square: Option<RECT>) {
     LAST_SQUARE.with(|c| c.set(square));
-    let mut wins: Vec<HWND> = with(|st| st.enclos.iter().map(|f| f.hwnd).collect()).unwrap_or_default();
+    let mut wins = hwnds();
     wins.extend(crate::widgets::hwnds());
     CLIPPED.with(|c| {
         let mut c = c.borrow_mut();
@@ -454,8 +409,27 @@ pub fn corner_clip(square: Option<RECT>) {
     });
 }
 
+pub(crate) fn hwnds() -> Vec<HWND> {
+    with(|st| st.enclos.iter().map(|f| f.hwnd).collect()).unwrap_or_default()
+}
+
 pub fn hidden() -> bool {
     with(|st| st.hidden).unwrap_or(false)
+}
+
+/// La couleur des enclos, s'ils ont tous la même (sans enclos : celle du prochain).
+pub fn couleur_commune() -> Option<Couleur> {
+    let l: Vec<Couleur> = with(|st| st.enclos.iter().map(|f| f.data.teinte).collect()).unwrap_or_default();
+    let c = l.first().copied().unwrap_or(config::get().enclos_couleur);
+    l.iter().all(|x| *x == c).then_some(c)
+}
+
+fn tout_colorer(c: Couleur) {
+    config::update(|k| k.enclos_couleur = c);
+    with(|st| st.enclos.iter_mut().for_each(|f| f.data.teinte = c));
+    save();
+    config_changed();
+    reglages::refresh();
 }
 
 /// Commande venue des réglages ou du menu.
@@ -463,6 +437,7 @@ pub fn command(cmd: usize) {
     match cmd {
         CMD_NEW => create(None),
         CMD_NEW_FOLDER => {
+            devant::quitter(); // la question s'ouvrirait derrière
             let main = HWND(MAIN.load(Ordering::Relaxed) as *mut c_void);
             if let Some(p) = stash::pick_folder(main, tr("Dossier à afficher dans l'enclos", "Folder to show in the pen")) {
                 create(Some(p));
@@ -470,7 +445,11 @@ pub fn command(cmd: usize) {
         }
         CMD_TIDY => tidy_desktop(false),
         CMD_TOGGLE => toggle_hidden(),
-        _ => {}
+        n => {
+            if let Some(c) = n.checked_sub(CMD_COULEUR).and_then(|i| COULEURS.get(i)) {
+                tout_colorer(*c);
+            }
+        }
     }
 }
 
@@ -486,7 +465,7 @@ pub fn create_at(folder: Option<PathBuf>, place: Option<[i32; 4]>, files: &[Path
         Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()),
         None => tr("Nouvel enclos", "New pen").to_string(),
     };
-    let mut d = EnclosData { id, nom, dossier: folder, ..Default::default() };
+    let mut d = EnclosData { id, nom, dossier: folder, teinte: config::get().enclos_couleur, ..Default::default() };
     unsafe {
         let mut work = RECT::default();
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
@@ -550,7 +529,7 @@ fn open_window(d: EnclosData) {
         if !hidden {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
-        let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        devant::ranger(hwnd);
     }
 }
 
@@ -564,15 +543,14 @@ fn open_window(d: EnclosData) {
 /// et un enclos ne l'est jamais : on lui fait donc croire qu'il est toujours
 /// actif (voir WM_NCACTIVATE), ce qui garde le verre visible.
 unsafe fn apply_effect(hwnd: HWND) {
-    let teinte = with_enclos(hwnd, |f, _| f.data.teinte).unwrap_or(Teinte::Sombre);
-    apply_glass(hwnd, teinte);
+    let teinte = with_enclos(hwnd, |f, _| f.data.teinte).unwrap_or(Couleur::Noir);
+    apply_glass(hwnd, teinte, config::get().enclos_effet);
 }
 
 /// Le verre (selon l'effet choisi pour les enclos) sur n'importe quelle fenêtre
 /// de bureau : enclos et widgets.
-pub(crate) unsafe fn apply_glass(hwnd: HWND, teinte: Teinte) {
-    let effet = config::get().enclos_effet;
-    let dark: BOOL = (teinte != Teinte::Clair).into();
+pub(crate) unsafe fn apply_glass(hwnd: HWND, teinte: Couleur, effet: Effet) {
+    let dark: BOOL = (teinte != Couleur::Clair).into();
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
     let backdrop = match effet {
         Effet::VerreDepoli => DWMSBT_TRANSIENTWINDOW,
@@ -803,7 +781,7 @@ impl Enclos {
         let s = self.scale;
         let cfg = config::get();
         let tint = self.data.teinte.rgb();
-        let fg = self.data.teinte.text();
+        let fg = self.data.teinte.texte();
         let alpha = cfg.enclos_effet.voile(cfg.enclos_opacite);
         let clair = cfg.enclos_effet == Effet::VerreTransparent;
         // Sans flou derrière, le texte a besoin d'une ombre plus marquée.
@@ -1264,6 +1242,7 @@ pub fn desktop_dblclick(x: i32, y: i32) {
 }
 
 pub fn toggle_hidden() {
+    devant::quitter();
     let Some((hidden, hwnds)) = with(|st| {
         st.hidden = !st.hidden;
         (st.hidden, st.enclos.iter().map(|f| f.hwnd).collect::<Vec<_>>())
@@ -1391,14 +1370,11 @@ pub(crate) fn show_menu(hwnd: HWND, entries: &[Entry]) -> u32 {
 
 fn enclos_menu(hwnd: HWND) {
     let Some((data, count)) = with_enclos(hwnd, |f, _| (f.data.clone(), f.items.len())) else { return };
-    let teintes: Vec<Entry> = TEINTES.iter().enumerate().map(|(i, t)| Entry::Item(100 + i as u32, t.label(), *t == data.teinte)).collect();
+    let teintes: Vec<Entry> = COULEURS.iter().enumerate().map(|(i, t)| Entry::Item(100 + i as u32, t.nom(), *t == data.teinte)).collect();
     let regles: Vec<Entry> = REGLES.iter().enumerate().map(|(i, r)| Entry::Item(200 + i as u32, r.label(), *r == data.regle)).collect();
     let mut e = vec![
         Entry::Item(1, tr("Renommer", "Rename"), false),
         Entry::Item(2, if data.replie { tr("Déplier", "Unroll") } else { tr("Replier", "Roll up") }, false),
-        Entry::Item(10, tr("Verrouiller", "Lock"), data.verrouille),
-        Entry::Sub(tr("Couleur", "Color"), teintes),
-        Entry::Sub(tr("Barre de titre", "Title bar"), menu_titre(&data)),
     ];
     if data.is_group() {
         e.push(Entry::Sub(tr("Règle de tri", "Sorting rule"), regles));
@@ -1407,9 +1383,13 @@ fn enclos_menu(hwnd: HWND) {
     }
     e.push(Entry::Item(4, tr("Ouvrir dans l'Explorateur", "Open in File Explorer"), false));
     e.push(Entry::Sep);
+    e.push(Entry::Sub(tr("Couleur", "Color"), teintes));
+    e.push(Entry::Sub(tr("Barre de titre", "Title bar"), menu_titre(&data)));
+    e.push(Entry::Item(10, tr("Verrouiller", "Lock"), data.verrouille));
+    e.push(Entry::Sep);
     e.push(Entry::Item(5, tr("Nouvel enclos", "New pen"), false));
     e.push(Entry::Item(6, tr("Nouvel enclos dossier…", "New folder pen…"), false));
-    e.push(Entry::Item(7, tr("Ranger le bureau maintenant", "Tidy the desktop now"), false));
+    e.push(Entry::Item(7, tr("Ranger le bureau", "Tidy the desktop"), false));
     e.push(Entry::Item(8, tr("Réglages des enclos…", "Pen settings…"), false));
     e.push(Entry::Sep);
     e.push(Entry::Item(9, tr("Supprimer l'enclos", "Delete the pen"), false));
@@ -1433,10 +1413,10 @@ fn enclos_menu(hwnd: HWND) {
         5 => create(None),
         6 => command(CMD_NEW_FOLDER),
         7 => tidy_desktop(false),
-        8 => reglages::open_tab(2),
+        8 => reglages::open_tab(reglages::onglet::ENCLOS),
         9 => delete(hwnd, &data, count),
         100..=199 => {
-            if let Some(t) = TEINTES.get((cmd - 100) as usize) {
+            if let Some(t) = COULEURS.get((cmd - 100) as usize) {
                 with_enclos(hwnd, |f, _| f.data.teinte = *t);
                 save();
                 unsafe { apply_effect(hwnd) };
@@ -1941,9 +1921,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
             // Reste posée sur le bureau, sous les fenêtres.
             WM_WINDOWPOSCHANGING => {
-                let pos = &mut *(lp.0 as *mut WINDOWPOS);
-                pos.hwndInsertAfter = HWND_BOTTOM;
-                pos.flags &= !SWP_NOZORDER;
+                devant::garder_au_fond(lp);
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => {
@@ -1987,7 +1965,9 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 })
                 .flatten();
                 if let Some(p) = drag {
-                    stash::drag_out(hwnd, &[p]);
+                    devant::pendant_glisser(|| {
+                        stash::drag_out(hwnd, &[p]);
+                    });
                     refresh_all();
                     return LRESULT(0);
                 }
@@ -2076,6 +2056,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 }
                 let p = with_enclos(hwnd, |f, _| f.item_at(x, y).and_then(|i| f.items.get(i)).map(|it| it.path.clone())).flatten();
                 if let Some(p) = p {
+                    devant::quitter();
                     stash::open(&p);
                 }
                 LRESULT(0)
@@ -2137,6 +2118,20 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+}
+
+/// Un vrai enclos, pour les essais des autres modules (le bureau n'est pas touché).
+#[cfg(test)]
+pub(crate) fn essai_ouvrir(place: [i32; 4]) -> HWND {
+    classe();
+    ST.with(|s| *s.borrow_mut() = Some(State { enclos: Vec::new(), text: Text::new(), hidden: false, main: HWND::default(), seen: HashSet::new() }));
+    create_at(Some(PathBuf::from(r"C:\Windows\Web")), Some(place), &[]);
+    hwnds()[0]
+}
+
+#[cfg(test)]
+pub(crate) fn essai_cacher(oui: bool) {
+    with(|st| st.hidden = oui);
 }
 
 #[cfg(test)]

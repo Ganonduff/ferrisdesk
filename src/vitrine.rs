@@ -291,6 +291,7 @@ fn vitrine_readme() {
         c.langue = Langue::En;
         c.enclos_effet = Effet::VerreTransparent;
         c.enclos_opacite = 45;
+        (c.widget_effet, c.widget_opacite) = (c.enclos_effet, c.enclos_opacite);
         c.ilot_style = IlotStyle::Encoche;
         c.ilot_date = true;
         c.ilot_batterie = false;
