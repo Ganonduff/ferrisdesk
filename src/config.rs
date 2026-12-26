@@ -362,6 +362,18 @@ pub struct Config {
     pub lanceur_groupes: Vec<crate::lanceur::Groupe>,
     /// Applis qu'on ne veut pas voir dans la liste.
     pub lanceur_masquees: Vec<String>,
+    // --- Mode Mosaïque (mosaique.rs) ---
+    pub mosaique: bool,
+    /// Écart entre les fenêtres, en pixels à 100 %.
+    pub mosaique_ecart: u32,
+    /// Durée du glissement, en millisecondes (0 : aucun).
+    pub mosaique_duree: u32,
+    /// Un léger dépassement à l'arrivée.
+    pub mosaique_rebond: bool,
+    /// Un bord de la couleur de Windows autour de la fenêtre active.
+    pub mosaique_bord: bool,
+    /// Applis (nom du .exe) qu'on ne range jamais.
+    pub mosaique_exclues: Vec<String>,
     /// L'alignement de la barre des tâches avant qu'on y touche (voir demarrer.rs), 0 = intact.
     pub demarrer_origine: u32,
     /// La Corbeille a été cachée du bureau depuis le dock (remontrée quand Ferrisdesk se ferme).
@@ -502,6 +514,12 @@ impl Default for Config {
             lanceur_epingles: Vec::new(),
             lanceur_groupes: Vec::new(),
             lanceur_masquees: Vec::new(),
+            mosaique: false,
+            mosaique_ecart: 8,
+            mosaique_duree: 280,
+            mosaique_rebond: true,
+            mosaique_bord: true,
+            mosaique_exclues: Vec::new(),
             demarrer_origine: 0,
             corbeille_cachee: false,
             dock_tous_ecrans: true,
@@ -617,6 +635,8 @@ impl Config {
         self.enclos_opacite = self.enclos_opacite.min(90);
         self.widget_opacite = self.widget_opacite.min(90);
         self.lanceur_opacite = self.lanceur_opacite.min(90);
+        self.mosaique_ecart = self.mosaique_ecart.min(40);
+        self.mosaique_duree = self.mosaique_duree.min(800);
         self.ilot_taille = self.ilot_taille.clamp(70, 160);
         self.ilot_opacite = self.ilot_opacite.clamp(30, 100);
         self.pomodoro_travail = self.pomodoro_travail.clamp(5, 90);

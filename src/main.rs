@@ -15,6 +15,7 @@ mod action_notif;
 mod agenda;
 mod apercu;
 mod appmenu;
+mod arbre;
 mod appid;
 mod applis;
 mod config;
@@ -36,6 +37,7 @@ mod logiciels;
 mod media;
 mod menu;
 mod menu_shell;
+mod mosaique;
 mod notifs;
 mod panneau;
 mod pastilles;
@@ -712,6 +714,17 @@ fn raccourci(hwnd: HWND, a: Action) {
         }
         Action::Applis => lanceur::basculer_ici(),
         Action::Reglages => reglages::open(),
+        Action::Mosaique => {
+            config::update(|c| c.mosaique = !c.mosaique);
+            mosaique::config_changed();
+            raccourcis::appliquer();
+            reglages::refresh();
+        }
+        a => {
+            if let Some(o) = a.ordre() {
+                mosaique::demander(o);
+            }
+        }
     }
 }
 
@@ -753,11 +766,12 @@ fn tray_menu(hwnd: HWND) {
         _ => tr("Ouvrir le rabat", "Open the flap"),
     };
     let cacher = if enclos::hidden() { tr("Montrer les enclos", "Show pens") } else { tr("Cacher les enclos", "Hide pens") };
-    let [rabat_nom, devant, cacher, le_dock, reglages] = [
+    let [rabat_nom, devant, cacher, le_dock, mosaique, reglages] = [
         (rabat_nom, Action::Rabat),
         (tr("Enclos devant les fenêtres", "Pens in front of windows"), Action::EnclosDevant),
         (cacher, Action::EnclosCacher),
         (tr("Afficher le dock", "Show the dock"), Action::Dock),
+        (tr("Ranger les fenêtres en mosaïque", "Tile the windows"), Action::Mosaique),
         (tr("Réglages…", "Settings…"), Action::Reglages),
     ]
     .map(|(nom, a)| raccourcis::avec(nom, a));
@@ -774,6 +788,7 @@ fn tray_menu(hwnd: HWND) {
         Entry::Sep,
         Entry::Item(10, tr("Afficher l'îlot", "Show the island"), c.ilot),
         Entry::Item(12, &le_dock, c.dock),
+        Entry::Item(16, &mosaique, c.mosaique),
         Entry::Item(13, tr("Le dock remplace la barre des tâches", "The dock replaces the taskbar"), c.dock_barre),
         Entry::Sep,
         Entry::Item(3, &reglages, false),
@@ -791,6 +806,7 @@ fn tray_menu(hwnd: HWND) {
         }
         2 => stash::open(&stash::stash_dir()),
         15 => raccourci(hwnd, Action::EnclosDevant),
+        16 => raccourci(hwnd, Action::Mosaique),
         3 => reglages::open(),
         6 => enclos::command(enclos::CMD_NEW),
         7 => enclos::command(enclos::CMD_NEW_FOLDER),
@@ -1228,6 +1244,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 ilot::config_changed();
                 dock::config_changed();
                 lanceur::config_changed();
+                mosaique::config_changed();
                 bulles::config_changed();
                 touche_capture(hwnd);
                 if raccourcis::appliquer() {
@@ -1299,6 +1316,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 enclos::shutdown();
                 widgets::shutdown();
                 lanceur::fermer();
+                mosaique::arreter();
                 bulles::arreter();
                 ilot::shutdown();
                 dock::shutdown();
@@ -1445,6 +1463,7 @@ fn main() {
         raccourcis::init(hwnd);
         lanceur::touche_windows::init(hwnd);
         lanceur::init();
+        mosaique::config_changed();
         SetTimer(hwnd, POLL_TIMER, 2000, None);
         stash::menu_bureau(config::get().menu_bureau);
         if !config::get().accueil_fait || args.iter().any(|a| a == "--accueil") {

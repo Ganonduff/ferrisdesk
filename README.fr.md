@@ -66,6 +66,12 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 - Contient aussi l'Explorateur, les paramètres et l'alimentation (veille, redémarrer, arrêter…).
 - Couleur, effet de verre, opacité et taille des icônes au choix. La touche Windows peut l'ouvrir aussi.
 
+### Mosaïque
+
+- Un mode à activer si tu veux : les fenêtres ouvertes se partagent l'écran sans se recouvrir. Une nouvelle fenêtre prend la moitié de la place de celle qui est active, et les autres glissent pour lui laisser la place.
+- Tire une fenêtre par son titre pour la poser ailleurs, ou tire un bord pour changer le partage. Tout se fait aussi au clavier.
+- Vitesse, rebond, écart entre les fenêtres et applis à laisser libres au choix. Quand tu arrêtes le mode, les fenêtres retournent où elles étaient.
+
 ### Îlot
 
 - Une petite barre en haut de l'écran avec l'heure, les notifications, le morceau en cours et, si tu veux, la météo.
@@ -96,6 +102,17 @@ Ils marchent dans toutes les applis. Tu peux changer ou enlever chacun d'eux dan
 | `Win + Alt + V` | Ouvre l'historique du presse-papiers dans l'îlot. |
 | `Win + Alt + S` | Ouvre la vue des applis. |
 | `Win + Alt + O` | Ouvre les réglages. |
+| `Win + Alt + Espace` | Active ou arrête la mosaïque. |
+
+Pendant la mosaïque :
+
+| Touches | Ce que ça fait |
+|---|---|
+| `Ctrl + Win + Alt + flèches` | Passe à la fenêtre voisine. |
+| `Win + Alt + Maj + flèches` | Déplace la fenêtre. |
+| `Win + Alt + Entrée` | Donne tout l'espace à la fenêtre, ou la remet à sa place. |
+| `Win + Alt + Maj + R` | Met deux fenêtres côte à côte, ou l'une sur l'autre. |
+| `Win + Alt + Maj + F` | Sort la fenêtre de la mosaïque, ou l'y remet. |
 
 ### Performances du PC
 

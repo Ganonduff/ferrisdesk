@@ -52,7 +52,8 @@ pub mod onglet {
     pub const A_PROPOS: usize = 7;
     pub const RACCOURCIS: usize = 8;
     pub const APPLIS: usize = 9;
-    pub const ORDRE: [usize; 10] = [GENERAL, RABAT, ENCLOS, WIDGETS, ILOT, DOCK, APPLIS, PERF, RACCOURCIS, A_PROPOS];
+    pub const MOSAIQUE: usize = 10;
+    pub const ORDRE: [usize; 11] = [GENERAL, RABAT, ENCLOS, WIDGETS, ILOT, DOCK, APPLIS, MOSAIQUE, PERF, RACCOURCIS, A_PROPOS];
 
     pub fn nom(i: usize) -> &'static str {
         match i {
@@ -63,6 +64,7 @@ pub mod onglet {
             ILOT => tr("Îlot", "Island"),
             DOCK => "Dock",
             APPLIS => tr("Vue des applis", "App view"),
+            MOSAIQUE => tr("Mosaïque", "Tiling"),
             PERF => tr("Performances", "Performance"),
             RACCOURCIS => tr("Raccourcis", "Shortcuts"),
             _ => tr("À propos", "About"),
@@ -522,6 +524,7 @@ impl Ui {
             onglet::ILOT => self.onglet_ilot(p, x, &mut y, w, &c),
             onglet::DOCK => self.onglet_dock(p, x, &mut y, w, &c),
             onglet::APPLIS => self.onglet_applis(p, x, &mut y, w, &c),
+            onglet::MOSAIQUE => self.onglet_mosaique(p, x, &mut y, w, &c),
             onglet::PERF => self.onglet_perf(p, x, &mut y, w, &c),
             onglet::RACCOURCIS => self.onglet_raccourcis(p, x, &mut y, w, &c),
             _ => self.onglet_a_propos(p, x, &mut y, w, &c),
@@ -960,6 +963,42 @@ impl Ui {
         }
     }
 
+    fn onglet_mosaique(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        self.option(
+            p, x, y, w,
+            tr("Ranger les fenêtres en mosaïque", "Tile the windows"),
+            tr("Elles se partagent l'écran toutes seules, sans se recouvrir. Quand tu l'arrêtes, elles retournent où elles étaient.", "They share the screen on their own, without overlapping. When you turn it off, they go back where they were."),
+            c.mosaique,
+            |c| c.mosaique = !c.mosaique,
+        );
+        self.note(p, x, y, w, tr("Tire une fenêtre par son titre pour la poser ailleurs, ou tire un bord pour changer le partage.", "Drag a window by its title to put it elsewhere, or drag an edge to change how the space is shared."));
+        self.section(p, x, y, tr("Mouvement", "Motion"));
+        self.choix(p, x, y, w, tr("Vitesse", "Speed"), &[tr("Aucun", "None"), tr("Vif", "Fast"), "Normal", tr("Doux", "Slow")], &[0, 170, 280, 450], c.mosaique_duree, |c, v| c.mosaique_duree = v);
+        if c.mosaique_duree > 0 {
+            self.option(p, x, y, w, tr("Léger rebond", "Slight bounce"), tr("Les fenêtres dépassent un peu leur place avant de s'y poser.", "Windows go slightly past their place before settling."), c.mosaique_rebond, |c| c.mosaique_rebond = !c.mosaique_rebond);
+        }
+        self.section(p, x, y, tr("Apparence", "Appearance"));
+        self.slider(p, x, y, w, tr("Écart entre les fenêtres", "Gap between windows"), c.mosaique_ecart, 0, 40, " px", |c, v| c.mosaique_ecart = v);
+        self.option(p, x, y, w, tr("Bord de couleur", "Colored edge"), tr("Autour de la fenêtre active, avec la couleur de Windows. (Windows 11)", "Around the active window, with the Windows color. (Windows 11)"), c.mosaique_bord, |c| c.mosaique_bord = !c.mosaique_bord);
+        self.section(p, x, y, tr("Applis laissées libres", "Apps left alone"));
+        self.note(p, x, y, w, tr("Les boîtes de dialogue, les jeux en plein écran et les applis lancées en administrateur le sont toujours.", "Dialogs, full-screen games and apps run as administrator always are."));
+        for app in &c.mosaique_exclues {
+            let a = app.clone();
+            self.button(p, x, y, &format!("{app}   ×"), Act::Set(Box::new(move |c| c.mosaique_exclues.retain(|x| *x != a))));
+        }
+        let ouvertes = crate::mosaique::applis();
+        if !ouvertes.is_empty() {
+            self.label(x, *y, tr("Dans la mosaïque en ce moment. Clique pour en laisser une libre :", "In the tiling now. Click one to leave it alone:"), 12.5, p.text);
+            *y += 26.0 * self.scale;
+        }
+        for app in ouvertes.into_iter().filter(|a| !a.is_empty() && !c.mosaique_exclues.contains(a)) {
+            let a = app.clone();
+            self.button(p, x, y, &format!("{app}   +"), Act::Set(Box::new(move |c| c.mosaique_exclues.push(a.clone()))));
+        }
+        self.section(p, x, y, tr("Clavier", "Keyboard"));
+        self.button(p, x, y, tr("Voir et changer les raccourcis…", "See and change the shortcuts…"), Act::Tab(onglet::RACCOURCIS));
+    }
+
     fn onglet_perf(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
         crate::sysinfo::start_perf();
         let s = self.scale;
@@ -1033,6 +1072,15 @@ impl Ui {
         self.raccourci(p, x, y, w, c, Action::Applis, tr("Avec la recherche. Sur l'écran où est la souris.", "With the search. On the screen where the mouse is."));
         self.section(p, x, y, "Ferrisdesk");
         self.raccourci(p, x, y, w, c, Action::Reglages, tr("Cette fenêtre.", "This window."));
+        self.section(p, x, y, tr("Mosaïque", "Tiling"));
+        self.raccourci(p, x, y, w, c, Action::Mosaique, tr("Range les fenêtres, ou les remet où elles étaient.", "Tiles the windows, or puts them back where they were."));
+        if c.mosaique {
+            for (a, _) in raccourcis::DANS_MOSAIQUE {
+                self.raccourci(p, x, y, w, c, a, "");
+            }
+        } else {
+            self.note(p, x, y, w, tr("Les autres raccourcis de la mosaïque s'affichent quand elle est active.", "The other tiling shortcuts appear while it is on."));
+        }
         if !c.raccourcis.is_empty() {
             self.button(p, x, y, tr("Remettre les raccourcis d'origine", "Restore the original shortcuts"), Act::RaccourcisOrigine);
         }

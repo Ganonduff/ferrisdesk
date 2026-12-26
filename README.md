@@ -66,6 +66,12 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 - Also holds File Explorer, the settings and the power menu (sleep, restart, shut down…).
 - Pick its color, glass effect, opacity and icon size. The Windows key can open it too.
 
+### Tiling
+
+- An optional mode: open windows share the screen without overlapping. A new window takes half of the active one's space, and the others slide to make room.
+- Drag a window by its title to put it elsewhere, or drag an edge to change how the space is shared. Everything works from the keyboard too.
+- Pick the speed, the bounce, the gap between windows and the apps to leave alone. When you turn the mode off, windows go back where they were.
+
 ### Island
 
 - A small bar at the top of the screen with the time, notifications, the current song and, if you want, the weather.
@@ -96,6 +102,17 @@ They work from any app, and you can change or remove each one in Settings → Sh
 | `Win + Alt + V` | Opens the clipboard history in the island. |
 | `Win + Alt + S` | Opens the app view. |
 | `Win + Alt + O` | Opens the settings. |
+| `Win + Alt + Space` | Turns tiling on or off. |
+
+While tiling is on:
+
+| Keys | What it does |
+|---|---|
+| `Ctrl + Win + Alt + arrows` | Goes to the next window that way. |
+| `Win + Alt + Shift + arrows` | Moves the window. |
+| `Win + Alt + Enter` | Gives the window all the space, or puts it back. |
+| `Win + Alt + Shift + R` | Puts two windows side by side, or stacked. |
+| `Win + Alt + Shift + F` | Takes the window out of the tiling, or puts it back. |
 
 ### PC performance
 

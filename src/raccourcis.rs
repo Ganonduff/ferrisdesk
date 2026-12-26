@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
+use crate::arbre::Dir;
 use crate::config::{self, Config};
 use crate::i18n::tr;
+use crate::mosaique::Ordre;
 
 /// Numéros de WM_HOTKEY : 1 est à Impr écran (main.rs).
 const ECHAP: i32 = 2;
@@ -29,9 +31,37 @@ pub enum Action {
     Dock,
     Reglages,
     Applis,
+    Mosaique,
+    // Seulement quand la mosaïque est active (mosaique.rs).
+    AllerGauche,
+    AllerDroite,
+    AllerHaut,
+    AllerBas,
+    DeplacerGauche,
+    DeplacerDroite,
+    DeplacerHaut,
+    DeplacerBas,
+    Agrandir,
+    Tourner,
+    Liberer,
 }
 
-pub const ACTIONS: [Action; 9] = [Action::EnclosDevant, Action::EnclosCacher, Action::Rabat, Action::Ilot, Action::Notifs, Action::Presse, Action::Dock, Action::Reglages, Action::Applis];
+pub const ACTIONS: [Action; 21] = [Action::EnclosDevant, Action::EnclosCacher, Action::Rabat, Action::Ilot, Action::Notifs, Action::Presse, Action::Dock, Action::Reglages, Action::Applis, Action::Mosaique, Action::AllerGauche, Action::AllerDroite, Action::AllerHaut, Action::AllerBas, Action::DeplacerGauche, Action::DeplacerDroite, Action::DeplacerHaut, Action::DeplacerBas, Action::Agrandir, Action::Tourner, Action::Liberer];
+
+/// Celles qui agissent dans la mosaïque.
+pub const DANS_MOSAIQUE: [(Action, Ordre); 11] = [
+    (Action::AllerGauche, Ordre::Aller(Dir::Gauche)),
+    (Action::AllerDroite, Ordre::Aller(Dir::Droite)),
+    (Action::AllerHaut, Ordre::Aller(Dir::Haut)),
+    (Action::AllerBas, Ordre::Aller(Dir::Bas)),
+    (Action::DeplacerGauche, Ordre::Deplacer(Dir::Gauche)),
+    (Action::DeplacerDroite, Ordre::Deplacer(Dir::Droite)),
+    (Action::DeplacerHaut, Ordre::Deplacer(Dir::Haut)),
+    (Action::DeplacerBas, Ordre::Deplacer(Dir::Bas)),
+    (Action::Agrandir, Ordre::Agrandir),
+    (Action::Tourner, Ordre::Tourner),
+    (Action::Liberer, Ordre::Liberer),
+];
 
 const WIN: u32 = MOD_WIN.0;
 const CTRL: u32 = MOD_CONTROL.0;
@@ -58,6 +88,18 @@ impl Action {
             Action::Dock => "dock",
             Action::Reglages => "reglages",
             Action::Applis => "applis",
+            Action::Mosaique => "mosaique",
+            Action::AllerGauche => "mosaique_aller_gauche",
+            Action::AllerDroite => "mosaique_aller_droite",
+            Action::AllerHaut => "mosaique_aller_haut",
+            Action::AllerBas => "mosaique_aller_bas",
+            Action::DeplacerGauche => "mosaique_deplacer_gauche",
+            Action::DeplacerDroite => "mosaique_deplacer_droite",
+            Action::DeplacerHaut => "mosaique_deplacer_haut",
+            Action::DeplacerBas => "mosaique_deplacer_bas",
+            Action::Agrandir => "mosaique_agrandir",
+            Action::Tourner => "mosaique_tourner",
+            Action::Liberer => "mosaique_liberer",
         }
     }
 
@@ -72,6 +114,18 @@ impl Action {
             Action::Dock => tr("Afficher ou masquer le dock", "Show or hide the dock"),
             Action::Reglages => tr("Réglages de Ferrisdesk", "Ferrisdesk settings"),
             Action::Applis => tr("Toutes les applis", "All apps"),
+            Action::Mosaique => tr("Activer ou arrêter la mosaïque", "Turn tiling on or off"),
+            Action::AllerGauche => tr("Passer à la fenêtre de gauche", "Go to the window on the left"),
+            Action::AllerDroite => tr("Passer à la fenêtre de droite", "Go to the window on the right"),
+            Action::AllerHaut => tr("Passer à la fenêtre du dessus", "Go to the window above"),
+            Action::AllerBas => tr("Passer à la fenêtre du dessous", "Go to the window below"),
+            Action::DeplacerGauche => tr("Déplacer la fenêtre à gauche", "Move the window left"),
+            Action::DeplacerDroite => tr("Déplacer la fenêtre à droite", "Move the window right"),
+            Action::DeplacerHaut => tr("Déplacer la fenêtre en haut", "Move the window up"),
+            Action::DeplacerBas => tr("Déplacer la fenêtre en bas", "Move the window down"),
+            Action::Agrandir => tr("Donner tout l'espace à la fenêtre", "Give the window all the space"),
+            Action::Tourner => tr("Côte à côte, ou l'une sur l'autre", "Side by side, or stacked"),
+            Action::Liberer => tr("Sortir la fenêtre de la mosaïque, ou la remettre", "Take the window out of the tiling, or put it back"),
         }
     }
 
@@ -88,6 +142,18 @@ impl Action {
             Action::Dock => return None,
             Action::Reglages => 'O', // les options
             Action::Applis => 'S',   // Start
+            Action::Mosaique => return Some(Touches { mods: WIN | ALT, touche: VK_SPACE.0 as u32 }),
+            Action::AllerGauche => return Some(Touches { mods: CTRL | WIN | ALT, touche: VK_LEFT.0 as u32 }),
+            Action::AllerDroite => return Some(Touches { mods: CTRL | WIN | ALT, touche: VK_RIGHT.0 as u32 }),
+            Action::AllerHaut => return Some(Touches { mods: CTRL | WIN | ALT, touche: VK_UP.0 as u32 }),
+            Action::AllerBas => return Some(Touches { mods: CTRL | WIN | ALT, touche: VK_DOWN.0 as u32 }),
+            Action::DeplacerGauche => return Some(Touches { mods: WIN | ALT | MAJ, touche: VK_LEFT.0 as u32 }),
+            Action::DeplacerDroite => return Some(Touches { mods: WIN | ALT | MAJ, touche: VK_RIGHT.0 as u32 }),
+            Action::DeplacerHaut => return Some(Touches { mods: WIN | ALT | MAJ, touche: VK_UP.0 as u32 }),
+            Action::DeplacerBas => return Some(Touches { mods: WIN | ALT | MAJ, touche: VK_DOWN.0 as u32 }),
+            Action::Agrandir => return Some(Touches { mods: WIN | ALT, touche: VK_RETURN.0 as u32 }),
+            Action::Tourner => return Some(Touches { mods: WIN | ALT | MAJ, touche: VIRTUAL_KEY(b'R' as u16).0 as u32 }),
+            Action::Liberer => return Some(Touches { mods: WIN | ALT | MAJ, touche: VIRTUAL_KEY(b'F' as u16).0 as u32 }),
         };
         Some(Touches { mods: WIN | ALT, touche: lettre as u32 })
     }
@@ -95,6 +161,11 @@ impl Action {
     /// La combinaison choisie, ou celle d'origine.
     pub fn touches(self, c: &Config) -> Option<Touches> {
         c.raccourcis.get(self.cle()).copied().unwrap_or(self.origine())
+    }
+
+    /// Ce qu'elle demande à la mosaïque.
+    pub fn ordre(self) -> Option<Ordre> {
+        DANS_MOSAIQUE.iter().find(|x| x.0 == self).map(|x| x.1)
     }
 
     /// Windows a refusé de la réserver : une autre appli l'a déjà.
@@ -127,6 +198,10 @@ pub fn appliquer() -> bool {
         }
         if c.raccourcis_actifs && !SUSPENDUS.load(Ordering::Relaxed) {
             for a in ACTIONS {
+                // Les flèches ne sont prises que pendant la mosaïque.
+                if !c.mosaique && a.ordre().is_some() {
+                    continue;
+                }
                 let Some(t) = a.touches(&c) else { continue };
                 if RegisterHotKey(h, BASE + a as i32, HOT_KEY_MODIFIERS(t.mods) | MOD_NOREPEAT, t.touche).is_err() {
                     refuses |= 1 << a as u32;
