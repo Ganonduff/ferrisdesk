@@ -28,9 +28,10 @@ pub enum Action {
     Presse,
     Dock,
     Reglages,
+    Applis,
 }
 
-pub const ACTIONS: [Action; 8] = [Action::EnclosDevant, Action::EnclosCacher, Action::Rabat, Action::Ilot, Action::Notifs, Action::Presse, Action::Dock, Action::Reglages];
+pub const ACTIONS: [Action; 9] = [Action::EnclosDevant, Action::EnclosCacher, Action::Rabat, Action::Ilot, Action::Notifs, Action::Presse, Action::Dock, Action::Reglages, Action::Applis];
 
 const WIN: u32 = MOD_WIN.0;
 const CTRL: u32 = MOD_CONTROL.0;
@@ -56,6 +57,7 @@ impl Action {
             Action::Presse => "presse_papiers",
             Action::Dock => "dock",
             Action::Reglages => "reglages",
+            Action::Applis => "applis",
         }
     }
 
@@ -69,6 +71,7 @@ impl Action {
             Action::Presse => tr("Historique du presse-papiers", "Clipboard history"),
             Action::Dock => tr("Afficher ou masquer le dock", "Show or hide the dock"),
             Action::Reglages => tr("Réglages de Ferrisdesk", "Ferrisdesk settings"),
+            Action::Applis => tr("Toutes les applis", "All apps"),
         }
     }
 
@@ -84,6 +87,7 @@ impl Action {
             Action::Presse => 'V', // comme Win + V
             Action::Dock => return None,
             Action::Reglages => 'O', // les options
+            Action::Applis => 'S',   // Start
         };
         Some(Touches { mods: WIN | ALT, touche: lettre as u32 })
     }

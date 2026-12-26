@@ -16,6 +16,7 @@ mod agenda;
 mod apercu;
 mod appmenu;
 mod appid;
+mod applis;
 mod config;
 mod corbeille;
 mod demarrer;
@@ -30,8 +31,10 @@ mod i18n;
 mod glisser;
 mod ilot;
 mod journal;
+mod lanceur;
 mod logiciels;
 mod media;
+mod menu;
 mod menu_shell;
 mod notifs;
 mod panneau;
@@ -40,6 +43,7 @@ mod perf;
 mod pile;
 mod places;
 mod raccourcis;
+mod recherche;
 mod reglages;
 mod render;
 mod reprise;
@@ -652,7 +656,7 @@ fn menu(hwnd: HWND, entries: &[(u32, &str, bool)]) -> u32 {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None).0 as u32;
+        let cmd = menu::suivre(m, TPM_LEFTALIGN, pt, hwnd);
         let _ = DestroyMenu(m);
         cmd
     }
@@ -706,6 +710,7 @@ fn raccourci(hwnd: HWND, a: Action) {
             dock::config_changed();
             reglages::refresh();
         }
+        Action::Applis => lanceur::basculer_ici(),
         Action::Reglages => reglages::open(),
     }
 }
@@ -1222,6 +1227,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 widgets::config_changed();
                 ilot::config_changed();
                 dock::config_changed();
+                lanceur::config_changed();
                 bulles::config_changed();
                 touche_capture(hwnd);
                 if raccourcis::appliquer() {
@@ -1245,6 +1251,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
 
+            lanceur::touche_windows::WM_TOUCHE_WINDOWS => {
+                devant::quitter();
+                lanceur::basculer_ici();
+                LRESULT(0)
+            }
+
             WM_HOTKEY if wp.0 == TOUCHE_CAPTURE as usize => {
                 extras::open_uri(w!("ms-screenclip:"));
                 LRESULT(0)
@@ -1254,6 +1266,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     Some(a) => raccourci(hwnd, a),
                     // Échap : ferme d'abord le menu ouvert, puis les enclos.
                     None if extras::menu_ouvert() => {
+                        menu::fermer();
                         let _ = EndMenu();
                     }
                     None => devant::quitter(),
@@ -1285,6 +1298,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = KillTimer(hwnd, POLL_TIMER);
                 enclos::shutdown();
                 widgets::shutdown();
+                lanceur::fermer();
                 bulles::arreter();
                 ilot::shutdown();
                 dock::shutdown();
@@ -1429,6 +1443,8 @@ fn main() {
         uac::surveiller();
         touche_capture(hwnd);
         raccourcis::init(hwnd);
+        lanceur::touche_windows::init(hwnd);
+        lanceur::init();
         SetTimer(hwnd, POLL_TIMER, 2000, None);
         stash::menu_bureau(config::get().menu_bureau);
         if !config::get().accueil_fait || args.iter().any(|a| a == "--accueil") {

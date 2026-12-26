@@ -58,6 +58,14 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 - Peut remplacer la barre des tâches de Windows. Il affiche alors la zone de notification et l'heure, et le menu Démarrer peut s'ouvrir du côté de son icône.
 - Peut se cacher tout le temps, ou seulement si une fenêtre est maximisée.
 
+### Vue des applis
+
+- Le bouton Démarrer du dock montre toutes tes applis dans un grand panneau, avec une recherche. Elle trouve aussi tes fichiers, tes dossiers et les programmes absents du menu, lecteurs réseau compris. Une option rend le menu Démarrer de Windows.
+- Épingle tes applis préférées en haut.
+- Fais glisser une appli sur une autre pour les ranger dans un groupe, et donne-lui un nom.
+- Contient aussi l'Explorateur, les paramètres et l'alimentation (veille, redémarrer, arrêter…).
+- Couleur, effet de verre, opacité et taille des icônes au choix. La touche Windows peut l'ouvrir aussi.
+
 ### Îlot
 
 - Une petite barre en haut de l'écran avec l'heure, les notifications, le morceau en cours et, si tu veux, la météo.
@@ -86,6 +94,7 @@ Ils marchent dans toutes les applis. Tu peux changer ou enlever chacun d'eux dan
 | `Win + Alt + I` | Ouvre l'îlot. |
 | `Win + Alt + A` | Ouvre les notifications dans l'îlot. |
 | `Win + Alt + V` | Ouvre l'historique du presse-papiers dans l'îlot. |
+| `Win + Alt + S` | Ouvre la vue des applis. |
 | `Win + Alt + O` | Ouvre les réglages. |
 
 ### Performances du PC
@@ -157,6 +166,7 @@ Ferrisdesk utilise directement l'API Win32, sans bibliothèque d'interface. Les 
 | `main.rs`, `capture.rs`, `stash.rs` | rabat, capture en direct, fichiers de la réserve |
 | `enclos.rs`, `titre.rs`, `devant.rs` | enclos |
 | `dock.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs` | dock, zone de notification, ses panneaux et ses dossiers |
+| `lanceur.rs`, `applis.rs`, `recherche.rs`, `demarrer.rs` | vue des applis, menu Démarrer de Windows |
 | `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs` | îlot, notifications, volume |
 | `widgets.rs`, `agenda.rs` | widgets, agenda |
 | `sysinfo.rs`, `capteurs.rs`, `perf.rs` | mesures du PC et météo |

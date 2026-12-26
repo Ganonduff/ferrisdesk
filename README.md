@@ -58,6 +58,14 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 - Can replace the Windows taskbar. It then shows the notification area and the clock, and the Start menu can open on the side of its icon.
 - Can hide all the time, or only when a window is maximized.
 
+### App view
+
+- The dock's Start button shows all your apps in a large panel, with a search. It also finds your files, folders and programs missing from the menu, network drives included. An option brings back the Windows Start menu.
+- Pin your favorite apps at the top.
+- Drag an app onto another to put them in a group, and give it a name.
+- Also holds File Explorer, the settings and the power menu (sleep, restart, shut down…).
+- Pick its color, glass effect, opacity and icon size. The Windows key can open it too.
+
 ### Island
 
 - A small bar at the top of the screen with the time, notifications, the current song and, if you want, the weather.
@@ -86,6 +94,7 @@ They work from any app, and you can change or remove each one in Settings → Sh
 | `Win + Alt + I` | Opens the island. |
 | `Win + Alt + A` | Opens the notifications in the island. |
 | `Win + Alt + V` | Opens the clipboard history in the island. |
+| `Win + Alt + S` | Opens the app view. |
 | `Win + Alt + O` | Opens the settings. |
 
 ### PC performance
@@ -157,6 +166,7 @@ Ferrisdesk uses the Win32 API directly, without a UI framework. Comments and nam
 | `main.rs`, `capture.rs`, `stash.rs` | flap, live capture, stashed files |
 | `enclos.rs`, `titre.rs`, `devant.rs` | pens |
 | `dock.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs` | dock, notification area, its panels and folders |
+| `lanceur.rs`, `applis.rs`, `recherche.rs`, `demarrer.rs` | app view, Windows Start menu |
 | `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs` | island, notifications, volume |
 | `widgets.rs`, `agenda.rs` | widgets, calendar |
 | `sysinfo.rs`, `capteurs.rs`, `perf.rs` | PC readings and weather |

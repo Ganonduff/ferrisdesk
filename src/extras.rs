@@ -253,7 +253,12 @@ pub fn clipboard_text(hwnd: HWND) -> Option<String> {
 
 /// Remet un texte de l'historique dans le presse-papiers (et en tête de liste).
 pub fn clip_copy(hwnd: HWND, i: usize) {
-    let Some(text) = clip_hist().lock().ok().and_then(|h| h.get(i).cloned()) else { return };
+    if let Some(text) = clip_hist().lock().ok().and_then(|h| h.get(i).cloned()) {
+        copier(hwnd, text);
+    }
+}
+
+pub fn copier(hwnd: HWND, text: String) {
     unsafe {
         if OpenClipboard(hwnd).is_err() {
             return;
@@ -443,6 +448,9 @@ pub fn toggle_dark_mode() {
 /// Un menu est-il ouvert à l'écran (le nôtre ou celui d'une appli) ? L'îlot et le dock ne
 /// doivent alors pas repasser au-dessus de tout : ils le cacheraient.
 pub fn menu_ouvert() -> bool {
+    if crate::menu::ouvert() {
+        return true;
+    }
     let mut h = HWND::default();
     unsafe {
         while let Ok(n) = FindWindowExW(HWND::default(), h, w!("#32768"), PCWSTR::null()) {

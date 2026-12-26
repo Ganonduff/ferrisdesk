@@ -1349,7 +1349,7 @@ pub(crate) fn show_menu_en(hwnd: HWND, entries: &[Entry], (pt, alignement): (POI
         let Ok(m) = CreatePopupMenu() else { return 0 };
         build(m, entries);
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | alignement, pt.x, pt.y, 0, hwnd, None).0 as u32;
+        let cmd = crate::menu::suivre(m, alignement, pt, hwnd);
         let _ = DestroyMenu(m);
         cmd
     }
@@ -1362,7 +1362,7 @@ pub(crate) fn show_menu(hwnd: HWND, entries: &[Entry]) -> u32 {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None).0 as u32;
+        let cmd = crate::menu::suivre(m, TPM_LEFTALIGN, pt, hwnd);
         let _ = DestroyMenu(m);
         cmd
     }

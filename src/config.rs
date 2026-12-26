@@ -344,6 +344,24 @@ pub struct Config {
     /// Quand le dock remplace la barre : le menu Démarrer s'ouvre à gauche ou au centre, selon
     /// la place de son icône.
     pub dock_menu_suit: bool,
+    // --- Vue des applis (lanceur.rs) ---
+    /// Le bouton Démarrer du dock ouvre notre vue des applis ; sinon, le menu de Windows.
+    pub lanceur: bool,
+    /// La touche Windows aussi.
+    pub lanceur_touche: bool,
+    pub lanceur_couleur: Couleur,
+    pub lanceur_effet: Effet,
+    pub lanceur_opacite: u32,
+    pub lanceur_taille: TailleIcones,
+    /// Sa recherche trouve aussi les fichiers, les dossiers et les programmes hors du menu.
+    pub lanceur_fichiers: bool,
+    /// Y compris sur les lecteurs réseau.
+    pub lanceur_reseau: bool,
+    /// Applis épinglées en haut, et groupes rangés parmi les autres applis.
+    pub lanceur_epingles: Vec<String>,
+    pub lanceur_groupes: Vec<crate::lanceur::Groupe>,
+    /// Applis qu'on ne veut pas voir dans la liste.
+    pub lanceur_masquees: Vec<String>,
     /// L'alignement de la barre des tâches avant qu'on y touche (voir demarrer.rs), 0 = intact.
     pub demarrer_origine: u32,
     /// La Corbeille a été cachée du bureau depuis le dock (remontrée quand Ferrisdesk se ferme).
@@ -368,6 +386,8 @@ pub struct Config {
 
     /// « Réglages de Ferrisdesk » dans le menu clic droit du bureau.
     pub menu_bureau: bool,
+    /// Nos menus clic droit sont en verre dépoli ; sinon, les menus classiques de Windows.
+    pub menus_verre: bool,
     /// La touche Impr écran ouvre la capture de Windows.
     pub impr_ecran: bool,
     /// Raccourcis clavier (voir raccourcis.rs). Ici, seulement ceux qui ont été changés ;
@@ -471,6 +491,17 @@ impl Default for Config {
             dock_barre: false,
             barre_etat_origine: 0,
             dock_menu_suit: false,
+            lanceur: true,
+            lanceur_touche: false,
+            lanceur_couleur: Couleur::Noir,
+            lanceur_effet: Effet::VerreDepoli,
+            lanceur_opacite: 45,
+            lanceur_taille: TailleIcones::Moyenne,
+            lanceur_fichiers: true,
+            lanceur_reseau: true,
+            lanceur_epingles: Vec::new(),
+            lanceur_groupes: Vec::new(),
+            lanceur_masquees: Vec::new(),
             demarrer_origine: 0,
             corbeille_cachee: false,
             dock_tous_ecrans: true,
@@ -483,6 +514,7 @@ impl Default for Config {
             dock_zone: true,
             ilot_tous_ecrans: true,
             menu_bureau: true,
+            menus_verre: true,
             impr_ecran: true,
             raccourcis_actifs: true,
             raccourcis: Default::default(),
@@ -532,6 +564,13 @@ fn migrer(mut v: serde_json::Value) -> serde_json::Value {
             o.insert(widget.into(), x);
         }
     }
+    // Les épinglées de la vue des applis étaient le premier groupe.
+    if !o.contains_key("lanceur_epingles") {
+        let premier = o.get_mut("lanceur_groupes").and_then(|g| g.as_array_mut()).filter(|g| !g.is_empty()).map(|g| g.remove(0));
+        if let Some(a) = premier.and_then(|mut g| g.get_mut("applis").map(|a| a.take())) {
+            o.insert("lanceur_epingles".into(), a);
+        }
+    }
     v
 }
 
@@ -577,6 +616,7 @@ impl Config {
         self.taille_ferme = self.taille_ferme.clamp(FERME_MIN, FERME_MAX);
         self.enclos_opacite = self.enclos_opacite.min(90);
         self.widget_opacite = self.widget_opacite.min(90);
+        self.lanceur_opacite = self.lanceur_opacite.min(90);
         self.ilot_taille = self.ilot_taille.clamp(70, 160);
         self.ilot_opacite = self.ilot_opacite.clamp(30, 100);
         self.pomodoro_travail = self.pomodoro_travail.clamp(5, 90);
@@ -619,13 +659,20 @@ pub fn recharger() {
 }
 
 /// Change les réglages et les enregistre.
+///
+/// Un changement à la fois, mais `f` peut lire les réglages (même sans le voir : `tr` lit la
+/// langue). Leur verrou n'est donc pas tenu pendant ce temps, sinon le programme s'attendrait
+/// lui-même.
 pub fn update(f: impl FnOnce(&mut Config)) {
+    static UN_SEUL: Mutex<()> = Mutex::new(());
+    let Ok(_un) = UN_SEUL.lock() else { return };
+    let mut n = Config::clone(&get());
+    f(&mut n);
+    let n = Arc::new(n.clamped());
     if let Ok(mut c) = cell().lock() {
-        let mut n = Config::clone(&c);
-        f(&mut n);
-        *c = Arc::new(n.clamped());
-        save(&c);
+        *c = n.clone();
     }
+    save(&n);
 }
 
 /// Remet les réglages par défaut. Ce que l'utilisateur a rangé ou ajouté (applis gardées,
@@ -648,6 +695,9 @@ pub fn reset() {
             ilot_pilule_droite: a.ilot_pilule_droite,
             ilot_discret: a.ilot_discret,
             maj_masquees: a.maj_masquees,
+            lanceur_epingles: a.lanceur_epingles,
+            lanceur_groupes: a.lanceur_groupes,
+            lanceur_masquees: a.lanceur_masquees,
             meteo_ville: a.meteo_ville,
             meteo_lat: a.meteo_lat,
             meteo_lon: a.meteo_lon,
@@ -661,6 +711,21 @@ pub fn reset() {
 mod tests {
     use super::*;
 
+    /// Lire les réglages pendant qu'on les change ne bloque pas le programme.
+    /// (LOCALAPPDATA doit désigner un dossier d'essai.)
+    #[test]
+    #[ignore]
+    fn lire_en_changeant() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            update(|c| c.meteo_ville = format!("{} {}", tr("Ville", "City"), get().dock_taille));
+            let _ = tx.send(get().meteo_ville.clone());
+        });
+        let v = rx.recv_timeout(std::time::Duration::from_secs(3)).expect("bloqué");
+        assert!(v.ends_with(&get().dock_taille.to_string()));
+    }
+
     /// Un fichier de la 0.2.7 garde son aspect : couleurs, widgets, « translucide ».
     #[test]
     fn reglages_d_avant() {
@@ -672,6 +737,8 @@ mod tests {
         // Déjà réglés à part : on n'y touche plus.
         let c = lire(r#"{"enclos_effet": "flou", "widget_effet": "teinte", "widget_opacite": 70}"#);
         assert_eq!((c.enclos_effet, c.widget_effet, c.widget_opacite), (Effet::Flou, Effet::Teinte, 70));
+        let c = lire(r#"{"lanceur_groupes": [{"nom": "Haut", "applis": ["a", "b"]}, {"nom": "Jeux", "applis": ["c"]}]}"#);
+        assert_eq!((c.lanceur_epingles.concat(), c.lanceur_groupes.len(), c.lanceur_groupes[0].nom.as_str()), ("ab".into(), 1, "Jeux"));
         // Ce qu'on enregistre se relit.
         let v = serde_json::to_value(Config { dock_couleur: Couleur::Bleu, ..Default::default() }).unwrap();
         assert_eq!(serde_json::from_value::<Config>(migrer(v)).unwrap().dock_couleur, Couleur::Bleu);

@@ -1177,7 +1177,7 @@ mod tests {
                 let t = Instant::now();
                 while t.elapsed().as_secs() < 10 {
                     std::thread::sleep(std::time::Duration::from_millis(50));
-                    if FindWindowW(w!("#32768"), PCWSTR::null()).is_ok_and(|m| IsWindowVisible(m).as_bool()) {
+                    if FindWindowW(crate::menu::CLASSE, PCWSTR::null()).is_ok_and(|m| IsWindowVisible(m).as_bool()) {
                         std::thread::sleep(std::time::Duration::from_millis(400));
                         let p = FindWindowW(w!("FerrisdeskPanneau"), PCWSTR::null()).is_ok_and(|p| IsWindowVisible(p).as_bool());
                         let _ = PostMessageW(FindWindowW(w!("FerrisdeskMenu"), PCWSTR::null()).unwrap(), WM_CANCELMODE, WPARAM(0), LPARAM(0));

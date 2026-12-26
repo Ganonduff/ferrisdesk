@@ -51,7 +51,8 @@ pub mod onglet {
     pub const PERF: usize = 6;
     pub const A_PROPOS: usize = 7;
     pub const RACCOURCIS: usize = 8;
-    pub const ORDRE: [usize; 9] = [GENERAL, RABAT, ENCLOS, WIDGETS, ILOT, DOCK, PERF, RACCOURCIS, A_PROPOS];
+    pub const APPLIS: usize = 9;
+    pub const ORDRE: [usize; 10] = [GENERAL, RABAT, ENCLOS, WIDGETS, ILOT, DOCK, APPLIS, PERF, RACCOURCIS, A_PROPOS];
 
     pub fn nom(i: usize) -> &'static str {
         match i {
@@ -61,6 +62,7 @@ pub mod onglet {
             WIDGETS => "Widgets",
             ILOT => tr("Îlot", "Island"),
             DOCK => "Dock",
+            APPLIS => tr("Vue des applis", "App view"),
             PERF => tr("Performances", "Performance"),
             RACCOURCIS => tr("Raccourcis", "Shortcuts"),
             _ => tr("À propos", "About"),
@@ -144,7 +146,7 @@ pub fn accent() -> [u8; 3] {
     }
 }
 
-fn is_dark() -> bool {
+pub fn is_dark() -> bool {
     match config::get().theme {
         Theme::Sombre => true,
         Theme::Clair => false,
@@ -519,6 +521,7 @@ impl Ui {
             onglet::WIDGETS => self.onglet_widgets(p, x, &mut y, w, &c),
             onglet::ILOT => self.onglet_ilot(p, x, &mut y, w, &c),
             onglet::DOCK => self.onglet_dock(p, x, &mut y, w, &c),
+            onglet::APPLIS => self.onglet_applis(p, x, &mut y, w, &c),
             onglet::PERF => self.onglet_perf(p, x, &mut y, w, &c),
             onglet::RACCOURCIS => self.onglet_raccourcis(p, x, &mut y, w, &c),
             _ => self.onglet_a_propos(p, x, &mut y, w, &c),
@@ -539,7 +542,7 @@ impl Ui {
         const LANGUES: [Langue; 3] = [Langue::Auto, Langue::Fr, Langue::En];
         const THEMES: [Theme; 3] = [Theme::Systeme, Theme::Sombre, Theme::Clair];
         self.choix(p, x, y, w, tr("Langue", "Language"), &[tr("Celle de Windows", "Same as Windows"), "Français", "English"], &LANGUES, c.langue, |c, v| c.langue = v);
-        self.choix(p, x, y, w, tr("Thème de cette fenêtre", "Theme of this window"), &[tr("Celui de Windows", "Same as Windows"), tr("Sombre", "Dark"), tr("Clair", "Light")], &THEMES, c.theme, |c, v| c.theme = v);
+        self.choix(p, x, y, w, tr("Thème de cette fenêtre et des menus", "Theme of this window and the menus"), &[tr("Celui de Windows", "Same as Windows"), tr("Sombre", "Dark"), tr("Clair", "Light")], &THEMES, c.theme, |c, v| c.theme = v);
         self.section(p, x, y, "Windows");
         let auto = stash::autostart_enabled();
         self.toggle(p, x, y, w, tr("Démarrer avec Windows", "Start with Windows"), tr("Ferrisdesk se lance à l'ouverture de session.", "Ferrisdesk starts when you sign in."), auto, Act::Autostart(!auto));
@@ -549,6 +552,13 @@ impl Ui {
             tr("Ajoute « Réglages de Ferrisdesk ». Sous Windows 11, il est dans « Afficher plus d'options ».", "Adds “Ferrisdesk settings”. On Windows 11, it is under “Show more options”."),
             c.menu_bureau,
             |c| c.menu_bureau = !c.menu_bureau,
+        );
+        self.option(
+            p, x, y, w,
+            tr("Menus en verre dépoli", "Frosted glass menus"),
+            tr("Les menus clic droit de Ferrisdesk, comme ceux de Windows 11.", "Ferrisdesk's right-click menus, like those of Windows 11."),
+            c.menus_verre,
+            |c| c.menus_verre = !c.menus_verre,
         );
         self.option(
             p, x, y, w,
@@ -863,7 +873,8 @@ impl Ui {
             c.dock_barre,
             |c| c.dock_barre = !c.dock_barre,
         );
-        if c.dock_barre && crate::demarrer::deux_places() {
+        self.button(p, x, y, tr("Bouton Démarrer…", "Start button…"), Act::Tab(onglet::APPLIS));
+        if c.dock_barre && !c.lanceur && crate::demarrer::deux_places() {
             self.option(
                 p, x, y, w,
                 tr("Menu Démarrer près de son icône", "Start menu near its icon"),
@@ -906,6 +917,47 @@ impl Ui {
         self.section(p, x, y, tr("Quand le cacher", "When to hide it"));
         self.masquer(p, x, y, w, c.dock_auto, c.dock_auto_max, tr("Le dock revient quand la souris touche son bord de l'écran.", "The dock comes back when the mouse touches its edge of the screen."), |c| c.dock_auto = !c.dock_auto, |c| c.dock_auto_max = !c.dock_auto_max);
         self.note(p, x, y, w, tr("Pour garder une appli : clic droit sur son icône → Garder dans le dock, ou dépose son raccourci sur le dock. Un dossier peut aussi y être déposé.", "To keep an app: right-click its icon → Keep in dock, or drop its shortcut on the dock. You can also drop a folder there."));
+    }
+
+    fn onglet_applis(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        self.choix(p, x, y, w, tr("Le bouton Démarrer du dock ouvre", "The dock's Start button opens"), &[tr("La vue des applis", "The app view"), tr("Le menu de Windows", "The Windows menu")], &[true, false], c.lanceur, |c, v| c.lanceur = v);
+        if !c.lanceur {
+            return self.note(p, x, y, w, tr("Tes groupes sont gardés : tu les retrouveras en revenant à la vue des applis.", "Your groups are kept: you will find them when you go back to the app view."));
+        }
+        self.note(p, x, y, w, tr("Tape pour chercher. Fais glisser une appli en haut pour l'épingler, ou sur une autre pour faire un groupe. Clic droit : plus de choix.", "Type to search. Drag an app to the top to pin it, or onto another one to make a group. Right-click for more."));
+        self.option(
+            p, x, y, w,
+            tr("La touche Windows l'ouvre aussi", "The Windows key opens it too"),
+            tr("Win + une autre touche marche comme avant. Ferrisdesk regarde seulement si la touche Windows est appuyée seule ; il ne retient rien.", "Win + another key works as before. Ferrisdesk only checks whether the Windows key is pressed alone; it records nothing."),
+            c.lanceur_touche,
+            |c| c.lanceur_touche = !c.lanceur_touche,
+        );
+        self.option(
+            p, x, y, w,
+            tr("Chercher aussi dans les fichiers", "Search files too"),
+            tr("Fichiers, dossiers et programmes absents du menu, sur les disques internes. Seuls les noms sont lus, et rien ne quitte ton PC.", "Files, folders and programs missing from the menu, on internal drives. Only names are read, and nothing leaves your PC."),
+            c.lanceur_fichiers,
+            |c| c.lanceur_fichiers = !c.lanceur_fichiers,
+        );
+        if c.lanceur_fichiers {
+            self.option(
+                p, x, y, w,
+                tr("Et sur les lecteurs réseau", "And on network drives"),
+                tr("Ceux qui ont une lettre, comme Z:. Leurs résultats peuvent arriver plus tard, et la recherche peut réveiller un serveur en veille.", "The ones with a letter, such as Z:. Their results may come later, and searching may wake a sleeping server."),
+                c.lanceur_reseau,
+                |c| c.lanceur_reseau = !c.lanceur_reseau,
+            );
+        }
+        self.section(p, x, y, tr("Apparence", "Appearance"));
+        self.couleurs(p, x, y, w, Some(c.lanceur_couleur), "", |_, v| Act::Set(Box::new(move |c| c.lanceur_couleur = v)));
+        self.effet(p, x, y, w, c.lanceur_effet, |c, v| c.lanceur_effet = v);
+        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.lanceur_opacite, 0, 90, "%", |c, v| c.lanceur_opacite = v);
+        const TAILLES: [TailleIcones; 3] = [TailleIcones::Petite, TailleIcones::Moyenne, TailleIcones::Grande];
+        self.choix(p, x, y, w, tr("Taille des icônes", "Icon size"), &[tr("Petite", "Small"), tr("Moyenne", "Medium"), tr("Grande", "Large")], &TAILLES, c.lanceur_taille, |c, v| c.lanceur_taille = v);
+        if !c.lanceur_masquees.is_empty() {
+            let t = format!("{} ({})", tr("Remontrer les applis masquées", "Show hidden apps again"), c.lanceur_masquees.len());
+            self.button(p, x, y, &t, Act::Set(Box::new(|c| c.lanceur_masquees.clear())));
+        }
     }
 
     fn onglet_perf(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
@@ -978,6 +1030,7 @@ impl Ui {
         let desc = if c.ilot && c.ilot_presse { tr("Les derniers textes copiés, dans l'îlot.", "The last copied texts, in the island.") } else { tr("Désactivé : « Historique du presse-papiers », onglet Îlot.", "Off: “Clipboard history”, Island tab.") };
         self.raccourci(p, x, y, w, c, Action::Presse, desc);
         self.raccourci(p, x, y, w, c, Action::Dock, tr("La barre des tâches de Windows revient quand il est masqué.", "The Windows taskbar comes back while it is hidden."));
+        self.raccourci(p, x, y, w, c, Action::Applis, tr("Avec la recherche. Sur l'écran où est la souris.", "With the search. On the screen where the mouse is."));
         self.section(p, x, y, "Ferrisdesk");
         self.raccourci(p, x, y, w, c, Action::Reglages, tr("Cette fenêtre.", "This window."));
         if !c.raccourcis.is_empty() {

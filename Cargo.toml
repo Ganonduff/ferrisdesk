@@ -1,6 +1,6 @@
 [package]
 name = "ferrisdesk"
-version = "0.2.10"
+version = "0.2.11"
 edition = "2021"
 description = "Range et personnalise le bureau de Windows : groupes d'icônes, dock, îlot, widgets et coin qui se replie"
 repository = "https://github.com/Ganonduff/ferrisdesk"

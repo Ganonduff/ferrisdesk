@@ -120,7 +120,7 @@ pub fn montrer(chemin: &Path, notres: &[(u32, &str)], renommer: bool) -> Choix {
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, None).0 as u32;
+        let cmd = crate::menu::suivre(menu, TPM_LEFTALIGN, p, hwnd);
         let choix = match (cmd, &cm) {
             (0, _) => Choix::Rien,
             (c, _) if c >= NOTRES => Choix::Notre(c - NOTRES),
@@ -162,6 +162,56 @@ unsafe fn executer(cm: &IContextMenu, id: u32, chemin: &Path, p: POINT) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Le vrai menu d'un raccourci, affiché en verre dépoli, avec « Envoyer vers » ouvert au
+    /// clavier (4 s à l'écran). FERRISDESK_RENDU=dossier en garde une capture.
+    /// `cargo test --release menu_fichier_reel -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn menu_fichier_reel() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let f = std::path::PathBuf::from("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Accessories\\Paint.lnk");
+            let f = if f.exists() { f } else { std::env::current_exe().unwrap() };
+            let avant = GetForegroundWindow();
+            crate::dock::activate(fenetre());
+            let brut = fenetre().0 as isize;
+            let t = std::thread::spawn(move || {
+                let touche = |m: u32, w: usize| {
+                    let _ = PostMessageW(HWND(brut as *mut _), m, WPARAM(w), LPARAM(0));
+                    std::thread::sleep(std::time::Duration::from_millis(90));
+                };
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                let ouvert = crate::menu::ouvert();
+                // Descend, et s'arrête au deuxième sous-menu (« Envoyer vers », après « Donner accès à »).
+                let mut vus = 0;
+                for _ in 0..20 {
+                    touche(WM_KEYDOWN, 0x28); // bas
+                    touche(WM_KEYDOWN, 0x27); // droite
+                    let (mut n, mut h) = (0, HWND::default());
+                    while let Ok(x) = FindWindowExW(HWND::default(), h, crate::menu::CLASSE, None) {
+                        (h, n) = (x, n + 1);
+                    }
+                    vus += (n > 1) as u32;
+                    if vus == 2 {
+                        break;
+                    }
+                    if n > 1 {
+                        touche(WM_KEYDOWN, 0x25); // gauche
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                if let Ok(d) = std::env::var("FERRISDESK_RENDU") {
+                    let _ = std::os::windows::process::CommandExt::creation_flags(&mut std::process::Command::new("python"), 0x0800_0000).args(["-c", "import sys;from PIL import ImageGrab;ImageGrab.grab(all_screens=True).save(sys.argv[1])", &format!("{d}/menu_fichier.png")]).status();
+                }
+                crate::menu::fermer();
+                ouvert && vus == 2
+            });
+            let c = montrer(&f, &[(2, "Afficher dans l'Explorateur"), (3, "Remettre sur le bureau"), (4, "Options de l'enclos…")], true);
+            assert!(t.join().unwrap() && matches!(c, Choix::Rien));
+            crate::dock::activate(avant);
+        }
+    }
 
     /// Liste le vrai menu d'un fichier, puis le supprime (Corbeille) par la commande du menu :
     /// `cargo test --release menu_reel -- --ignored --nocapture`

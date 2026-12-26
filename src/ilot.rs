@@ -2787,7 +2787,7 @@ unsafe fn suivre_menu(hwnd: HWND, m: HMENU) -> u32 {
     let _ = GetCursorPos(&mut pt);
     with(|i| i.menu = true);
     let _ = SetForegroundWindow(hwnd);
-    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None).0 as u32;
+    let cmd = crate::menu::suivre(m, TPM_LEFTALIGN, pt, hwnd);
     with(|i| {
         i.menu = false;
         i.left_at = Some(Instant::now()); // la souris qui bouge dessus l'annule

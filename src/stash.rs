@@ -359,6 +359,12 @@ pub(crate) fn index_genre(ext: &str) -> Option<i32> {
     if propre { None } else { index(Path::new(&format!("fichier.{ext}")), SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES, FICHIER) }
 }
 
+/// L'icône commune à cette extension ou aux dossiers, sans jamais lire le disque.
+pub(crate) fn index_commun(ext: &str, dossier: bool) -> Option<i32> {
+    let attributs = if dossier { 0x10 } else { 0x80 }; // FILE_ATTRIBUTE_DIRECTORY, _NORMAL
+    index(Path::new(&format!("fichier.{ext}")), SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES, attributs)
+}
+
 fn index(path: &Path, quoi: SHGFI_FLAGS, attributs: u32) -> Option<i32> {
     let p = wide(path.as_os_str());
     let mut sfi = SHFILEINFOW::default();
@@ -454,10 +460,15 @@ pub(crate) fn nom_appli(id: &str) -> Option<String> {
 /// L'icône d'une appli du Store (par son identifiant), celle du menu Démarrer : sa fenêtre,
 /// tenue par Windows (ApplicationFrameHost), n'en donne aucune.
 pub(crate) fn icone_appli(id: &str) -> Option<Image> {
+    icone_appli_px(id, 48)
+}
+
+/// La même, à cette taille.
+pub(crate) fn icone_appli_px(id: &str, px: i32) -> Option<Image> {
     let p = wide(std::ffi::OsStr::new(&format!("shell:AppsFolder\\{id}")));
     unsafe {
         let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None).ok()?;
-        let bmp = f.GetImage(SIZE { cx: 48, cy: 48 }, SIIGBF_ICONONLY).ok()?;
+        let bmp = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok()?;
         let mut bm = BITMAP::default();
         GetObjectW(bmp, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void));
         let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
@@ -469,7 +480,7 @@ pub(crate) fn icone_appli(id: &str) -> Option<Image> {
     }
 }
 
-unsafe fn bitmap_bits(dc: HDC, bmp: HBITMAP, w: i32, h: i32) -> Vec<u32> {
+pub(crate) unsafe fn bitmap_bits(dc: HDC, bmp: HBITMAP, w: i32, h: i32) -> Vec<u32> {
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,

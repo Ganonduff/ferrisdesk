@@ -381,6 +381,19 @@ fn garder(ecran: &str, chemins: &[PathBuf]) {
     });
 }
 
+/// Garde dans le dock de cet écran une appli choisie dans la vue des applis : son programme
+/// si elle en a un, sinon son identifiant (applis du Store).
+pub(crate) fn garder_appli(ecran: &str, id: &str, programme: Option<String>) {
+    let p = programme.unwrap_or_else(|| epingle_store(id));
+    let deja = identite(&p);
+    changer_epingles(ecran, |v| {
+        if !v.iter().any(|x| identite(x) == deja) {
+            v.push(p);
+        }
+    });
+    recomposer();
+}
+
 /// Jusqu'à la 0.2.8, un dossier déposé sur le dock était gardé comme une appli.
 fn reconnaitre_dossiers() {
     let c = config::get();
@@ -538,7 +551,7 @@ pub fn config_changed() {
             set_taskbar_hidden(false);
         }
     }
-    if !cfg.dock_menu_suit || !replacing() {
+    if !cfg.dock_menu_suit || !replacing() || cfg.lanceur {
         demarrer::rendre();
     }
     // Les icônes de notification : reçues par Ferrisdesk dès que la zone est affichée
@@ -1315,7 +1328,8 @@ impl Dock {
 
     /// Prépare la place du menu Démarrer, du côté de son icône. Vrai si elle vient de changer.
     fn suivre_demarrer(&self) -> bool {
-        config::get().dock_menu_suit && replacing() && demarrer::suivre(self.centre_demarrer(), (self.mon.right - self.mon.left) as f32, self.s)
+        let c = config::get();
+        c.dock_menu_suit && !c.lanceur && replacing() && demarrer::suivre(self.centre_demarrer(), (self.mon.right - self.mon.left) as f32, self.s)
     }
 
     /// Longueur de chaque élément (avec l'effet loupe) et longueur totale.
@@ -1852,6 +1866,9 @@ fn click(hwnd: HWND, i: usize) {
     match it.kind {
         Kind::Start => {
             let cible = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            if config::get().lanceur {
+                return crate::lanceur::basculer(cible);
+            }
             let change = with(|d| d.suivre_demarrer()).unwrap_or(false);
             demarrer::ouvrir(cible, change);
         }
@@ -2162,7 +2179,7 @@ fn show_checked(hwnd: HWND, entries: &[(u32, String, bool)]) -> u32 {
         }
         let (pt, alignement) = debut_menu();
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | alignement, pt.x, pt.y, 0, hwnd, None).0 as u32;
+        let cmd = crate::menu::suivre(m, alignement, pt, hwnd);
         let _ = DestroyMenu(m);
         fin_menu(hwnd);
         cmd
