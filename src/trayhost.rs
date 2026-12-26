@@ -404,7 +404,7 @@ mod tests {
             BULLES.lock().unwrap().extend([bulle(3, WM_APP + 1, 0, "Orbit", "Mise à jour prête"), bulle(4, WM_APP + 2, 4, "Harbor", "Mise à jour prête"), bulle(5, WM_APP + 3, 0, "", "Sans titre")]);
             let recu = || {
                 let mut m = MSG::default();
-                PeekMessageW(&mut m, h, WM_APP, WM_APP + 9, PM_REMOVE).as_bool().then_some((m.message - WM_APP, m.wParam.0, m.lParam.0))
+                PeekMessageW(&mut m, h, WM_APP, WM_APP + 9, PM_REMOVE).as_bool().then(|| (m.message - WM_APP, m.wParam.0, m.lParam.0))
             };
             assert!(!cliquer_bulle("Vinyl", "Mise à jour prête"));
             assert_eq!(recu(), None);

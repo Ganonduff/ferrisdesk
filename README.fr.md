@@ -52,8 +52,10 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 ### Dock
 
 - Montre les applis que tu gardes et celles qui sont ouvertes, sur chaque écran, avec un aperçu des fenêtres et le nombre de messages non lus.
-- Garde aussi des dossiers. Un clic montre ce qu'il y a dedans, au-dessus du dock. Dépose un fichier sur un dossier pour l'y déplacer.
-- Peut remplacer la barre des tâches de Windows. Il affiche alors la zone de notification et l'heure.
+- Se met en bas, en haut, à gauche ou à droite de l'écran.
+- Garde aussi des dossiers. Un clic montre ce qu'il y a dedans, à côté du dock. Dépose un fichier sur un dossier pour l'y déplacer.
+- Au premier lancement, il reprend les applis épinglées à ta barre des tâches, dans le même ordre.
+- Peut remplacer la barre des tâches de Windows. Il affiche alors la zone de notification et l'heure, et le menu Démarrer peut s'ouvrir du côté de son icône.
 - Peut se cacher tout le temps, ou seulement si une fenêtre est maximisée.
 
 ### Îlot
@@ -123,7 +125,7 @@ Il n'y a ni compte ni suivi.
 ## Bon à savoir
 
 - Le rabat ne marche que sur l'écran principal. Le dock et l'îlot marchent sur tous.
-- Le dock reste en bas de l'écran.
+- Le menu Démarrer s'ouvre là où Windows le place, même si le dock est en haut ou sur un côté.
 - Le dessin est fait par le processeur : compte quelques pour cent d'un cœur quand le rabat est ouvert sur un fond animé.
 - Si le rabat disparaît derrière le bureau, active *Toujours au-dessus des fenêtres* dans Réglages → Rabat.
 - `Win+D` peut cacher le rabat sur certaines versions de Windows. Clique sur l'icône près de l'horloge pour le ramener.
