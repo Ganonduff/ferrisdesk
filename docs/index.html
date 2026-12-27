@@ -4,13 +4,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ferrisdesk: organize and customize your Windows desktop</title>
-<meta name="description" content="Icon groups, a dock, an island at the top of the screen, widgets and a folding corner for your files. For Windows 10 and 11, compatible with most animated wallpapers.">
+<meta name="description" content="Icon groups, a dock, an island at the top of the screen, an app view, window tiling and widgets. Free for personal use, for Windows 10 and 11.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="icon-192.png">
 <meta property="og:title" content="Ferrisdesk: organize and customize your Windows desktop">
-<meta property="og:description" content="Icon groups, a dock, an island, widgets and a folding corner for your files. Windows 10 and 11.">
+<meta property="og:description" content="Icon groups, a dock, an island at the top of the screen, an app view, window tiling and widgets. Free for personal use, for Windows 10 and 11.">
 <meta property="og:image" content="https://ganonduff.github.io/ferrisdesk/img/desktop.png">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://ganonduff.github.io/ferrisdesk/">
+<meta property="og:image:width" content="1600">
+<meta property="og:image:height" content="900">
+<meta property="og:video" content="https://ganonduff.github.io/ferrisdesk/video/promo-en.mp4">
+<meta property="og:video:type" content="video/mp4">
+<meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" content="#1c1c24">
 <style>
   :root{
@@ -48,13 +55,21 @@
   .card h3{margin:0 0 8px;font-size:19px}
   .card h3 small{font-weight:500;color:var(--dim);font-size:14px;margin-left:6px}
   .card p{margin:0;color:var(--dim);font-size:15px}
-  .card img{width:100%;border-radius:10px;margin-bottom:14px;display:block;border:1px solid var(--line)}
+  .card img{width:100%;height:auto;border-radius:10px;margin-bottom:14px;display:block;border:1px solid var(--line)}
   pre{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px;overflow:auto;font:14px/1.5 ui-monospace,Consolas,monospace;color:#f3d9cf}
   ol{padding-left:22px;color:var(--dim)} ol li{margin:8px 0} ol b{color:var(--text)}
   code{background:var(--panel2);padding:1px 6px;border-radius:5px;font:14px ui-monospace,Consolas,monospace;color:#f3d9cf}
   footer{border-top:1px solid var(--line);margin-top:72px;padding:28px 0 48px;color:var(--dim);font-size:14px}
+  .shot video{width:100%;height:auto;aspect-ratio:16/9;display:block;border-radius:14px;border:1px solid var(--line);background:#14141a}
+  .duo{display:grid;grid-template-columns:1.5fr 1fr;gap:36px;align-items:center;margin:0 0 44px}
+  .duo.inv{grid-template-columns:1fr 1.5fr} .duo.inv img{order:2}
+  .duo img{width:100%;height:auto;display:block;border-radius:14px;border:1px solid var(--line)}
+  .duo h3{font-size:24px;margin:0 0 10px;letter-spacing:-.01em} .duo p{color:var(--dim);margin:0 0 12px}
+  kbd{background:var(--panel2);border:1px solid var(--line);border-bottom-width:2px;border-radius:6px;padding:1px 7px;font:13px ui-monospace,Consolas,monospace;color:var(--text);white-space:nowrap}
+  .tag{display:inline-block;background:rgba(230,80,31,.16);color:var(--rust2);border-radius:20px;padding:2px 12px;font-size:13px;font-weight:600;margin-bottom:10px}
   [data-l]{display:none} html[lang=en] [data-l=en], html[lang=fr] [data-l=fr]{display:revert}
-  @media (max-width:800px){.hero{grid-template-columns:1fr;text-align:left}.hero .art{order:-1}.hero .art img{width:180px}}
+  @media (max-width:480px){nav a[href="#features"]{display:none}}
+  @media (max-width:800px){.duo,.duo.inv{grid-template-columns:1fr;gap:18px} .duo.inv img{order:0} nav{gap:14px;font-size:14px} nav a.opt{display:none} .hero{grid-template-columns:1fr;text-align:left}.hero .art{order:-1}.hero .art img{width:180px}}
 </style>
 </head>
 <body>
@@ -63,7 +78,8 @@
     <a class="brand" href="#"><img src="favicon.svg" alt="">Ferrisdesk</a>
     <nav>
       <a href="#features"><span data-l="en">Features</span><span data-l="fr">Fonctions</span></a>
-      <a href="#build"><span data-l="en">Build</span><span data-l="fr">Compiler</span></a>
+      <a href="#video"><span data-l="en">Video</span><span data-l="fr">Vidéo</span></a>
+      <a class="opt" href="#build"><span data-l="en">Build</span><span data-l="fr">Compiler</span></a>
       <a href="https://github.com/Ganonduff/ferrisdesk">GitHub</a>
       <button class="lang" id="lang" type="button" aria-label="Language">FR</button>
     </nav>
@@ -76,8 +92,8 @@
         <span data-l="fr">Range et personnalise ton <em>bureau Windows.</em></span>
       </h1>
       <p>
-        <span data-l="en">Icon groups, a dock, an island at the top of the screen, widgets, and a folding corner for your files. Works with most animated wallpapers.</span>
-        <span data-l="fr">Des groupes d'icônes, un dock, un îlot en haut de l'écran, des widgets et un coin qui se replie pour tes fichiers. Compatible avec la plupart des fonds d'écran animés.</span>
+        <span data-l="en">Icon groups, a dock, an island at the top of the screen, an app view, windows that tile themselves, widgets, and a folding corner for your files. Works with most animated wallpapers.</span>
+        <span data-l="fr">Des groupes d'icônes, un dock, un îlot en haut de l'écran, une vue des applis, des fenêtres qui se rangent toutes seules, des widgets et un coin qui se replie pour tes fichiers. Compatible avec la plupart des fonds d'écran animés.</span>
       </p>
       <div class="btns">
         <a class="btn main" href="https://github.com/Ganonduff/ferrisdesk/releases/latest"><span data-l="en">Download for Windows</span><span data-l="fr">Télécharger pour Windows</span></a>
@@ -92,32 +108,53 @@
   </section>
 
   <figure class="shot">
-    <img src="img/desktop.png" width="1600" height="900" alt="A desktop with Ferrisdesk: pens, the open flap, the island, two widgets and the dock">
-    <figcaption><span data-l="en">Drawn by Ferrisdesk's own code, with made-up apps, files and wallpaper.</span><span data-l="fr">Image dessinée par le code de Ferrisdesk, avec des applis, des fichiers et un fond inventés.</span></figcaption>
+    <video id="demo" muted loop playsinline controls preload="metadata" width="1920" height="1080" data-v="demo" poster="img/desktop-en.webp" src="video/demo-en.mp4" aria-label="Demo of Ferrisdesk"></video>
+    <figcaption><span data-l="en">Ferrisdesk's own drawing code, on a made-up desktop. The app windows are invented, and move like the tiling mode does.</span><span data-l="fr">Le vrai dessin de Ferrisdesk, sur un bureau inventé. Les fenêtres d'applis sont fictives et bougent comme avec le mode Mosaïque.</span></figcaption>
   </figure>
 
   <section id="features">
     <h2><span data-l="en">What it does</span><span data-l="fr">Ce que ça fait</span></h2>
     <p class="sub"><span data-l="en">Turn on only the parts you want. Windows goes back to how it was when you quit.</span><span data-l="fr">Active seulement ce que tu veux. Windows redevient comme avant quand tu quittes.</span></p>
+    <div class="duo">
+      <img data-img="tiling" src="img/tiling-en.webp" width="1600" height="900" loading="lazy" alt="Four app windows sharing the screen without overlapping" data-alt-fr="Quatre fenêtres qui se partagent l'écran sans se recouvrir">
+      <div>
+        <span class="tag"><span data-l="en">New</span><span data-l="fr">Nouveau</span></span>
+        <h3><span data-l="en">Tiling</span><span data-l="fr">Mosaïque</span></h3>
+        <p><span data-l="en">Windows share the screen on their own. Open one, and the others slide to make room. Drag a title to move it, or an edge to resize.</span><span data-l="fr">Les fenêtres se partagent l'écran toutes seules. Ouvres-en une, et les autres glissent pour lui faire de la place. Tire un titre pour la déplacer, ou un bord pour l'agrandir.</span></p>
+        <p><span data-l="en">Off by default. <kbd>Win</kbd> <kbd>Alt</kbd> <kbd>Space</kbd> turns it on, and puts your windows back when you turn it off.</span><span data-l="fr">Désactivée au départ. <kbd>Win</kbd> <kbd>Alt</kbd> <kbd>Espace</kbd> l'active, et remet tes fenêtres à leur place quand tu l'arrêtes.</span></p>
+      </div>
+    </div>
+    <div class="duo inv">
+      <img data-img="apps" src="img/apps-en.webp" width="1600" height="900" loading="lazy" alt="The app view, with pinned apps and an open group" data-alt-fr="La vue des applis, avec des applis épinglées et un groupe ouvert">
+      <div>
+        <h3><span data-l="en">App view</span><span data-l="fr">Vue des applis</span></h3>
+        <p><span data-l="en">All your apps in one panel. Pin your favorites, and drop an app onto another to make a group.</span><span data-l="fr">Toutes tes applis dans un seul panneau. Épingle tes préférées, et dépose une appli sur une autre pour faire un groupe.</span></p>
+        <p><span data-l="en">The search also finds your files, folders and network drives. Nothing leaves your PC. <kbd>Win</kbd> <kbd>Alt</kbd> <kbd>S</kbd> opens it.</span><span data-l="fr">La recherche trouve aussi tes fichiers, tes dossiers et tes lecteurs réseau. Rien ne quitte ton PC. <kbd>Win</kbd> <kbd>Alt</kbd> <kbd>S</kbd> l'ouvre.</span></p>
+      </div>
+    </div>
     <div class="grid">
       <div class="card">
-        <img src="img/flap.png" alt="The flap: a folded desktop corner showing the wallpaper on its back">
+        <img data-img="flap" src="img/flap-en.webp" width="880" height="550" loading="lazy" alt="The flap: a folded desktop corner with files under it" data-alt-fr="Le rabat : un coin du bureau replié, avec des fichiers dessous">
         <h3><span data-l="en">Flap</span><span data-l="fr">Rabat</span></h3>
         <p><span data-l="en">Fold back a corner of the desktop to keep files under it. The back shows your wallpaper live, even an animated one.</span><span data-l="fr">Replie un coin du bureau pour garder des fichiers dessous. Le dos montre ton fond d'écran en direct, même animé.</span></p>
       </div>
       <div class="card">
+        <img data-img="pens" src="img/pens-en.webp" width="880" height="550" loading="lazy" alt="Two pens holding apps and documents" data-alt-fr="Deux enclos avec des applis et des documents">
         <h3><span data-l="en">Pens</span><span data-l="fr">Enclos</span></h3>
         <p><span data-l="en">Boxes that group your desktop icons, or show a folder. Draw a rectangle to create one, sort new files by type, double-click a title to roll it up. Win + Alt + E brings them in front of your windows.</span><span data-l="fr">Des cadres qui regroupent les icônes du bureau, ou montrent un dossier. Dessine un rectangle pour en créer un, range les nouveaux fichiers par type, double-clique sur un titre pour replier. Win + Alt + E les fait passer devant tes fenêtres.</span></p>
       </div>
       <div class="card">
+        <img data-img="dock" src="img/dock-en.webp" width="880" height="550" loading="lazy" alt="The dock with apps and PC performance" data-alt-fr="Le dock avec des applis et les performances du PC">
         <h3>Dock</h3>
         <p><span data-l="en">The apps you keep and the open ones, on each screen, with window previews and unread badges. At the bottom, top, left or right. It keeps folders too: a click shows what is inside. It can replace the Windows taskbar.</span><span data-l="fr">Les applis que tu gardes et celles qui sont ouvertes, sur chaque écran, avec l'aperçu des fenêtres et les messages non lus. En bas, en haut, à gauche ou à droite. Il garde aussi des dossiers : un clic montre ce qu'il y a dedans. Il peut remplacer la barre des tâches de Windows.</span></p>
       </div>
       <div class="card">
+        <img data-img="island" src="img/island-en.webp" width="880" height="550" loading="lazy" alt="The open island showing the calendar" data-alt-fr="L'îlot ouvert sur le calendrier">
         <h3><span data-l="en">Island</span><span data-l="fr">Îlot</span></h3>
         <p><span data-l="en">The time, notifications and current song at the top of the screen. Click it for the calendar, volume, timer, clipboard history, file shelf, weather and app updates.</span><span data-l="fr">L'heure, les notifications et le morceau en cours, en haut de l'écran. Un clic ouvre le calendrier, le volume, le minuteur, le presse-papiers, l'étagère à fichiers, la météo et les mises à jour de tes applis.</span></p>
       </div>
       <div class="card">
+        <img data-img="widgets" src="img/widgets-en.webp" width="880" height="550" loading="lazy" alt="The clock and PC performance widgets" data-alt-fr="Les widgets horloge et performances du PC">
         <h3>Widgets</h3>
         <p><span data-l="en">Clock, calendar with events from an .ics file or link, checklist, and PC performance: processor, graphics card, memory, temperatures, network.</span><span data-l="fr">Horloge, calendrier avec les événements d'un fichier ou d'un lien .ics, mémo à cocher et performances du PC : processeur, carte graphique, mémoire, températures, réseau.</span></p>
       </div>
@@ -126,6 +163,14 @@
         <p><span data-l="en">No installer and no account. The app is a single file of a few megabytes, written in Rust, in English and French.</span><span data-l="fr">Ni installateur ni compte. L'appli tient dans un seul fichier de quelques mégaoctets, écrit en Rust, en français et en anglais.</span></p>
       </div>
     </div>
+  </section>
+
+  <section id="video">
+    <h2><span data-l="en">Ferrisdesk in 36 seconds</span><span data-l="fr">Ferrisdesk en 36 secondes</span></h2>
+    <p class="sub"><span data-l="en">With sound.</span><span data-l="fr">Avec le son.</span></p>
+    <figure class="shot">
+      <video controls playsinline preload="none" width="1920" height="1080" data-v="promo" poster="video/promo-en.webp" src="video/promo-en.mp4" aria-label="Ferrisdesk promo video"></video>
+    </figure>
   </section>
 
   <section id="build">
@@ -155,10 +200,21 @@ cargo build --release</pre>
     var saved = null;
     try { saved = localStorage.getItem('ferrisdesk-lang'); } catch(e) {}
     var lang = saved || ((navigator.language || 'en').toLowerCase().indexOf('fr') === 0 ? 'fr' : 'en');
-    var btn = document.getElementById('lang');
+    var btn = document.getElementById('lang'), demo = document.getElementById('demo');
     function apply(l){
       document.documentElement.lang = l;
       btn.textContent = l === 'fr' ? 'EN' : 'FR';
+      document.querySelectorAll('[data-img]').forEach(function(i){
+        i.src = 'img/' + i.dataset.img + '-' + l + '.webp';
+        i.dataset.altEn = i.dataset.altEn || i.alt;
+        i.alt = l === 'fr' ? i.dataset.altFr : i.dataset.altEn;
+      });
+      document.querySelectorAll('video[data-v]').forEach(function(v){
+        var n = v.dataset.v, src = 'video/' + n + '-' + l + '.mp4';
+        if (v.getAttribute('src') !== src) { v.src = src; v.poster = n === 'demo' ? 'img/desktop-' + l + '.webp' : 'video/promo-' + l + '.webp'; }
+      });
+      // The demo plays by itself, unless the visitor asked for less motion.
+      if (!matchMedia('(prefers-reduced-motion: reduce)').matches) { var p = demo.play(); if (p) p.catch(function(){}); }
       try { localStorage.setItem('ferrisdesk-lang', l); } catch(e) {}
     }
     btn.addEventListener('click', function(){ apply(document.documentElement.lang === 'fr' ? 'en' : 'fr'); });

@@ -1213,11 +1213,11 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
 
 /// Un widget dessiné hors écran (image du README) : les performances données, ou l'horloge.
 #[cfg(test)]
-pub(crate) fn vitrine(perf: Option<crate::sysinfo::Perf>, w: i32, h: i32) -> Canvas {
+pub(crate) fn vitrine(perf: Option<crate::sysinfo::Perf>, w: i32, h: i32, echelle: f32) -> Canvas {
     let mut wid = Widget {
         data: WidgetData { kind: if perf.is_some() { Kind::Perf } else { Kind::Horloge }, ..Default::default() },
         hwnd: HWND::default(),
-        scale: 1.0,
+        scale: echelle,
         canvas: Canvas::new(w, h),
         surface: unsafe { Surface::new(1, 1) },
         buttons: Vec::new(),

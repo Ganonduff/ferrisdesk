@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Organize and customize your Windows desktop.</b><br>
-  Icon groups, a dock, an island at the top of the screen, widgets, and a folding corner for your files.
+  Icon groups, a dock, an island at the top of the screen, an app view, tiling, widgets, and a folding corner for your files.
 </p>
 
 <p align="center">
@@ -16,8 +16,9 @@
 </p>
 
 <p align="center">
-  <img src="docs/img/desktop.png" alt="A desktop with Ferrisdesk: pens, the open flap, the island, two widgets and the dock">
-  <br><sub>Drawn by Ferrisdesk's own code, with made-up apps, files and wallpaper.</sub>
+  <a href="https://ganonduff.github.io/ferrisdesk/#video"><img src="docs/img/demo-en.webp" width="800" alt="Ferrisdesk in action: the island, the flap, the app view and tiling"></a>
+  <br><b><a href="https://ganonduff.github.io/ferrisdesk/#video">▶ Watch the video (36 s)</a></b>
+  <br><sub>Ferrisdesk's own drawing code, on a made-up desktop. The app windows are invented.</sub>
 </p>
 
 Ferrisdesk is an app for Windows 10 and 11, written in Rust. You turn on only the parts you want, and Windows
@@ -60,6 +61,8 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 
 ### App view
 
+<img src="docs/img/apps-en.webp" width="700" alt="The app view">
+
 - The dock's Start button shows all your apps in a large panel, with a search. It also finds your files, folders and programs missing from the menu, network drives included. An option brings back the Windows Start menu.
 - Pin your favorite apps at the top.
 - Drag an app onto another to put them in a group, and give it a name.
@@ -67,6 +70,8 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 - Pick its color, glass effect, opacity and icon size. The Windows key can open it too.
 
 ### Tiling
+
+<img src="docs/img/tiling-en.webp" width="700" alt="Four tiled windows">
 
 - An optional mode: open windows share the screen without overlapping. A new window takes half of the active one's space, and the others slide to make room.
 - Drag a window by its title to put it elsewhere, or drag an edge to change how the space is shared. Everything works from the keyboard too.

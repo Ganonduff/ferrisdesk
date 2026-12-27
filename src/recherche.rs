@@ -613,6 +613,10 @@ pub(crate) mod tests {
     use super::*;
 
     /// Des résultats inventés, pour les rendus.
+    pub(crate) fn invente(chemin: &str, genre: Genre) -> Trouve {
+        Trouve { chemin: chemin.into(), nom: chemin.rsplit('\\').next().unwrap().into(), genre, rang: 0, date: 0 }
+    }
+
     pub(crate) fn exemples() -> Arc<Vec<Trouve>> {
         let t = |chemin: &str, genre| Trouve { chemin: chemin.into(), nom: nom_montre(chemin.rsplit('\\').next().unwrap()).into(), genre, rang: 0, date: 0 };
         Arc::new(vec![

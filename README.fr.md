@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Range et personnalise ton bureau Windows.</b><br>
-  Des groupes d'icônes, un dock, un îlot en haut de l'écran, des widgets et un coin qui se replie pour tes fichiers.
+  Des groupes d'icônes, un dock, un îlot en haut de l'écran, une vue des applis, une mosaïque de fenêtres, des widgets et un coin qui se replie pour tes fichiers.
 </p>
 
 <p align="center">
@@ -16,8 +16,9 @@
 </p>
 
 <p align="center">
-  <img src="docs/img/desktop.png" alt="Un bureau avec Ferrisdesk : des enclos, le rabat ouvert, l'îlot, deux widgets et le dock">
-  <br><sub>Image dessinée par le code de Ferrisdesk, avec des applis, des fichiers et un fond inventés.</sub>
+  <a href="https://ganonduff.github.io/ferrisdesk/#video"><img src="docs/img/demo-fr.webp" width="800" alt="Ferrisdesk en action : l’îlot, le rabat, la vue des applis et la mosaïque"></a>
+  <br><b><a href="https://ganonduff.github.io/ferrisdesk/#video">▶ Voir la vidéo (36 s)</a></b>
+  <br><sub>Le vrai dessin de Ferrisdesk, sur un bureau inventé. Les fenêtres d'applis sont fictives.</sub>
 </p>
 
 Ferrisdesk est une appli pour Windows 10 et 11, écrite en Rust. Tu actives seulement les parties que tu veux, et
@@ -60,6 +61,8 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 
 ### Vue des applis
 
+<img src="docs/img/apps-fr.webp" width="700" alt="La vue des applis">
+
 - Le bouton Démarrer du dock montre toutes tes applis dans un grand panneau, avec une recherche. Elle trouve aussi tes fichiers, tes dossiers et les programmes absents du menu, lecteurs réseau compris. Une option rend le menu Démarrer de Windows.
 - Épingle tes applis préférées en haut.
 - Fais glisser une appli sur une autre pour les ranger dans un groupe, et donne-lui un nom.
@@ -67,6 +70,8 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 - Couleur, effet de verre, opacité et taille des icônes au choix. La touche Windows peut l'ouvrir aussi.
 
 ### Mosaïque
+
+<img src="docs/img/tiling-fr.webp" width="700" alt="Quatre fenêtres en mosaïque">
 
 - Un mode à activer si tu veux : les fenêtres ouvertes se partagent l'écran sans se recouvrir. Une nouvelle fenêtre prend la moitié de la place de celle qui est active, et les autres glissent pour lui laisser la place.
 - Tire une fenêtre par son titre pour la poser ailleurs, ou tire un bord pour changer le partage. Tout se fait aussi au clavier.

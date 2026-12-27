@@ -472,6 +472,17 @@ pub fn enregistrer(c: &Canvas, nom: &str) {
     std::fs::write(format!("{dossier}/{nom}.raw"), v).unwrap();
 }
 
+/// La même chose sans fond : la transparence est gardée (pixels prémultipliés).
+#[cfg(test)]
+pub fn enregistrer_calque(c: &Canvas, nom: &str) {
+    let dossier = std::env::var("FERRISDESK_RENDU").unwrap();
+    let mut v: Vec<u8> = Vec::with_capacity(8 + c.px.len() * 4);
+    v.extend(c.w.to_le_bytes());
+    v.extend(c.h.to_le_bytes());
+    v.extend(c.px.iter().flat_map(|p| p.to_le_bytes()));
+    std::fs::write(format!("{dossier}/{nom}.raw"), v).unwrap();
+}
+
 #[cfg(test)]
 mod tests_memoire {
     use super::*;

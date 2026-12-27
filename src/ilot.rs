@@ -3304,6 +3304,34 @@ pub(crate) fn vitrine() -> Canvas {
     i.canvas
 }
 
+/// L'îlot replié (0), puis chaque image de son ouverture sur cette page, avec son vrai ressort.
+#[cfg(test)]
+pub(crate) fn vitrine_ouverture(lecture: bool, titre: &str, artiste: &str) -> Vec<Canvas> {
+    let mut i = Island::nouveau(HWND::default(), &ecrans::tous()[0].cle);
+    i.clock = clock_text(false);
+    i.media = Media { title: titre.into(), artist: artiste.into(), playing: true, art: None };
+    i.vol = (0.62, false);
+    i.relayout();
+    (i.w.x, i.h.x) = i.target();
+    let photo = |i: &mut Island| {
+        i.draw();
+        let mut c = Canvas::new(i.canvas.w, i.canvas.h);
+        c.px.copy_from_slice(&i.canvas.px);
+        c
+    };
+    let mut out = vec![photo(&mut i)];
+    (i.page, i.expanded) = (if lecture { P_LECTURE } else { P_HEURE }, true);
+    for _ in 0..90 {
+        let (w, h) = i.target();
+        let bouge = [i.w.step(w), i.h.step(h), i.open.step(100.0)];
+        out.push(photo(&mut i));
+        if bouge == [false; 3] {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

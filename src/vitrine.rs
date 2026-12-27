@@ -67,7 +67,9 @@ fn crete(c: &Crete, x: f32, y: f32) -> Option<Rgb> {
     Some(melange(sombre, clair, lumiere - 0.11 + facette))
 }
 
-fn fond() -> Canvas {
+/// Le fond, agrandi `k` fois (redessiné, pas étiré).
+fn fond(k: f32) -> Canvas {
+    let (lw, lh) = ((W as f32 * k) as i32, (H as f32 * k) as i32);
     const MILIEU: (f32, f32, f32) = (790.0, 440.0, 300.0);
     let germes: Vec<(f32, f32, u32)> = (0..46)
         .map(|i| {
@@ -92,16 +94,16 @@ fn fond() -> Canvas {
         let e = etoiles.iter().map(|e| (1.0 - ((e.0 - x).powi(2) + (e.1 - y).powi(2)).sqrt() / e.2).max(0.0)).fold(0.0, f32::max);
         melange(melange(ciel, [214, 150, 160], halo), [235, 235, 250], e)
     };
-    let mut c = Canvas::new(W, H);
-    for y in 0..H {
-        for x in 0..W {
+    let mut c = Canvas::new(lw, lh);
+    for y in 0..lh {
+        for x in 0..lw {
             // Quatre échantillons par pixel : bords lisses.
             let mut s = [0u32; 3];
             for (dx, dy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
-                let p = point(x as f32 + dx, y as f32 + dy);
+                let p = point((x as f32 + dx) / k, (y as f32 + dy) / k);
                 (0..3).for_each(|i| s[i] += p[i] as u32);
             }
-            c.px[(y * W + x) as usize] = 0xFF00_0000 | (s[0] / 4) << 16 | (s[1] / 4) << 8 | (s[2] / 4);
+            c.px[(y * lw + x) as usize] = 0xFF00_0000 | (s[0] / 4) << 16 | (s[1] / 4) << 8 | (s[2] / 4);
         }
     }
     c
@@ -203,6 +205,16 @@ fn icone(nom: &str) -> Image {
     }
 }
 
+/// Une appli de base : un symbole blanc sur un carré de couleur.
+fn symbole(glyphe: char, haut: Rgb) -> Image {
+    appli(haut, melange(haut, [10, 10, 40], 0.45), |c, b| {
+        let mut t = render::Text::with_fonts(&["SegoeIcons.ttf", "segmdl2.ttf"]);
+        let g = glyphe.to_string();
+        let l = t.measure(&g, 46.0);
+        t.draw(c, 48.0 - l / 2.0, 25.0, &g, 46.0, b, 1.0, &|_, _| true);
+    })
+}
+
 fn dossier(coul: Rgb) -> Image {
     image(|c| {
         c.fill_round_rect(10.0, 20.0, 36.0, 24.0, 6.0, melange(coul, [0, 0, 0], 0.22), 1.0);
@@ -302,7 +314,7 @@ fn vitrine_readme() {
         c.dock_taille = 48;
         c.perf_mesures = vec![Mesure::Cpu, Mesure::CpuTemp, Mesure::Gpu, Mesure::GpuTemp, Mesure::Ram, Mesure::Reception, Mesure::Envoi];
     });
-    let mut bureau = fond();
+    let mut bureau = fond(1.0);
 
     // Enclos
     let fichiers = |l: &[(&str, Rgb)]| l.iter().map(|(n, c)| element(n, page(*c))).collect::<Vec<_>>();
@@ -317,7 +329,7 @@ fn vitrine_readme() {
     ];
     for (nom, items, (x, y, w, h)) in enclos {
         ombre(&mut bureau, x, y, w, h);
-        let c = crate::enclos::tests::vitrine(nom, items, w, h);
+        let c = crate::enclos::tests::vitrine(nom, items, w, h, 1.0);
         poser(&mut bureau, &c, x, y, 8.0);
     }
 
@@ -325,7 +337,7 @@ fn vitrine_readme() {
     let mesures = crate::perf::tests::exemple();
     for (perf, (x, y, w, h)) in [(false, (1292, 482, 280, 130)), (true, (1292, 630, 280, 180))] {
         ombre(&mut bureau, x, y, w, h);
-        let c = crate::widgets::vitrine(perf.then(|| mesures.clone()), w, h);
+        let c = crate::widgets::vitrine(perf.then(|| mesures.clone()), w, h, 1.0);
         poser(&mut bureau, &c, x, y, 8.0);
     }
 
@@ -351,4 +363,144 @@ fn vitrine_readme() {
     poser(&mut bureau, &app.canvas, x0, y0, 0.0);
 
     render::enregistrer(&bureau, "desktop");
+}
+
+/// Les calques des vidéos et des images de la page web : chaque partie de Ferrisdesk dessinée
+/// seule par son vrai code, à 1920 x 1080, avec un contenu inventé.
+/// `FERRISDESK_LANGUE=fr LOCALAPPDATA=…\ferrisdesk-essai FERRISDESK_RENDU=dossier cargo test --release vitrine_calques -- --ignored`
+#[test]
+#[ignore]
+fn vitrine_calques() {
+    use crate::i18n::tr;
+    use crate::recherche::Genre;
+    const K: f32 = 1.2;
+    assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"), "ne pas toucher aux vrais réglages");
+    unsafe {
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
+    }
+    let fr = std::env::var("FERRISDESK_LANGUE").is_ok_and(|l| l == "fr");
+    config::update(|c| {
+        *c = config::Config::default();
+        c.langue = if fr { Langue::Fr } else { Langue::En };
+        c.enclos_effet = Effet::VerreTransparent;
+        c.enclos_opacite = 45;
+        (c.widget_effet, c.widget_opacite) = (c.enclos_effet, c.enclos_opacite);
+        c.ilot_style = IlotStyle::Encoche;
+        (c.ilot_date, c.ilot_batterie, c.ilot_taille) = (true, false, 120);
+        (c.ilot_pilule_gauche, c.ilot_pilule_droite) = (Vec::new(), Vec::new());
+        c.taille_ouvert = 540;
+        (c.dock, c.dock_barre, c.dock_zone, c.dock_perf, c.dock_heure) = (true, true, true, true, false);
+        c.dock_taille = 58;
+        c.perf_mesures = vec![Mesure::Cpu, Mesure::CpuTemp, Mesure::Gpu, Mesure::GpuTemp, Mesure::Ram];
+    });
+    let mut lieux: Vec<String> = Vec::new();
+    let mut garder = |c: &Canvas, nom: &str, x: i32, y: i32| {
+        render::enregistrer_calque(c, nom);
+        lieux.push(format!("\"{nom}\":[{x},{y},{},{}]", c.w, c.h));
+    };
+    let k = |v: i32| (v as f32 * K) as i32;
+    let fond = fond(K);
+    garder(&fond, "fond", 0, 0);
+
+    let fichiers = |l: &[(&str, Rgb)]| l.iter().map(|(n, c)| element(n, page(*c))).collect::<Vec<_>>();
+    let photos = vec![
+        element(tr("Aube.png", "Sunrise.png"), photo([250, 170, 130], [90, 60, 110])),
+        element(tr("Lac.png", "Lake.png"), photo([130, 190, 230], [50, 110, 120])),
+        element(tr("Forêt.png", "Forest.png"), photo([180, 210, 190], [40, 100, 70])),
+    ];
+    let documents = fichiers(&[("Budget.ods", VERT), (tr("Voyage.odt", "Travel plan.odt"), BLEU), ("Guide.pdf", ROUGE), (tr("Recettes.odt", "Recipes.odt"), BLEU), (tr("Épargne.ods", "Savings.ods"), VERT)]);
+    for (n, (nom, items, (x, y, w, h))) in [
+        (tr("Applis", "Apps"), applis(&["Orbit", "Notely", "Mosaic"]), (28, 84, 330, 144)),
+        ("Documents", documents, (28, 244, 330, 230)),
+        (tr("Images", "Pictures"), photos, (28, 490, 330, 144)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Chaque élément tout seul aussi : la vidéo les range un par un.
+        for (i, it) in items.iter().enumerate() {
+            let im = it.icon.as_ref().unwrap();
+            garder(&Canvas { w: im.w, h: im.h, px: im.px.clone() }, &format!("icone{n}_{i}"), 0, 0);
+        }
+        garder(&crate::enclos::tests::vitrine(nom, items, k(w), k(h), K), &format!("enclos{n}"), k(x), k(y));
+        garder(&crate::enclos::tests::vitrine(nom, Vec::new(), k(w), k(h), K), &format!("enclos{n}_vide"), k(x), k(y));
+    }
+    let mesures = crate::perf::tests::exemple();
+    for (nom, perf, (x, y, w, h)) in [("horloge", false, (1292, 482, 280, 130)), ("perf", true, (1292, 630, 280, 180))] {
+        garder(&crate::widgets::vitrine(perf.then(|| mesures.clone()), k(w), k(h), K), nom, k(x), k(y));
+    }
+    for (nom, lecture) in [("ilot", false), ("lecture", true)] {
+        for (i, c) in crate::ilot::vitrine_ouverture(lecture, tr("Lune de papier", "Paper Moons"), "Harbor Lights").iter().enumerate() {
+            garder(c, &format!("{nom}{i:02}"), (k(W) - c.w) / 2, 0);
+        }
+    }
+    let dock = [("Orbit", true), ("Harbor", false), ("Chirp", true), ("Lumen", false), ("Pulse", false), ("Canopy", true), ("Vinyl", true), ("Lattice", true)];
+    let c = crate::dock::tests::vitrine(dock.iter().enumerate().map(|(i, (n, ouvert))| (n.to_string(), icone(n), i < 6, *ouvert)).collect(), &mesures);
+    garder(&c, "dock", (k(W) - c.w) / 2, k(H) - c.h);
+    for n in ["Orbit", "Notely", "Pulse", "Harbor", "Chirp", "Lumen", "Canopy", "Mosaic", "Vinyl", "Lattice", "dossier"] {
+        let im = icone(n);
+        garder(&Canvas { w: im.w, h: im.h, px: im.px }, &format!("appli_{n}"), 0, 0);
+    }
+
+    // Le rabat, d'un coin à peine replié à grand ouvert.
+    let mut app = crate::App::new(Default::default());
+    let (t, lw) = (app.size, k(W));
+    let dessous: Vec<u8> = (0..t).flat_map(|y| (0..t).map(move |x| (x, y))).flat_map(|(x, y)| fond.px[(y * lw + lw - t + x) as usize].to_le_bytes()).collect();
+    app.items = applis(&["Pulse", "Vinyl", ""]);
+    app.items[2].name = tr("Vieux projets", "Old projects").into();
+    app.items.extend(fichiers(&[(tr("Brouillon.odt", "Draft.odt"), BLEU), (tr("Facture.pdf", "Invoice.pdf"), ROUGE)]));
+    app.items.push(element(tr("Plage.png", "Beach.png"), photo([150, 210, 240], [230, 200, 140])));
+    app.cases = (0..6).map(Some).collect();
+    for i in 0..=30 {
+        app.d = 34.0 + (app.open_d - 34.0) * i as f32 / 30.0;
+        render::draw_fold(&mut app.canvas, app.d, app.scale, Some(&dessous), false, false, crate::reserve_color());
+        let vu = ((i as f32 / 30.0 - 0.05) * 2.0).clamp(0.0, 1.0);
+        if vu > 0.0 {
+            app.draw_items(vu);
+        }
+        garder(&app.canvas, &format!("rabat{i:02}"), lw - t, 0);
+    }
+
+    // La vue des applis.
+    let bases = [
+        ("Agenda", "Calendar", '\u{E787}', [232, 84, 74]),
+        ("Calculatrice", "Calculator", '\u{E8EF}', [92, 98, 118]),
+        ("Appareil photo", "Camera", '\u{E722}', [70, 140, 210]),
+        ("Horloge", "Clock", '\u{E823}', [60, 66, 90]),
+        ("Code", "Code", '\u{E943}', [40, 110, 200]),
+        ("Courriel", "Mail", '\u{E715}', [50, 130, 240]),
+        ("Cartes", "Maps", '\u{E707}', [70, 170, 100]),
+        ("Musique", "Music", '\u{E8D6}', [230, 70, 130]),
+        ("Dessin", "Paint", '\u{E790}', [240, 150, 50]),
+        ("Photos", "Photos", '\u{E8B9}', [120, 100, 230]),
+        ("Podcasts", "Podcasts", '\u{E720}', [150, 70, 200]),
+        ("Tâches", "Tasks", '\u{E73E}', [40, 160, 150]),
+        ("Terminal", "Terminal", '\u{E756}', [44, 46, 58]),
+        ("Vidéo", "Video", '\u{E714}', [210, 60, 60]),
+        ("Météo", "Weather", '\u{E753}', [80, 170, 230]),
+        ("Jeux", "Games", '\u{E7FC}', [90, 180, 80]),
+        ("Lecture", "Books", '\u{E82D}', [190, 120, 70]),
+        ("Contacts", "Contacts", '\u{E77B}', [100, 130, 160]),
+    ];
+    let mut l: Vec<(String, Image)> = bases.iter().map(|b| (tr(b.0, b.1).to_string(), symbole(b.2, b.3))).collect();
+    l.extend(["Orbit", "Notely", "Pulse", "Harbor", "Chirp", "Lumen", "Canopy", "Mosaic", "Vinyl", "Lattice"].map(|n| (n.to_string(), icone(n))));
+    let l = crate::applis::tests::inventer(l);
+    let ids = |v: &[&str]| v.iter().map(|n| l.iter().find(|a| a.nom == *n).unwrap().id.clone()).collect::<Vec<_>>();
+    config::update(|c| {
+        c.lanceur_epingles = ids(&["Orbit", "Notely", "Chirp", "Lattice", tr("Musique", "Music")]);
+        c.lanceur_groupes = vec![
+            crate::lanceur::Groupe { nom: tr("Création", "Creative").into(), applis: ids(&["Canopy", "Lumen", "Mosaic", tr("Dessin", "Paint"), "Photos", tr("Vidéo", "Video")]) },
+            crate::lanceur::Groupe { nom: tr("Détente", "Chill").into(), applis: ids(&["Vinyl", tr("Jeux", "Games"), tr("Lecture", "Books"), "Podcasts"]) },
+        ];
+    });
+    let trouve = crate::recherche::tests::invente;
+    let trouves = vec![
+        trouve(tr("D:\\Images\\Photos 2026", "D:\\Pictures\\Photos 2026"), Genre::Dossier),
+        trouve(tr("Z:\\Famille\\Photos de famille", "Z:\\Family\\Photos to print"), Genre::Dossier),
+        trouve(tr("D:\\Documents\\Photos à trier.txt", "D:\\Documents\\Photos to sort.txt"), Genre::Fichier),
+    ];
+    let g = std::cell::RefCell::new(&mut garder);
+    crate::lanceur::tests::vitrine((k(W), k(H)), K, "photos", trouves, &|nom, c, (x, y)| (g.borrow_mut())(c, nom, x, y));
+    drop(g);
+    std::fs::write(format!("{}/lieux.json", std::env::var("FERRISDESK_RENDU").unwrap()), format!("{{{}}}", lieux.join(","))).unwrap();
 }

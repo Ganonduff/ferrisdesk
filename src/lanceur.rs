@@ -1915,7 +1915,7 @@ pub mod touche_windows {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::Couleur;
 
@@ -2025,6 +2025,36 @@ mod tests {
             c.lanceur_groupes = vec![Groupe { nom: "Travail".into(), applis: ids(&[28, 30, 24, 9, 0, 11]) }, Groupe { nom: "Création".into(), applis: ids(&[1, 8, 22]) }];
         });
         l
+    }
+
+    /// La vue pour les images et les vidéos de présentation, avec des applis inventées déjà
+    /// dans les réglages : ouverte, un groupe qui grandit, puis une recherche.
+    pub(crate) fn vitrine(ecran: (i32, i32), echelle: f32, tape: &str, trouves: Vec<recherche::Trouve>, sortie: &dyn Fn(&str, &Canvas, (i32, i32))) {
+        let mut e = ecrans::tous()[0].clone();
+        (e.rect, e.echelle) = (RECT { left: 0, top: 0, right: ecran.0, bottom: ecran.1 }, echelle);
+        let r = contour(&e);
+        let mut v = Vue::nouvelle(HWND::default(), &e);
+        v.minuterie = true;
+        let coin = (r.left, r.top);
+        v.dessiner();
+        let (gx, gy) = centre(&v, |t| t.groupe == Some(0));
+        println!("groupe à {},{}", gx as i32 + coin.0, gy as i32 + coin.1);
+        sortie("vue", &v.canvas, coin);
+        let avant = v.places();
+        v.groupe = Some(0);
+        for i in 0..=12u64 {
+            v.ranger(&config::get());
+            v.mouvement = Some((std::time::Instant::now() - std::time::Duration::from_millis(i * 15), avant.clone()));
+            v.dessiner();
+            sortie(&format!("groupe{i:02}"), &v.canvas, coin);
+        }
+        (v.groupe, v.mouvement) = (None, None);
+        for n in 1..=tape.chars().count() {
+            v.recherche = tape.chars().take(n).collect();
+            v.trouves = if n == tape.chars().count() { std::sync::Arc::new(trouves.clone()) } else { Default::default() };
+            v.dessiner();
+            sortie(&format!("cherche{n}"), &v.canvas, coin);
+        }
     }
 
     /// Le centre d'une appli ou d'un groupe, tel que la souris le voit.

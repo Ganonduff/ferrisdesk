@@ -2139,10 +2139,11 @@ pub(crate) mod tests {
     use super::*;
 
     /// Un enclos fictif, dessiné hors écran (image du README).
-    pub(crate) fn vitrine(nom: &str, items: Vec<stash::Item>, w: i32, h: i32) -> Canvas {
+    pub(crate) fn vitrine(nom: &str, items: Vec<stash::Item>, w: i32, h: i32, echelle: f32) -> Canvas {
         let mut e = unsafe { essai(Style { gras: true, ..Default::default() }, false, (w, h), HWND::default()) };
         e.data.nom = nom.into();
         e.items = items;
+        e.scale = echelle;
         e.paint(&mut Text::new());
         e.canvas
     }

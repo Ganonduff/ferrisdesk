@@ -225,6 +225,23 @@ pub(crate) mod tests {
     }
 
     /// Des applis et des icônes inventées, pour les rendus.
+    /// Remplace les applis de ce PC par celles-ci (nom, icône).
+    pub(crate) fn inventer(l: Vec<(String, Image)>) -> Vec<Appli> {
+        let mut e = etat().lock().unwrap();
+        e.px = l[0].1.w;
+        let mut v: Vec<Appli> = l
+            .into_iter()
+            .map(|(n, i)| {
+                let a = appli(&n);
+                e.icones.insert(a.id.clone(), Some(Arc::new(i)));
+                a
+            })
+            .collect();
+        v.sort_by(|a, b| a.cle.cmp(&b.cle));
+        (e.liste, e.lue) = (Arc::new(v.clone()), true);
+        v
+    }
+
     pub(crate) fn exemples() -> Vec<Appli> {
         let noms = [
             "Agenda", "Atelier photo", "Bloc-notes", "Calculatrice", "Carnet", "Cartes", "Chirp", "Courriel", "Dessin vectoriel", "Éditeur de code", "Enregistreur", "Facturier", "Galerie", "Harbor", "Horloge", "Journal", "Lattice",
