@@ -325,7 +325,8 @@ fn espace(e: &ecrans::Ecran, c: &Config) -> (Zone, f32) {
         match c.dock_cote {
             DockCote::Bas => t.bottom = t.bottom.min(b.bottom - n),
             DockCote::Haut => {
-                haut = b.top + n;
+                // (La place de travail peut déjà être sous la barre de l'îlot, plus bas que lui.)
+                haut = if crate::ilot::garde_sa_place(c) { e.rect.top } else { b.top } + n;
                 t.top = t.top.max(haut);
             }
             DockCote::Gauche => t.left = t.left.max(b.left + n),
@@ -1113,7 +1114,12 @@ mod tests {
         let i = Config { ilot: true, ilot_taille: 100, ilot_style: IlotStyle::Encoche, ilot_ligne: false, ilot_auto: false, ..base };
         assert_eq!(vu(&i).1, 42);
         assert_eq!(vu(&Config { dock: true, dock_barre: true, dock_cote: DockCote::Haut, ..i.clone() }).1, 74 + 42);
-        assert_eq!(vu(&Config { ilot_ligne: true, ..i }).1, 10);
+        assert_eq!(vu(&Config { ilot_ligne: true, ..i.clone() }).1, 10);
+        // La barre garde sa place : comptée une seule fois, avec ou sans dock au-dessus.
+        let barre = Config { ilot_style: IlotStyle::Barre, ..i };
+        let vu = |c: &Config, haut: i32| espace(&ecrans::Ecran { travail: r(0, haut, 2000, 960), ..e.clone() }, c).0.y as i32;
+        assert_eq!(vu(&barre, 30), 40);
+        assert_eq!(vu(&Config { dock: true, dock_barre: false, dock_cote: DockCote::Haut, ..barre }, 104), 74 + 40);
     }
 
     fn attendre(quoi: &str, f: impl Fn() -> bool) {

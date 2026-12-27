@@ -649,6 +649,7 @@ impl Ui {
             c.enclos_titre_masque,
             |c| c.enclos_titre_masque = !c.enclos_titre_masque,
         );
+        self.note(p, x, y, w, tr("Le + de la barre de titre ajoute un onglet à l'enclos.", "The + in the title bar adds a tab to the pen."));
         if c.enclos_titre_masque {
             self.option(
                 p, x, y, w,
@@ -789,6 +790,16 @@ impl Ui {
         );
         self.option(p, x, y, w, tr("Batterie", "Battery"), tr("Sur les portables seulement.", "Laptops only."), c.ilot_batterie, |c| c.ilot_batterie = !c.ilot_batterie);
         self.button(p, x, y, tr("Performances du PC…", "PC performance…"), Act::Tab(onglet::PERF));
+
+        self.section(p, x, y, tr("Applis épinglées", "Pinned apps"));
+        self.option(
+            p, x, y, w,
+            tr("Épingler depuis le menu Démarrer de Windows", "Pin from the Windows Start menu"),
+            tr("Fais un clic droit sur une appli : l'îlot propose de l'épingler.", "Right-click an app there: the island offers to pin it."),
+            c.ilot_demarrer,
+            |c| c.ilot_demarrer = !c.ilot_demarrer,
+        );
+        self.note(p, x, y, w, tr("Dans la vue des applis de Ferrisdesk : clic droit sur l'appli → Épingler sur l'îlot.", "In Ferrisdesk's app view: right-click the app → Pin to the island."));
 
         self.section(p, x, y, tr("Volume et notifications", "Volume and notifications"));
         self.option(

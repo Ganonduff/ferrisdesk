@@ -114,7 +114,7 @@ impl Sauvegarde {
             let l = stash::list_dir(&app.join("Enclos").join(id));
             l.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect()
         };
-        let contenu = enclos.iter().filter(|e| e.is_group()).map(|e| e.id.to_string()).map(|id| (id.clone(), noms(&id))).collect();
+        let contenu = enclos.iter().flat_map(|e| e.contenus()).filter(|e| e.is_group()).map(|e| e.id.to_string()).map(|id| (id.clone(), noms(&id))).collect();
         Self {
             ferrisdesk: env!("CARGO_PKG_VERSION").into(),
             format: FORMAT,
@@ -194,8 +194,10 @@ impl Sauvegarde {
     /// Renvoie (fichiers à replacer dans un enclos, échecs).
     fn appliquer(&self, app: &Path, bureau: &Path) -> (usize, usize) {
         let anciens: Vec<EnclosData> = json(&app.join("enclos.json"));
-        let groupe = |l: &[EnclosData], e: &EnclosData| e.is_group() && l.iter().any(|x| x.id == e.id && x.nom == e.nom && x.is_group());
-        let memes: Vec<String> = anciens.iter().filter(|e| groupe(&self.enclos, e)).map(|e| e.id.to_string()).collect();
+        // (Un enclos à onglets compte pour plusieurs.)
+        let contenus = |l: &[EnclosData]| l.iter().flat_map(|e| e.contenus()).collect::<Vec<_>>();
+        let (anciens, voulus) = (contenus(&anciens), contenus(&self.enclos));
+        let memes: Vec<String> = anciens.iter().filter(|e| e.is_group() && voulus.iter().any(|x| x.id == e.id && x.nom == e.nom && x.is_group())).map(|e| e.id.to_string()).collect();
         let r = gardien::redistribuer(app, bureau, &self.contenu, &memes, || {
             let ici = config::lire(&app.join("reglages.json")).unwrap_or_default();
             let mut c = config::depuis(self.reglages.clone()).unwrap_or_default();
@@ -213,7 +215,7 @@ impl Sauvegarde {
             }
         });
         // Les dossiers vides des enclos disparus (`remove_dir` refuse un dossier plein).
-        for e in anciens.iter().filter(|e| !self.enclos.iter().any(|x| x.id == e.id)) {
+        for e in anciens.iter().filter(|e| !voulus.iter().any(|x| x.id == e.id)) {
             let _ = std::fs::remove_dir(app.join("Enclos").join(e.id.to_string()));
         }
         r

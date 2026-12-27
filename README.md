@@ -49,6 +49,7 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 - New desktop files can be sorted into pens by type.
 - Double-click a title to roll the pen up. Double-click the empty desktop to hide all pens.
 - Each pen can have its own color and title style.
+- A pen can have tabs, each with its own files or folder: click the + in its title bar. Drag a file over a tab to open it.
 
 ### Dock
 
@@ -64,7 +65,7 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 <img src="docs/img/apps-en.webp" width="700" alt="The app view">
 
 - The dock's Start button shows all your apps in a large panel, with a search. It also finds your files, folders and programs missing from the menu, network drives included. An option brings back the Windows Start menu.
-- Pin your favorite apps at the top.
+- Pin your favorite apps at the top, or on the island (right-click → *Pin to the island*).
 - Drag an app onto another to put them in a group, and give it a name.
 - Also holds File Explorer, the settings and the power menu (sleep, restart, shut down…).
 - Pick its color, glass effect, opacity and icon size. The Windows key can open it too.
@@ -186,9 +187,9 @@ Ferrisdesk uses the Win32 API directly, without a UI framework. Comments and nam
 | File | Role |
 |---|---|
 | `main.rs`, `capture.rs`, `stash.rs` | flap, live capture, stashed files |
-| `enclos.rs`, `titre.rs`, `devant.rs` | pens |
+| `enclos.rs`, `enclos/onglets.rs`, `titre.rs`, `devant.rs` | pens |
 | `dock.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs` | dock, notification area, its panels and folders |
-| `lanceur.rs`, `applis.rs`, `recherche.rs`, `demarrer.rs` | app view, Windows Start menu |
+| `lanceur.rs`, `applis.rs`, `recherche.rs`, `demarrer.rs`, `demarrer_epingler.rs` | app view, Windows Start menu |
 | `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs` | island, notifications, volume |
 | `widgets.rs`, `agenda.rs` | widgets, calendar |
 | `sysinfo.rs`, `capteurs.rs`, `perf.rs` | PC readings and weather |

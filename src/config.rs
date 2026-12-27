@@ -292,6 +292,8 @@ pub struct Config {
     /// Applis épinglées dans la pilule, à gauche / à droite de l'heure (visibles au repos).
     pub ilot_pilule_gauche: Vec<String>,
     pub ilot_pilule_droite: Vec<String>,
+    /// Clic droit sur une appli du menu Démarrer de Windows : l'îlot propose de l'épingler.
+    pub ilot_demarrer: bool,
     /// Processeur et mémoire affichés dans la pilule.
     pub ilot_perf: bool,
     /// Météo dans l'îlot (va en ligne : Open-Meteo).
@@ -476,6 +478,7 @@ impl Default for Config {
             ilot_apps: APPLIS_SYSTEME.iter().map(|s| s.to_string()).collect(),
             ilot_pilule_gauche: Vec::new(),
             ilot_pilule_droite: Vec::new(),
+            ilot_demarrer: true,
             ilot_perf: false,
             ilot_meteo: false,
             ilot_maj: false,

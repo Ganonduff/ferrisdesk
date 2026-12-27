@@ -230,6 +230,21 @@ extern "system" fn boutons_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     }
 }
 
+/// `SHAppBarMessage`, adressé à la vraie barre des tâches. Windows envoie ces demandes à la
+/// première « Shell_TrayWnd » : la nôtre. Venues de notre propre processus, elles contiennent
+/// alors des données que l'Explorateur ne peut pas lire : il répond oui sans rien réserver.
+/// Notre fenêtre passe donc derrière la sienne, le temps de l'appel.
+pub fn appbar(msg: u32, abd: &mut windows::Win32::UI::Shell::APPBARDATA) -> usize {
+    unsafe {
+        if let Some(h) = with(|h| h.hwnd) {
+            let _ = SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        let r = windows::Win32::UI::Shell::SHAppBarMessage(msg, abd);
+        keep_on_top();
+        r
+    }
+}
+
 /// Reste devant la fenêtre de l'Explorateur (sinon les applis l'écrivent à elle seule).
 pub fn keep_on_top() {
     if let Some(h) = with(|h| h.hwnd) {

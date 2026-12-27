@@ -109,6 +109,20 @@ pub fn relever(px: i32, fenetre: HWND, msg: u32) {
     });
 }
 
+/// Les applis, lues maintenant si elles ne l'ont jamais été. (Lent : jamais dans le fil principal,
+/// et dans un fil où COM est prêt.)
+pub fn toutes() -> Arc<Vec<Appli>> {
+    let (l, lue) = liste();
+    if lue {
+        return l;
+    }
+    let l = Arc::new(unsafe { lire() }.unwrap_or_default());
+    if let Ok(mut e) = etat().lock() {
+        e.liste = l.clone();
+    }
+    l
+}
+
 unsafe fn nom(i: &IShellItem, sorte: SIGDN) -> Option<String> {
     let p = i.GetDisplayName(sorte).ok()?;
     let t = p.to_string().ok();

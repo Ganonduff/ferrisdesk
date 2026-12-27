@@ -36,6 +36,9 @@ use crate::menu_shell::{self, Choix};
 use crate::titre::{Cote, Rendu, Style};
 use crate::{devant, glisser, reglages, stash, Surface};
 
+mod onglets;
+use onglets::Onglet;
+
 /// Message envoyé à la fenêtre principale par le crochet souris : double-clic quelque part.
 pub const WM_DESKTOP_DBLCLK: u32 = WM_APP + 4;
 /// Commande d'enclos demandée depuis les réglages (wparam = `Cmd`).
@@ -43,6 +46,8 @@ pub const WM_ENCLOS_CMD: u32 = WM_APP + 5;
 /// Bouton gauche enfoncé / relâché quelque part (pour dessiner un enclos sur le bureau).
 pub const WM_DESKTOP_DOWN: u32 = WM_APP + 7;
 pub const WM_DESKTOP_UP: u32 = WM_APP + 8;
+/// Clic droit quelque part (voir `demarrer_epingler`).
+pub const WM_CLIC_DROIT: u32 = WM_APP + 74;
 /// Fin du renommage d'un enclos (wparam = 1 : valider, 0 : annuler).
 const WM_RENAME_DONE: u32 = WM_APP + 6;
 
@@ -124,6 +129,9 @@ pub struct EnclosData {
     pub replie: bool,
     /// Verrouillée : ne bouge plus et ne change plus de taille.
     pub verrouille: bool,
+    /// Ses onglets (vide : pas d'onglets), et celui qui est affiché.
+    pub onglets: Vec<Onglet>,
+    pub actif: usize,
     /// Police, taille, alignement et visibilité du titre, propres à cet enclos.
     pub titre: Style,
     /// Position et taille [x, y, largeur, hauteur] par résolution d'écran (« 2560x1440 »).
@@ -132,26 +140,24 @@ pub struct EnclosData {
 
 impl Default for EnclosData {
     fn default() -> Self {
-        Self { id: 0, nom: String::new(), dossier: None, regle: Regle::Aucune, teinte: Couleur::Noir, replie: false, verrouille: false, titre: Style::default(), places: HashMap::new() }
+        Self { id: 0, nom: String::new(), dossier: None, regle: Regle::Aucune, teinte: Couleur::Noir, replie: false, verrouille: false, onglets: Vec::new(), actif: 0, titre: Style::default(), places: HashMap::new() }
     }
 }
 
 impl EnclosData {
     /// Dossier dont l'enclos montre le contenu.
     fn dir(&self) -> PathBuf {
-        match &self.dossier {
-            Some(d) => d.clone(),
-            None => {
-                let d = stash::app_dir().join("Enclos").join(self.id.to_string());
-                let _ = std::fs::create_dir_all(&d);
-                d
-            }
-        }
+        self.vue().dir()
     }
 
     /// Barre de titre masquée : le choix de cet enclos, sinon celui des réglages.
     fn titre_masque(&self) -> bool {
         self.titre.masque.unwrap_or_else(|| config::get().enclos_titre_masque)
+    }
+
+    /// Pas de barre de titre à l'écran. (Avec des onglets elle reste : c'est elle qui les porte.)
+    fn sans_barre(&self) -> bool {
+        self.onglets.is_empty() && self.titre_masque()
     }
 
     /// Titre masqué : le montrer au passage de la souris ?
@@ -164,8 +170,9 @@ impl EnclosData {
         self.titre.barre() * scale
     }
 
+    /// Le contenu affiché est-il un « groupe » (son propre dossier) ?
     pub fn is_group(&self) -> bool {
-        self.dossier.is_none()
+        self.vue().is_group()
     }
 }
 
@@ -177,9 +184,9 @@ fn load_all() -> Vec<EnclosData> {
     std::fs::read_to_string(store_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-/// Les enclos « groupe » (nom de leur dossier).
+/// Les enclos et onglets « groupe » (nom de leur dossier).
 pub fn groupes() -> Vec<String> {
-    load_all().iter().filter(|d| d.is_group()).map(|d| d.id.to_string()).collect()
+    load_all().iter().flat_map(|d| d.contenus()).filter(|d| d.is_group()).map(|d| d.id.to_string()).collect()
 }
 
 fn save_all(list: &[EnclosData]) {
@@ -249,6 +256,7 @@ struct Enclos {
     hover_in: bool,
     /// Visibilité de la barre de titre, de 0 à 1 (animée).
     title_t: f32,
+    bande: onglets::Bande,
     /// Titre déjà dessiné (refait seulement s'il change).
     rendu: Option<Rendu>,
 }
@@ -465,7 +473,7 @@ pub fn create(folder: Option<PathBuf>) {
 
 /// Crée un enclos à cette place (écran), et y range ces fichiers.
 pub fn create_at(folder: Option<PathBuf>, place: Option<[i32; 4]>, files: &[PathBuf]) {
-    let Some((id, n)) = with(|st| (st.enclos.iter().map(|f| f.data.id).max().unwrap_or(0) + 1, st.enclos.len() as i32)) else { return };
+    let Some((id, n)) = with(|st| (onglets::nouvel_id(st), st.enclos.len() as i32)) else { return };
     let nom = match &folder {
         Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()),
         None => tr("Nouvel enclos", "New pen").to_string(),
@@ -499,7 +507,7 @@ fn open_window(d: EnclosData) {
             return;
         };
         let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        let title_t = if d.titre_masque() { 0.0 } else { 1.0 };
+        let title_t = if d.sans_barre() { 0.0 } else { 1.0 };
         let f = Enclos {
             data: d,
             hwnd,
@@ -521,6 +529,7 @@ fn open_window(d: EnclosData) {
             hover_in: false,
             title_t,
             rendu: None,
+            bande: Default::default(),
         };
         let hidden = with(|st| {
             st.enclos.push(f);
@@ -528,7 +537,7 @@ fn open_window(d: EnclosData) {
         })
         .unwrap_or(false);
         apply_effect(hwnd);
-        glisser::accepter(hwnd, windows::Win32::System::Ole::DROPEFFECT_MOVE, None);
+        glisser::accepter(hwnd, windows::Win32::System::Ole::DROPEFFECT_MOVE, Some(onglets::survoler));
         refresh(hwnd);
         set_height(hwnd, false);
         if !hidden {
@@ -654,6 +663,13 @@ unsafe fn anim_step(hwnd: HWND) -> bool {
         } else {
             f.title_t = tt;
         }
+        // Le contenu d'un autre onglet arrive en glissant.
+        if f.bande.glisse.abs() > 0.02 {
+            f.bande.glisse *= 0.74;
+            moving = true;
+        } else {
+            f.bande.glisse = 0.0;
+        }
         (h, moving)
     }) else {
         return false;
@@ -687,7 +703,7 @@ fn in_rect(r: (f32, f32, f32, f32), x: i32, y: i32) -> bool {
     x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
 }
 
-/// Bouton du titre sous ce point : 1 = replier, 2 = cadenas, 0 = aucun.
+/// Bouton du titre sous ce point : 1 = replier, 2 = cadenas, 3 = nouvel onglet, 0 = aucun.
 fn button_at(f: &Enclos, x: i32, y: i32) -> u8 {
     if f.title_t < 0.5 {
         return 0;
@@ -697,6 +713,8 @@ fn button_at(f: &Enclos, x: i32, y: i32) -> u8 {
         1
     } else if lock.is_some_and(|l| in_rect(l, x, y)) {
         2
+    } else if f.bouton_plus().is_some_and(|p| in_rect(p, x, y)) {
+        3
     } else {
         0
     }
@@ -711,13 +729,13 @@ impl Enclos {
     /// elle n'apparaît alors qu'au survol (si l'option est cochée), quand l'enclos est
     /// replié (le titre sert d'étiquette) ou pendant qu'on le renomme.
     fn title_wanted(&self) -> bool {
-        !self.data.titre_masque() || (self.data.titre_survol() && self.hover_in) || self.data.replie || !self.edit.is_invalid()
+        !self.data.sans_barre() || (self.data.titre_survol() && self.hover_in) || self.data.replie || (!self.edit.is_invalid() && self.bande.renomme.is_none() && self.renomme.is_none())
     }
 
     /// Titre masqué et sans survol : une fine zone invisible en haut sert encore à
     /// déplacer l'enclos (le menu clic droit donne le reste : renommer, replier…).
     fn drag_strip(&self) -> f32 {
-        if self.data.titre_masque() && !self.data.titre_survol() && !self.data.replie {
+        if self.data.sans_barre() && !self.data.titre_survol() && !self.data.replie {
             14.0 * self.scale
         } else {
             0.0
@@ -727,11 +745,7 @@ impl Enclos {
     /// Début du contenu : sous la barre de titre, ou tout en haut quand la
     /// barre n'apparaît qu'au survol (elle passe alors par-dessus les icônes).
     fn top(&self) -> f32 {
-        if self.data.titre_masque() && !self.data.replie {
-            0.0
-        } else {
-            self.data.barre(self.scale)
-        }
+        if self.data.sans_barre() && !self.data.replie { 0.0 } else { self.data.barre(self.scale) }
     }
 
     /// Hauteur actuelle de la barre de titre (elle glisse quand elle se cache).
@@ -757,7 +771,7 @@ impl Enclos {
     }
 
     fn item_at(&self, x: i32, y: i32) -> Option<usize> {
-        if self.rolled() {
+        if self.rolled() || (y as f32) < self.top() {
             return None;
         }
         let (_, cell, _) = sizes(self.scale);
@@ -818,15 +832,17 @@ impl Enclos {
             let scroll = self.scroll;
             let clip = move |_x: i32, y: i32| y as f32 >= top && y < h;
             let (cells, total) = self.cells();
+            // Un autre onglet arrive : son contenu glisse jusqu'à sa place.
+            let (dx, vu) = (self.bande.glisse * 46.0 * s, 1.0 - self.bande.glisse.abs());
             let c = &mut self.canvas;
             if self.items.is_empty() {
                 let msg = if self.data.is_group() { tr("Glisse des fichiers ici", "Drop files here") } else { tr("Dossier vide", "Empty folder") };
                 let tw = text.measure(msg, 12.0 * s);
-                text.draw(c, (wf - tw) / 2.0, top + (hf - top) / 2.0 - 10.0 * s, msg, 12.0 * s, fg, 0.6, &clip);
+                text.draw(c, (wf - tw) / 2.0 + dx, top + (hf - top) / 2.0 - 10.0 * s, msg, 12.0 * s, fg, 0.6 * vu, &clip);
             }
             let font = 11.5 * s;
             for (i, &(cx, cy)) in cells.iter().enumerate() {
-                let cy = cy - scroll;
+                let (cx, cy) = (cx + dx, cy - scroll);
                 if cy > hf || cy + cell < top {
                     continue;
                 }
@@ -839,7 +855,7 @@ impl Enclos {
                 }
                 let it = &self.items[i];
                 if let Some(icon) = &it.icon {
-                    c.draw_image(icon, (cx + (cell - icon_px) / 2.0) as i32, (cy + 6.0 * s) as i32, icon_px as i32, 1.0, &clip);
+                    c.draw_image(icon, (cx + (cell - icon_px) / 2.0) as i32, (cy + 6.0 * s) as i32, icon_px as i32, vu, &clip);
                 }
                 let lines = text.wrap2(&it.name, font, cell - 6.0 * s);
                 for (k, line) in lines.iter().enumerate() {
@@ -847,9 +863,9 @@ impl Enclos {
                     let x = cx + (cell - lw) / 2.0;
                     let y = cy + 6.0 * s + icon_px + 3.0 * s + k as f32 * font * 1.22;
                     if shadow {
-                        text.draw(c, x + 1.0, y + 1.0, line, font, [0, 0, 0], ombre, &clip);
+                        text.draw(c, x + 1.0, y + 1.0, line, font, [0, 0, 0], ombre * vu, &clip);
                     }
-                    text.draw(c, x, y, line, font, fg, 1.0, &clip);
+                    text.draw(c, x, y, line, font, fg, vu, &clip);
                 }
             }
             // Barre de défilement
@@ -863,19 +879,19 @@ impl Enclos {
 
         // Barre de titre, dessinée en dernier : avec l'option « au survol », elle
         // glisse depuis le haut PAR-DESSUS les icônes, qui ne bougent pas.
-        self.draw_title(wf, tint, fg, alpha, shadow);
+        self.draw_title(text, tint, fg, alpha, shadow);
         self.blit();
     }
 
-    fn draw_title(&mut self, wf: f32, tint: [u8; 3], fg: [u8; 3], alpha: f32, shadow: bool) {
-        let s = self.scale;
+    fn draw_title(&mut self, text: &mut Text, tint: [u8; 3], fg: [u8; 3], alpha: f32, shadow: bool) {
+        let (s, wf) = (self.scale, self.canvas.w as f32);
         let cfg = config::get();
         let base = self.data.barre(s);
         let tt = self.title_t;
         if tt < 0.02 {
             return;
         }
-        let overlay = self.data.titre_masque() && !self.data.replie;
+        let overlay = self.data.sans_barre() && !self.data.replie;
         // Décalage vertical : la barre descend du haut quand elle apparaît.
         let yo = if overlay { -(1.0 - tt) * base } else { 0.0 };
         let rolled = self.rolled();
@@ -884,13 +900,16 @@ impl Enclos {
             (true, true) => self.items.len().to_string(),
             _ => self.data.nom.clone(),
         };
-        let c = &mut self.canvas;
+        let dessous = self.fond_du_volet(base);
         // En surimpression, la barre est plus opaque pour bien se détacher des icônes.
         let strip_a = if overlay { (alpha + 0.45).min(0.92) * tt } else { (alpha + 0.18).min(0.95) };
-        c.fill_round_rect(0.0, yo, wf, base, 0.0, tint, strip_a);
+        self.canvas.fill_round_rect(0.0, yo, wf, base, 0.0, tint, strip_a);
+        self.draw_onglets(text, base, fg, &dessous);
+        let plus_b = self.bouton_plus();
+        let c = &mut self.canvas;
         let (roll_b, lock_b) = title_buttons(wf, base, s);
         let is_locked = self.data.verrouille || cfg.enclos_verrou;
-        for (k, r) in [(1u8, Some(roll_b)), (2u8, lock_b)] {
+        for (k, r) in [(1u8, Some(roll_b)), (2u8, lock_b), (3u8, plus_b)] {
             let Some(r) = r else { continue };
             let r = (r.0, r.1 + yo, r.2, r.3);
             let hot = self.btn_hover == k;
@@ -905,6 +924,10 @@ impl Enclos {
                 let (hw, hh) = (5.0 * s, 2.8 * s);
                 c.line(cx - hw, cy - hh * d, cx, cy + hh * d, lw, fg, op);
                 c.line(cx, cy + hh * d, cx + hw, cy - hh * d, lw, fg, op);
+            } else if k == 3 {
+                let d = 5.0 * s;
+                c.line(cx - d, cy, cx + d, cy, lw, fg, op);
+                c.line(cx, cy - d, cx, cy + d, lw, fg, op);
             } else {
                 let op = if is_locked { tt } else { op };
                 let (bw, bh) = (10.0 * s, 7.5 * s);
@@ -918,10 +941,13 @@ impl Enclos {
                 c.line(cx + ax * 0.45, top, cx + ax, top + 2.5 * s, lw, fg, op);
             }
         }
+        if !self.data.onglets.is_empty() {
+            return; // leurs noms remplacent le titre
+        }
         // Place du titre : entre le bord gauche et les boutons. Au centre, la même marge des
         // deux côtés, pour qu'il soit au milieu de l'enclos.
         let bord = 12.0 * s;
-        let droite = lock_b.unwrap_or(roll_b).0 - 8.0 * s;
+        let droite = plus_b.or(lock_b).unwrap_or(roll_b).0 - 8.0 * s;
         let cote = self.data.titre.cote;
         let max_w = if cote == Cote::Centre { wf - 2.0 * (wf - droite) } else { droite - bord };
         self.rendu = Rendu::nouveau(self.rendu.take(), &title, &self.data.titre, s, max_w.max(20.0 * s));
@@ -964,7 +990,7 @@ fn desktop_files() -> Vec<PathBuf> {
 /// `only_new` : seulement les fichiers apparus depuis le dernier passage.
 fn tidy_desktop(only_new: bool) {
     let Some((targets, main, seen)) = with(|st| {
-        let t: Vec<(Regle, PathBuf)> = st.enclos.iter().filter(|f| f.data.is_group() && f.data.regle != Regle::Aucune).map(|f| (f.data.regle, f.data.dir())).collect();
+        let t: Vec<(Regle, PathBuf)> = st.enclos.iter().flat_map(|f| f.data.contenus()).filter(|o| o.is_group() && o.regle != Regle::Aucune).map(|o| (o.regle, o.dir())).collect();
         (t, st.main, st.seen.clone())
     }) else {
         return;
@@ -1038,7 +1064,7 @@ static LAST_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 
 fn update_hook() {
     let cfg = config::get();
-    let want = cfg.enclos_double_clic || cfg.enclos_dessiner;
+    let want = cfg.enclos_double_clic || cfg.enclos_dessiner || crate::demarrer_epingler::actif();
     let have = HOOK.load(Ordering::Relaxed) != 0;
     unsafe {
         if want && !have {
@@ -1064,6 +1090,10 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
         let main = HWND(MAIN.load(Ordering::Relaxed) as *mut c_void);
         let msg = if wp.0 as u32 == WM_LBUTTONDOWN { WM_DESKTOP_DOWN } else { WM_DESKTOP_UP };
         let _ = PostMessageW(main, msg, WPARAM(m.pt.x as u32 as usize), LPARAM(m.pt.y as isize));
+    }
+    if code >= 0 && wp.0 as u32 == WM_RBUTTONDOWN {
+        let m = &*(lp.0 as *const MSLLHOOKSTRUCT);
+        let _ = PostMessageW(HWND(MAIN.load(Ordering::Relaxed) as *mut c_void), WM_CLIC_DROIT, WPARAM(m.pt.x as u32 as usize), LPARAM(m.pt.y as isize));
     }
     if code >= 0 && wp.0 as u32 == WM_LBUTTONDOWN {
         let m = &*(lp.0 as *const MSLLHOOKSTRUCT);
@@ -1369,9 +1399,10 @@ pub(crate) fn show_menu(hwnd: HWND, entries: &[Entry]) -> u32 {
 }
 
 fn enclos_menu(hwnd: HWND) {
-    let Some((data, count)) = with_enclos(hwnd, |f, _| (f.data.clone(), f.items.len())) else { return };
+    let Some(data) = with_enclos(hwnd, |f, _| f.data.clone()) else { return };
+    let (vue, onglets) = (data.vue(), !data.onglets.is_empty());
     let teintes: Vec<Entry> = COULEURS.iter().enumerate().map(|(i, t)| Entry::Item(100 + i as u32, t.nom(), *t == data.teinte)).collect();
-    let regles: Vec<Entry> = REGLES.iter().enumerate().map(|(i, r)| Entry::Item(200 + i as u32, r.label(), *r == data.regle)).collect();
+    let regles: Vec<Entry> = REGLES.iter().enumerate().map(|(i, r)| Entry::Item(200 + i as u32, r.label(), *r == vue.regle)).collect();
     let mut e = vec![
         Entry::Item(1, tr("Renommer", "Rename"), false),
         Entry::Item(2, if data.replie { tr("Déplier", "Unroll") } else { tr("Replier", "Roll up") }, false),
@@ -1385,6 +1416,7 @@ fn enclos_menu(hwnd: HWND) {
     e.push(Entry::Sep);
     e.push(Entry::Sub(tr("Couleur", "Color"), teintes));
     e.push(Entry::Sub(tr("Barre de titre", "Title bar"), menu_titre(&data)));
+    e.push(Entry::Item(11, tr("Onglets", "Tabs"), onglets));
     e.push(Entry::Item(10, tr("Verrouiller", "Lock"), data.verrouille));
     e.push(Entry::Sep);
     e.push(Entry::Item(5, tr("Nouvel enclos", "New pen"), false));
@@ -1396,13 +1428,14 @@ fn enclos_menu(hwnd: HWND) {
 
     let cmd = show_menu(hwnd, &e);
     match cmd {
+        1 if onglets => onglets::renommer(hwnd, usize::MAX),
         1 => start_rename(hwnd),
         2 => toggle_roll(hwnd),
         10 => toggle_lock(hwnd),
         3 => {
             if let Some(p) = stash::pick_folder(hwnd, tr("Dossier à afficher dans l'enclos", "Folder to show in the pen")) {
                 with_enclos(hwnd, |f, _| {
-                    f.data.dossier = Some(p);
+                    f.data.changer_vue(|v| v.dossier = Some(p));
                     f.listing.clear();
                 });
                 refresh(hwnd);
@@ -1414,7 +1447,9 @@ fn enclos_menu(hwnd: HWND) {
         6 => command(CMD_NEW_FOLDER),
         7 => tidy_desktop(false),
         8 => reglages::open_tab(reglages::onglet::ENCLOS),
-        9 => delete(hwnd, &data, count),
+        9 => delete(hwnd, &data),
+        11 if onglets => onglets::desactiver(hwnd),
+        11 => onglets::activer(hwnd),
         100..=199 => {
             if let Some(t) = COULEURS.get((cmd - 100) as usize) {
                 with_enclos(hwnd, |f, _| f.data.teinte = *t);
@@ -1425,7 +1460,7 @@ fn enclos_menu(hwnd: HWND) {
         300..=399 => changer_titre(hwnd, cmd, data),
         200..=299 => {
             if let Some(r) = REGLES.get((cmd - 200) as usize) {
-                with_enclos(hwnd, |f, _| f.data.regle = *r);
+                with_enclos(hwnd, |f, _| f.data.changer_vue(|v| v.regle = *r));
                 save();
             }
         }
@@ -1509,15 +1544,16 @@ fn item_menu(hwnd: HWND, idx: usize) {
     }
 }
 
-fn delete(hwnd: HWND, data: &EnclosData, count: usize) {
-    let msg = if data.is_group() && count > 0 {
+fn delete(hwnd: HWND, data: &EnclosData) {
+    let contenus = data.contenus();
+    let msg = if onglets::nombre_de_fichiers(&contenus) > 0 {
         format!(
             "{} « {} » ?\n\n{}",
             tr("Supprimer l'enclos", "Delete the pen"),
             data.nom,
             tr("Ses fichiers retournent sur le bureau.", "Its files go back to the desktop.")
         )
-    } else if data.is_group() {
+    } else if contenus.iter().all(|o| o.is_group()) {
         format!("{} « {} » ?", tr("Supprimer l'enclos", "Delete the pen"), data.nom)
     } else {
         format!("{} « {} » ?\n\n{}", tr("Supprimer l'enclos", "Delete the pen"), data.nom, tr("Le dossier lui-même n'est pas touché.", "The folder itself is not touched."))
@@ -1528,13 +1564,9 @@ fn delete(hwnd: HWND, data: &EnclosData, count: usize) {
             return;
         }
     }
-    if data.is_group() {
-        let dir = data.dir();
-        let files = stash::list_dir(&dir);
-        if !files.is_empty() && !stash::move_to(hwnd, &files, &stash::desktop_dir()) {
-            return; // Déplacement annulé : on garde l'enclos.
-        }
-        let _ = std::fs::remove_dir(&dir);
+    if !onglets::vider(hwnd, &contenus, &stash::desktop_dir()) {
+        refresh_all();
+        return; // Déplacement annulé : on garde l'enclos.
     }
     with(|st| {
         st.enclos.retain(|f| f.hwnd != hwnd);
@@ -1679,7 +1711,14 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 fn finish_rename(hwnd: HWND, keep: bool) {
-    let Some((edit, element)) = with_enclos(hwnd, |f, _| (std::mem::take(&mut f.edit), f.renomme.take())) else { return };
+    let Some((edit, element, onglet)) = with_enclos(hwnd, |f, _| {
+        if f.edit.is_invalid() {
+            return (HWND::default(), None, None);
+        }
+        (std::mem::take(&mut f.edit), f.renomme.take(), f.bande.renomme.take())
+    }) else {
+        return;
+    };
     if edit.is_invalid() {
         return;
     }
@@ -1691,6 +1730,8 @@ fn finish_rename(hwnd: HWND, keep: bool) {
             let name = String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string();
             if let Some(ancien) = &element {
                 refuse = !name.is_empty() && name != nom_affiche(ancien).0 && !renommer_fichier(ancien, &name);
+            } else if let Some(id) = onglet {
+                onglets::nommer(hwnd, id, &name);
             } else {
                 // Un nom vide est permis : l'enclos n'a alors pas de titre.
                 with_enclos(hwnd, |f, _| f.data.nom = name.clone());
@@ -1851,7 +1892,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 };
                 let mut pt = POINT { x: sx, y: sy };
                 let _ = ScreenToClient(hwnd, &mut pt);
-                if with_enclos(hwnd, |f, _| button_at(f, pt.x, pt.y)).unwrap_or(0) != 0 {
+                if with_enclos(hwnd, |f, _| button_at(f, pt.x, pt.y) != 0 || f.onglet_a(pt.x, pt.y).is_some()) == Some(true) {
                     return LRESULT(HTCLIENT as isize);
                 }
                 // Verrouillée : ni déplacement ni redimensionnement.
@@ -1974,7 +2015,9 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 let changed = with_enclos(hwnd, |f, _| {
                     let h = f.item_at(x, y);
                     let b = button_at(f, x, y);
-                    let c = h != f.hover || b != f.btn_hover;
+                    let o = f.onglet_a(x, y);
+                    let c = h != f.hover || b != f.btn_hover || o != f.bande.survol;
+                    f.bande.survol = o;
                     f.hover = h;
                     f.btn_hover = b;
                     c
@@ -1990,6 +2033,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 with_enclos(hwnd, |f, _| {
                     f.hover = None;
                     f.btn_hover = 0;
+                    f.bande.survol = None;
                 });
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
@@ -2022,6 +2066,15 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 with_enclos(hwnd, |f, _| f.btn_press = button_at(f, x, y));
                 LRESULT(0)
             }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if with_enclos(hwnd, |f, _| f.onglet_a(client_pt(lp).0, client_pt(lp).1).is_some()) == Some(true) => {
+                let (x, y) = client_pt(lp);
+                match with_enclos(hwnd, |f, _| f.onglet_a(x, y)).flatten() {
+                    Some(n) if msg == WM_LBUTTONDBLCLK => onglets::renommer(hwnd, n),
+                    Some(n) => onglets::choisir(hwnd, n),
+                    None => {}
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONDOWN => {
                 let (x, y) = client_pt(lp);
                 with_enclos(hwnd, |f, _| f.press = f.item_at(x, y).map(|i| (i, x, y)));
@@ -2042,6 +2095,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 match clicked {
                     1 => toggle_roll(hwnd),
                     2 => toggle_lock(hwnd),
+                    3 => onglets::menu_plus(hwnd),
                     _ => {}
                 }
                 LRESULT(0)
@@ -2063,14 +2117,21 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
             WM_RBUTTONUP => {
                 let (x, y) = client_pt(lp);
-                match with_enclos(hwnd, |f, _| f.item_at(x, y)).flatten() {
-                    Some(i) => item_menu(hwnd, i),
-                    None => enclos_menu(hwnd),
+                match with_enclos(hwnd, |f, _| (f.onglet_a(x, y), f.item_at(x, y))).unwrap_or_default() {
+                    (Some(n), _) => onglets::menu_onglet(hwnd, n),
+                    (_, Some(i)) => item_menu(hwnd, i),
+                    _ => enclos_menu(hwnd),
                 }
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+                let mut p = POINT { x: client_pt(lp).0, y: client_pt(lp).1 };
+                let _ = ScreenToClient(hwnd, &mut p);
+                if with_enclos(hwnd, |f, _| f.onglet_a(p.x, p.y).is_some()) == Some(true) {
+                    onglets::voisin(hwnd, delta > 0.0);
+                    return LRESULT(0);
+                }
                 with_enclos(hwnd, |f, _| {
                     let (_, cell, _) = sizes(f.scale);
                     f.scroll_target = (f.scroll_target - delta / 120.0 * cell * 0.9).clamp(0.0, f.max_scroll());
@@ -2089,8 +2150,10 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     DragQueryFileW(hdrop, i, Some(&mut buf));
                     paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
                 }
+                let mut p = POINT::default();
+                let _ = DragQueryPoint(hdrop, &mut p);
                 DragFinish(hdrop);
-                if let Some(dir) = with_enclos(hwnd, |f, _| f.data.dir()) {
+                if let Some(dir) = onglets::dossier_a(hwnd, p) {
                     paths.retain(|p| p.parent() != Some(dir.as_path()) && *p != dir);
                     if !paths.is_empty() {
                         stash::move_to(hwnd, &paths, &dir);
@@ -2149,7 +2212,7 @@ pub(crate) mod tests {
     }
 
     /// Un enclos de test, sans l'enregistrer.
-    unsafe fn essai(style: Style, replie: bool, taille: (i32, i32), hwnd: HWND) -> Enclos {
+    pub(super) unsafe fn essai(style: Style, replie: bool, taille: (i32, i32), hwnd: HWND) -> Enclos {
         Enclos {
             data: EnclosData { nom: "Documents".into(), titre: style, replie, ..Default::default() },
             hwnd,
@@ -2171,6 +2234,7 @@ pub(crate) mod tests {
             hover_in: false,
             title_t: 1.0,
             rendu: None,
+            bande: Default::default(),
         }
     }
 
@@ -2193,7 +2257,7 @@ pub(crate) mod tests {
         for st in styles {
             let h = st.barre() as i32;
             let mut e = unsafe { essai(st, false, (340, h), HWND::default()) };
-            e.draw_title(340.0, [14, 14, 18], [250, 250, 252], 0.35, true);
+            e.draw_title(&mut Text::new(), [14, 14, 18], [250, 250, 252], 0.35, true);
             for y in 0..h {
                 for x in 0..340 {
                     planche.blend_premul(x + 10, y + y0, e.canvas.px[(y * 340 + x) as usize], 1.0);

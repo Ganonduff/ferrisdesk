@@ -21,6 +21,7 @@ mod applis;
 mod config;
 mod corbeille;
 mod demarrer;
+mod demarrer_epingler;
 mod devant;
 mod dessins;
 mod dock;
@@ -961,6 +962,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
 
+            enclos::WM_CLIC_DROIT => {
+                demarrer_epingler::clic_droit(hwnd, wp.0 as u32 as i32, lp.0 as i32);
+                LRESULT(0)
+            }
+
+            demarrer_epingler::WM_PROPOSER => {
+                demarrer_epingler::proposer();
+                LRESULT(0)
+            }
+
             widgets::WM_AGENDA => {
                 widgets::agenda_changed();
                 reglages::refresh();
@@ -1339,6 +1350,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if msg != 0 && msg == TASKBAR_CREATED {
                     add_tray(hwnd);
                     dock::explorer_restarted();
+                    ilot::explorer_restarted();
                     bulles::config_changed();
                     touche_capture(hwnd);
                     return LRESULT(0);

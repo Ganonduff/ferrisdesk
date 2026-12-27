@@ -13,6 +13,7 @@
 //! (UpdateLayeredWindow) : les pixels transparents laissent passer les clics.
 //! Les changements de taille suivent un ressort, pour un mouvement souple.
 
+use std::ffi::c_void;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -49,12 +50,16 @@ const WM_ISLAND_REGLAGES: u32 = WM_APP + 13;
 /// L'état des mises à jour a changé.
 const WM_ISLAND_MAJ: u32 = WM_APP + 14;
 const WM_ISLAND_CLOSE: u32 = WM_APP + 20;
+/// Nouvelles de l'Explorateur sur la place réservée par la barre.
+const WM_ISLAND_PLACE: u32 = WM_APP + 21;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const ANIM_TIMER: usize = 1;
 const CLOCK_TIMER: usize = 2;
 const SHELF_MAX: usize = 30;
 /// Durée de l'annonce d'une nouvelle notification dans la pilule.
 const ANNONCE_MS: u128 = 6000;
+/// Durée de la proposition d'épingler une appli du menu Démarrer.
+const PROPOSEE_MS: u128 = 8000;
 
 // Numéros des onglets.
 const P_LECTURE: u8 = 0;
@@ -158,6 +163,8 @@ enum Act {
     MajVueMasquees,
     /// Nombre de mises à jour dans l'îlot replié, ou pas.
     EpinglerMaj,
+    /// L'appli du menu Démarrer proposée sous l'îlot : choisir où l'épingler.
+    Proposee,
 }
 
 /// Valeur animée par un ressort (léger rebond à l'arrivée).
@@ -195,6 +202,7 @@ struct Deplace {
 enum Languette {
     Volume,
     Annonce,
+    Proposee,
 }
 
 struct Island {
@@ -226,10 +234,14 @@ struct Island {
     clip_flash: Option<Instant>,
     /// Notification annoncée dans la pilule, et depuis quand.
     annonce: Option<(Instant, Notif)>,
+    /// Appli du menu Démarrer de Windows qu'on propose d'épingler (son identifiant).
+    proposee: Option<(Instant, String)>,
     /// Première notification affichée dans l'onglet (défilement à la molette).
     notif_defil: usize,
     /// Idem pour les mises à jour.
     maj_defil: usize,
+    /// Idem pour l'onglet Applis, en rangées.
+    applis_defil: usize,
     /// L'onglet montre les applis masquées.
     maj_masquees: bool,
     /// Mois affiché par le calendrier (0 = actuel).
@@ -274,6 +286,13 @@ struct Island {
     langue_h: Spring,
     langue_w: Spring,
     langue: Languette,
+    /// Forme « barre » : la bande de l'écran que Windows garde libre pour elle.
+    reserve: Option<RECT>,
+    /// Dernière fenêtre sortie de sous la barre, et où elle était : si elle y revient d'elle-même,
+    /// on n'insiste pas.
+    sortie: Option<(isize, RECT, Instant, u32)>,
+    /// Passages de `verifier_place` depuis la dernière réservation.
+    essais: u32,
 }
 
 thread_local! {
@@ -447,6 +466,7 @@ pub fn config_changed() {
         i.chef = Some(i.hwnd) == chef;
         i.update_clip_listener();
         i.relayout();
+        i.reserver();
         i.start_anim();
     });
 }
@@ -459,8 +479,73 @@ pub fn suivre_dock(ecran: &str) {
             unsafe {
                 let _ = SetWindowPos(i.hwnd, HWND::default(), i.win.0, i.win.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
+            i.reserver();
         }
     });
+}
+
+/// L'Explorateur a redémarré : il a oublié la place de la barre.
+pub fn explorer_restarted() {
+    chacun(|i| {
+        noter_reserve(&i.ecran, None);
+        i.reserve = None;
+        i.reserver();
+    });
+}
+
+/// Un dock en haut va réserver sa place, au-dessus de la barre : elle rend la sienne le temps de
+/// `f`, sinon Windows les compterait dans le mauvais ordre.
+pub fn ceder_la_place(ecran: &str, f: impl FnOnce()) {
+    chacun(|i| {
+        if i.ecran == ecran {
+            i.rendre_place();
+        }
+    });
+    f();
+    chacun(|i| {
+        if i.ecran == ecran {
+            i.reserver();
+        }
+    });
+}
+
+/// La barre garde-t-elle sa place, comme la barre des tâches ? Pas si elle se range d'elle-même :
+/// les fenêtres changeraient sans cesse de taille.
+pub fn garde_sa_place(c: &config::Config) -> bool {
+    c.ilot && c.ilot_style == IlotStyle::Barre && !c.ilot_auto && !c.ilot_ligne
+}
+
+thread_local! {
+    /// La bande réservée sur chaque écran.
+    static RESERVES: RefCell<std::collections::HashMap<String, RECT>> = Default::default();
+}
+
+fn noter_reserve(ecran: &str, r: Option<RECT>) {
+    RESERVES.with(|m| match r {
+        Some(r) => m.borrow_mut().insert(ecran.to_string(), r),
+        None => m.borrow_mut().remove(ecran),
+    });
+}
+
+/// Le haut de l'espace de travail, sans compter notre propre barre : un dock en haut se met
+/// au-dessus d'elle, il ne doit pas se pousser à cause d'elle.
+pub fn haut_sans_barre(e: &ecrans::Ecran) -> i32 {
+    let prise = RESERVES.with(|m| m.borrow().get(&e.cle).is_some_and(|r| e.travail.top >= r.bottom));
+    if prise { e.rect.top } else { e.travail.top }
+}
+
+/// Où mettre une fenêtre dont le haut est caché par la barre (`bas` : le bas de la barre,
+/// `fond` : celui de l'espace de travail). Elle descend, et raccourcit si elle peut et si elle
+/// ne tient plus.
+fn descendre(r: &RECT, bas: i32, fond: i32, raccourcir: bool) -> Option<RECT> {
+    if r.top >= bas || r.bottom <= r.top {
+        return None;
+    }
+    let mut n = RECT { top: bas, bottom: bas + r.bottom - r.top, ..*r };
+    if raccourcir && r.bottom <= fond && n.bottom > fond && fond - bas > 200 {
+        n.bottom = fond;
+    }
+    Some(n)
 }
 
 pub fn shutdown() {
@@ -474,11 +559,12 @@ fn destroy(h: HWND) {
         let mut s = s.borrow_mut();
         s.iter().position(|i| i.hwnd == h).map(|n| s.remove(n))
     });
-    if let Some(i) = retire {
+    if let Some(mut i) = retire {
         unsafe {
             if i.clip_listening {
                 let _ = RemoveClipboardFormatListener(h);
             }
+            i.rendre_place();
             crate::glisser::refuser(h);
             let _ = DestroyWindow(h);
         }
@@ -514,8 +600,10 @@ impl Island {
             vol_flash: None,
             clip_flash: None,
             annonce: None,
+            proposee: None,
             notif_defil: 0,
             maj_defil: 0,
+            applis_defil: 0,
             maj_masquees: false,
             mois: 0,
             vol: media::volume().unwrap_or((0.5, false)),
@@ -549,6 +637,9 @@ impl Island {
             langue_h: Spring::default(),
             langue_w: Spring::default(),
             langue: Languette::Volume,
+            reserve: None,
+            sortie: None,
+            essais: 0,
         }
     }
 }
@@ -839,6 +930,97 @@ impl Island {
         }
     }
 
+    fn rendre_place(&mut self) {
+        if self.reserve.take().is_some() {
+            noter_reserve(&self.ecran, None);
+            trayhost::appbar(ABM_REMOVE, &mut APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, ..Default::default() });
+        }
+    }
+
+    /// Forme « barre » : Windows lui garde sa place en haut de l'écran, comme à une barre des
+    /// tâches. Une fenêtre agrandie s'arrête alors dessous, avec ses boutons.
+    fn reserver(&mut self) {
+        if self.hwnd.is_invalid() {
+            return; // essais hors écran
+        }
+        let cfg = config::get();
+        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uCallbackMessage: WM_ISLAND_PLACE, uEdge: ABE_TOP, ..Default::default() };
+        unsafe {
+            if !garde_sa_place(&cfg) {
+                return self.rendre_place();
+            }
+            // Un dock qui se cache tout seul passe par-dessus : il ne compte pas.
+            let haut = if cfg.dock_auto { self.mon.top } else { self.win.1 };
+            let h = self.collapsed_h().round() as i32;
+            let voulu = RECT { top: haut, bottom: haut + h, ..self.mon };
+            if self.reserve == Some(voulu) {
+                return;
+            }
+            if self.reserve.is_none() {
+                trayhost::appbar(ABM_NEW, &mut abd);
+            }
+            // Noté avant : Windows nous prévient du changement pendant l'appel.
+            self.reserve = Some(voulu);
+            self.essais = 0;
+            noter_reserve(&self.ecran, Some(voulu));
+            abd.rc = voulu;
+            trayhost::appbar(ABM_QUERYPOS, &mut abd);
+            abd.rc.bottom = abd.rc.top + h;
+            let ok = trayhost::appbar(ABM_SETPOS, &mut abd);
+            crate::journal::log(&format!("Barre : place demandée de {} à {}, obtenue de {} à {} ({ok})", voulu.top, voulu.bottom, abd.rc.top, abd.rc.bottom));
+            for f in crate::dock::app_windows() {
+                self.degager(f);
+            }
+        }
+    }
+
+    /// Windows a-t-il vraiment réduit l'espace de travail ? Sinon, le journal le dit.
+    fn verifier_place(&mut self) {
+        let (Some(b), Some(e)) = (self.reserve, ecrans::par_cle(&self.ecran)) else { return };
+        self.essais = self.essais.saturating_add(1);
+        // (Au deuxième passage : Windows a eu le temps de finir.)
+        if self.essais == 2 && e.travail.top < b.bottom {
+            crate::journal::log(&format!("Barre : Windows n'a pas gardé la place (haut de l'espace : {}, barre jusqu'à {})", e.travail.top, b.bottom));
+        }
+    }
+
+    /// Sort cette fenêtre de sous la barre : sa barre de titre serait impossible à attraper.
+    unsafe fn degager(&mut self, h: HWND) {
+        let (Some(b), Some(e)) = (self.reserve, ecrans::par_cle(&self.ecran)) else { return };
+        let style = GetWindowLongW(h, GWL_STYLE) as u32;
+        // (Sans barre de titre : un jeu, une incrustation… à laisser où elle est.)
+        let agrandie = IsZoomed(h).as_bool();
+        if (style & WS_CAPTION.0 != WS_CAPTION.0 && !agrandie) || IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() || ecrans::de_fenetre(h) != e.hmon {
+            return;
+        }
+        let mut r = RECT::default();
+        let _ = GetWindowRect(h, &mut r);
+        let couvre = |r: &RECT| r.left <= self.mon.left && r.top <= self.mon.top && r.right >= self.mon.right && r.bottom >= self.mon.bottom;
+        let n = if agrandie {
+            // Ses bords débordent de l'écran : seule sa partie visible compte. Si elle couvre
+            // tout l'écran, c'est un plein écran.
+            let mut v = r;
+            let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS, &mut v as *mut _ as *mut c_void, std::mem::size_of::<RECT>() as u32);
+            let sous = b.bottom - v.top;
+            (sous > 1 && !couvre(&v) && v.bottom - b.bottom > 200).then(|| RECT { top: r.top + sous, ..r })
+        } else if couvre(&r) {
+            None
+        } else {
+            descendre(&r, b.bottom, e.travail.bottom, style & WS_THICKFRAME.0 != 0)
+        };
+        let Some(n) = n else { return };
+        // Une appli qui remonte aussitôt d'elle-même est laissée tranquille un moment.
+        let fois = match self.sortie {
+            Some((f, d, t, fois)) if f == h.0 as isize && d == r && t.elapsed().as_secs() < 30 => fois + 1,
+            _ => 1,
+        };
+        if fois > 4 {
+            return;
+        }
+        self.sortie = Some((h.0 as isize, r, Instant::now(), fois));
+        let _ = SetWindowPos(h, HWND::default(), n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+
     /// Replié, l'îlot peut être plus large que le panneau (beaucoup de mesures, d'applis
     /// épinglées…) : la fenêtre s'agrandit, sinon ses bords arrondis seraient coupés.
     fn elargir(&mut self) {
@@ -898,13 +1080,13 @@ impl Island {
         // Applis épinglées autour de l'heure (indices 100+ dans `pill_apps`).
         self.pill_apps = cfg.ilot_pilule_gauche.iter().chain(cfg.ilot_pilule_droite.iter()).cloned().collect();
         let nl = cfg.ilot_pilule_gauche.len();
-        for i in 0..nl.min(40) {
-            out.push((100 + i as u8, 20.0 * k));
-        }
-        // La cloche puis la météo, à gauche de la date et de l'heure.
+        // À gauche de la date et de l'heure : la cloche, les applis épinglées, puis la météo.
         if cfg.ilot_notifs {
             let n = notifs::compte().0;
             out.push((10, 16.0 * k + if n > 0 { 4.0 * k + self.text.measure(&nombre(n), 12.0 * k) } else { 0.0 }));
+        }
+        for i in 0..nl.min(40) {
+            out.push((100 + i as u8, 20.0 * k));
         }
         if cfg.ilot_meteo {
             if let Some(m) = crate::sysinfo::meteo() {
@@ -984,6 +1166,11 @@ impl Island {
         if self.drag_vol || self.vol_flash.is_some_and(|t| t.elapsed().as_millis() < 1500) {
             return Some((Languette::Volume, 210.0 * k, 34.0 * k));
         }
+        if let Some((_, id)) = self.proposee.clone().filter(|p| p.0.elapsed().as_millis() < PROPOSEE_MS) {
+            let texte = self.app_name(&id);
+            let texte = self.bold.measure(&texte, 12.5 * k).max(self.text.measure(texte_proposee(), 11.5 * k));
+            return Some((Languette::Proposee, (66.0 * k + texte).clamp(170.0 * k, 330.0 * k), 46.0 * k));
+        }
         let (_, n) = self.annonce.as_ref().filter(|a| a.0.elapsed().as_millis() < ANNONCE_MS)?;
         let texte = self.bold.measure(&n.titre, 12.5 * k).max(self.text.measure(&n.texte, 11.5 * k));
         let h = if n.texte.is_empty() { 36.0 } else { 46.0 };
@@ -1038,6 +1225,20 @@ impl Island {
                     self.label(false, tx, cy - 0.5 * k, &texte, 11.5 * k, lk.fg, 0.8 * op);
                 }
                 self.buttons.push((r, act));
+            }
+            Languette::Proposee => {
+                let Some((_, id)) = self.proposee.clone() else { return };
+                let r = (x + 4.0 * k, bas, w - 8.0 * k, h - 4.0 * k);
+                if self.hover_act == Some(Act::Proposee) {
+                    self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 12.0 * k, lk.fg, 0.09 * op);
+                }
+                self.app_icon(&id, x + 14.0 * k, cy - 12.0 * k, 24.0 * k, op, lk);
+                let (tx, tw) = (x + 48.0 * k, w - 62.0 * k);
+                let nom = self.app_name(&id);
+                let nom = fit(&mut self.bold, &nom, 12.5 * k, tw);
+                self.label(true, tx, cy - 16.5 * k, &nom, 12.5 * k, lk.fg, op);
+                self.label(false, tx, cy - 0.5 * k, texte_proposee(), 11.5 * k, lk.fg, 0.8 * op);
+                self.buttons.push((r, Act::Proposee));
             }
         }
     }
@@ -1170,7 +1371,8 @@ impl Island {
         moving |= self.langue_h.step(langue.map(|l| l.2).unwrap_or(0.0));
         self.langue_h.x = self.langue_h.x.max(0.0);
         let flash = self.vol_flash.is_some_and(|t| t.elapsed().as_millis() < 1600) || self.clip_flash.is_some_and(|t| t.elapsed().as_millis() < 1600);
-        let annonce = self.annonce.as_ref().is_some_and(|a| a.0.elapsed().as_millis() < ANNONCE_MS + 100);
+        let annonce = self.annonce.as_ref().is_some_and(|a| a.0.elapsed().as_millis() < ANNONCE_MS + 100)
+            || self.proposee.as_ref().is_some_and(|p| p.0.elapsed().as_millis() < PROPOSEE_MS + 100);
         let depuis = self.left_at.map(|t| Instant::now().saturating_duration_since(t).as_millis());
         let waiting = depuis.is_some_and(|ms| ms < 1400) && (self.expanded || cfg.ilot_ligne || cfg.ilot_auto);
         // Rangé en haut de l'écran, sauf s'il a quelque chose à montrer.
@@ -1219,6 +1421,18 @@ impl Island {
         if maximisee != self.maximisee {
             self.maximisee = maximisee;
             self.start_anim();
+        }
+        self.verifier_place();
+        // Une fenêtre a pu s'ouvrir sous la barre, ou y être glissée.
+        if self.reserve.is_some() && !hide {
+            unsafe {
+                let devant = GetForegroundWindow();
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(devant, Some(&mut pid));
+                if !devant.is_invalid() && pid != std::process::id() && GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 {
+                    self.degager(devant);
+                }
+            }
         }
         // Windows n'annonce pas toujours le départ de la souris (clic, menu, fenêtre qui
         // passe devant) : on vérifie, sinon l'îlot resterait ouvert ou ne se rangerait plus.
@@ -1280,6 +1494,7 @@ impl Island {
         self.mois = 0;
         self.notif_defil = 0;
         self.maj_defil = 0;
+        self.applis_defil = 0;
         self.maj_masquees = false;
         match self.page {
             P_CONTROLES => extras::controls_refresh(self.hwnd, WM_ISLAND_CTRL),
@@ -1420,7 +1635,7 @@ impl Island {
                     launch_app(&id);
                 }
             }
-            Act::AppAdd | Act::ShelfItem(_) | Act::Notif(_) => {}
+            Act::AppAdd | Act::ShelfItem(_) | Act::Notif(_) | Act::Proposee => {}
         }
         self.start_anim();
     }
@@ -2222,9 +2437,18 @@ impl Island {
         let cols = ((cw / cell).floor() as usize).max(1);
         let gx = (cw - cols as f32 * cell) / 2.0;
         let all = |_: i32, _: i32| true;
-        let n = apps.len().min(cols * 3 - 1);
-        for idx in 0..=n {
-            let (col, row) = ((idx % cols) as f32, (idx / cols) as f32);
+        // Trois rangées visibles ; la molette montre les autres. Le « + » est après la dernière.
+        let n = apps.len();
+        let rangees = (n + 1).div_ceil(cols);
+        self.applis_defil = self.applis_defil.min(rangees.saturating_sub(3));
+        let debut = self.applis_defil * cols;
+        if rangees > 3 {
+            let (haut, piste) = (3.0 * (cell - 8.0 * k), 3.0 * k);
+            let part = haut / rangees as f32;
+            self.canvas.fill_round_rect(cx + cw + 2.0 * k, cy + part * self.applis_defil as f32, piste, part * 3.0, piste / 2.0, lk.fg, 0.3 * op);
+        }
+        for idx in debut..=n.min(debut + cols * 3 - 1) {
+            let (col, row) = ((idx % cols) as f32, (idx / cols - self.applis_defil) as f32);
             let r = (cx + gx + col * cell, cy + row * (cell - 8.0 * k), cell, cell - 8.0 * k);
             let act = if idx == n { Act::AppAdd } else { Act::App(idx) };
             if self.hover_act == Some(act) {
@@ -2381,7 +2605,7 @@ impl Island {
                 crate::dessins::raccourci(&mut self.canvas, id, x, y, size, op);
             }
             None => {
-                let item = self.app_icons.entry(id.to_string()).or_insert_with(|| stash::load_item(PathBuf::from(id)));
+                let item = self.app_icons.entry(id.to_string()).or_insert_with(|| charger_appli(id));
                 let all = |_: i32, _: i32| true;
                 if let Some(img) = item.icon.as_ref() {
                     self.canvas.draw_image(img, x as i32, y as i32, size as i32, op, &all);
@@ -2395,7 +2619,7 @@ impl Island {
     fn app_name(&mut self, id: &str) -> String {
         match sys_app(id) {
             Some(label) => label.into(),
-            None => self.app_icons.entry(id.to_string()).or_insert_with(|| stash::load_item(PathBuf::from(id))).name.clone(),
+            None => self.app_icons.entry(id.to_string()).or_insert_with(|| charger_appli(id)).name.clone(),
         }
     }
 
@@ -2662,6 +2886,18 @@ impl Island {
     }
 }
 
+/// Le nom et l'icône d'une appli épinglée : un fichier, ou une appli du menu Démarrer.
+fn charger_appli(id: &str) -> stash::Item {
+    match crate::dock::appli_store(id) {
+        Some(a) => stash::Item { path: PathBuf::from(id), name: stash::nom_appli(a).unwrap_or_else(|| a.to_string()), icon: stash::icone_appli(a) },
+        None => stash::load_item(PathBuf::from(id)),
+    }
+}
+
+fn texte_proposee() -> &'static str {
+    tr("Épingler sur l'îlot…", "Pin to the island…")
+}
+
 /// Nom d'un raccourci système de l'onglet Applis (son icône est dans `dessins`).
 fn sys_app(id: &str) -> Option<&'static str> {
     Some(match id {
@@ -2763,7 +2999,7 @@ fn weather_icon(c: &mut Canvas, cx: f32, cy: f32, size: f32, code: u32, day: boo
 }
 
 /// Raccourcit un texte avec « … » pour qu'il tienne dans `max_w`.
-fn fit(t: &mut Text, s: &str, px: f32, max_w: f32) -> String {
+pub(crate) fn fit(t: &mut Text, s: &str, px: f32, max_w: f32) -> String {
     if t.measure(s, px) <= max_w {
         return s.to_string();
     }
@@ -2811,6 +3047,68 @@ fn popup(hwnd: HWND, entries: &[(u32, String, bool)]) -> u32 {
         let cmd = suivre_menu(hwnd, m);
         let _ = DestroyMenu(m);
         cmd
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Épingler une appli depuis ailleurs : la vue des applis, le menu Démarrer de Windows
+
+/// Là où une appli peut être épinglée : l'onglet Applis, à gauche ou à droite de l'heure.
+fn places_epingle(c: &mut config::Config) -> [&mut Vec<String>; 3] {
+    [&mut c.ilot_apps, &mut c.ilot_pilule_gauche, &mut c.ilot_pilule_droite]
+}
+
+/// Les trois places, cochées si l'appli y est déjà. Leurs numéros commencent à `base`.
+pub fn menu_epingler(id: &str, base: u32) -> Vec<crate::enclos::Entry<'static>> {
+    let mut c = config::Config::clone(&config::get());
+    let y_est = places_epingle(&mut c).map(|l| l.iter().any(|a| a.eq_ignore_ascii_case(id)));
+    let noms = [tr("Dans l'onglet Applis", "In the Apps tab"), tr("À gauche de l'heure", "Left of the clock"), tr("À droite de l'heure", "Right of the clock")];
+    (0..3).map(|n| crate::enclos::Entry::Item(base + n as u32, noms[n], y_est[n])).collect()
+}
+
+/// Épingle cette appli à cette place (voir `menu_epingler`), ou l'en retire si elle y est.
+pub fn epingler(id: &str, place: usize) {
+    config::update(|c| changer_epingle(c, id, place));
+    chacun(|i| i.start_anim());
+}
+
+fn changer_epingle(c: &mut config::Config, id: &str, place: usize) {
+    for (n, l) in places_epingle(c).into_iter().enumerate() {
+        let avant = l.len();
+        // Une seule fois autour de l'heure : à gauche ou à droite.
+        if n == place || (n > 0 && place > 0) {
+            l.retain(|a| !a.eq_ignore_ascii_case(id));
+        }
+        if n == place && l.len() == avant {
+            l.push(id.to_string());
+        }
+    }
+}
+
+/// L'îlot de cet endroit de l'écran propose d'épingler cette appli.
+pub fn proposer(id: &str, x: i32, y: i32) {
+    let tous = ilots();
+    let ici = IL.with(|s| s.try_borrow().ok().and_then(|g| g.iter().find(|i| unsafe { PtInRect(&i.mon, POINT { x, y }) }.as_bool()).map(|i| i.hwnd)));
+    let Some(h) = ici.or(tous.first().copied()) else { return };
+    let _p = pour(h);
+    with(|i| {
+        i.proposee = Some((Instant::now(), id.to_string()));
+        i.signaler(PROPOSEE_MS as u64);
+    });
+}
+
+/// Clic sur la proposition : où l'épingler ?
+fn choisir_place(hwnd: HWND) {
+    let Some((_, id)) = with(|i| i.proposee.take()).flatten() else { return };
+    with(|i| i.menu = true);
+    let n = crate::enclos::show_menu(hwnd, &menu_epingler(&id, 1));
+    with(|i| {
+        i.menu = false;
+        i.left_at = Some(Instant::now());
+        i.start_anim();
+    });
+    if n > 0 {
+        epingler(&id, n as usize - 1);
     }
 }
 
@@ -3106,6 +3404,10 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     clic_notif(n, false);
                     return LRESULT(0);
                 }
+                if with(|i| i.button_at(x, y) == Some(Act::Proposee)) == Some(true) {
+                    choisir_place(hwnd);
+                    return LRESULT(0);
+                }
                 if with(|i| i.button_at(x, y) == Some(Act::AppAdd)).unwrap_or(false) {
                     with(|i| i.menu = true);
                     ajouter_appli(hwnd);
@@ -3229,6 +3531,14 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 });
                 LRESULT(0)
             }
+            WM_MOUSEWHEEL if with(|i| i.expanded && i.page == P_APPLIS) == Some(true) => {
+                let haut = ((wp.0 >> 16) & 0xFFFF) as i16 > 0;
+                with(|i| {
+                    i.applis_defil = if haut { i.applis_defil.saturating_sub(1) } else { i.applis_defil + 1 };
+                    i.start_anim();
+                });
+                LRESULT(0)
+            }
             WM_MOUSEWHEEL => {
                 if config::get().ilot_molette {
                     let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
@@ -3276,6 +3586,12 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
                 LRESULT(0)
             }
+            WM_ISLAND_PLACE => {
+                if wp.0 as u32 == ABN_POSCHANGED {
+                    with(|i| i.reserver());
+                }
+                LRESULT(0)
+            }
             WM_ISLAND_CLOSE => {
                 shutdown();
                 LRESULT(0)
@@ -3283,6 +3599,7 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
                 with(|i| {
                     i.relayout();
+                    i.reserver();
                     i.start_anim();
                 });
                 LRESULT(0)
@@ -3348,6 +3665,7 @@ mod tests {
             config::update(|c| {
                 *c = config::Config { ilot_meteo: true, ilot_taille: 140, ilot_date: true, ilot_couleur: Couleur::Graphite, ilot_opacite: 80, ..Default::default() };
                 c.ilot_pilule_droite = vec!["sys:calc".into()];
+                c.ilot_pilule_gauche = vec!["sys:explorer".into(), "sys:terminal".into()];
                 f(c);
             });
             let mut i = Island::nouveau(HWND::default(), &ecrans::tous()[0].cle);
@@ -3440,7 +3758,54 @@ mod tests {
             assert!(b.iter().any(|b| matches!(b.1, Act::NotifOuvrir(_)) && b.0 .1 > 30.0));
             faire(&format!("volume_{nom}"), None, &|c| c.ilot_style = style, &|i| (i.vol, i.vol_flash) = ((0.62, false), Some(Instant::now())));
         }
+        for (nom, style) in [("pilule", IlotStyle::Pilule), ("encoche", IlotStyle::Encoche), ("barre", IlotStyle::Barre)] {
+            let b = faire(&format!("proposee_{nom}"), None, &|c| c.ilot_style = style, &|i| {
+                i.app_icons.insert("demo".into(), stash::Item { name: "Notely".into(), ..stash::load_item(r"C:\Windows\notepad.exe".into()) });
+                i.proposee = Some((Instant::now(), "demo".into()));
+            });
+            assert!(b.iter().any(|b| b.1 == Act::Proposee && b.0 .1 > 30.0));
+        }
+        // Beaucoup d'applis : la molette les montre toutes, et le « + » reste atteignable.
+        let beaucoup = |c: &mut config::Config| c.ilot_apps = (0..30).map(|n| format!("sys:{}", ["calc", "desktop", "explorer"][n % 3])).collect();
+        let b = faire("onglet_applis_plein", Some(P_APPLIS), &beaucoup, &|_| {});
+        assert!(b.iter().any(|b| b.1 == Act::App(0)) && !b.iter().any(|b| b.1 == Act::AppAdd));
+        let b = faire("onglet_applis_fin", Some(P_APPLIS), &beaucoup, &|i| i.applis_defil = 99);
+        assert!(!b.iter().any(|b| b.1 == Act::App(0)) && b.iter().any(|b| b.1 == Act::AppAdd));
         faire("deplace", Some(P_APPLIS), &rien, &|i| i.deplace = Some(Deplace { id: "sys:explorer".into(), pilule: false, x: 470.0, y: 150.0 }));
+    }
+
+    #[test]
+    fn epingler_une_appli() {
+        let mut c = config::Config { ilot_apps: Vec::new(), ..Default::default() };
+        let vu = |c: &config::Config| (c.ilot_apps.len(), c.ilot_pilule_gauche.len(), c.ilot_pilule_droite.len());
+        changer_epingle(&mut c, "shell:AppsFolder\\Demo", 0);
+        assert_eq!(vu(&c), (1, 0, 0));
+        changer_epingle(&mut c, "shell:AppsFolder\\Demo", 1);
+        assert_eq!(vu(&c), (1, 1, 0));
+        // De l'autre côté de l'heure : déplacée, pas doublée. Une deuxième fois : retirée.
+        changer_epingle(&mut c, "shell:appsfolder\\demo", 2);
+        assert_eq!(vu(&c), (1, 0, 1));
+        changer_epingle(&mut c, "shell:AppsFolder\\Demo", 2);
+        changer_epingle(&mut c, "shell:AppsFolder\\Demo", 0);
+        assert_eq!(vu(&c), (0, 0, 0));
+    }
+
+    #[test]
+    fn sous_la_barre() {
+        let r = |t, b| RECT { left: 10, top: t, right: 500, bottom: b };
+        // Déjà dessous ; à moitié cachée ; trop haute pour descendre entière.
+        assert_eq!(descendre(&r(30, 400), 30, 1000, true), None);
+        assert_eq!(descendre(&r(5, 400), 30, 1000, true), Some(r(30, 425)));
+        assert_eq!(descendre(&r(0, 1000), 30, 1000, true), Some(r(30, 1000)));
+        // Taille fixe, ou elle dépassait déjà : elle garde sa hauteur.
+        assert_eq!(descendre(&r(0, 1000), 30, 1000, false), Some(r(30, 1030)));
+        assert_eq!(descendre(&r(-8, 1100), 30, 1000, true), Some(r(30, 1138)));
+        // Seulement une barre qui reste en place.
+        let c = config::Config { ilot: true, ilot_style: IlotStyle::Barre, ilot_auto: false, ilot_ligne: false, ..Default::default() };
+        assert!(garde_sa_place(&c));
+        for d in [config::Config { ilot_auto: true, ..c.clone() }, config::Config { ilot_ligne: true, ..c.clone() }, config::Config { ilot_style: IlotStyle::Pilule, ..c.clone() }, config::Config { ilot: false, ..c }] {
+            assert!(!garde_sa_place(&d));
+        }
     }
 
     /// Fait vivre un îlot sans fenêtre pendant `ms`.

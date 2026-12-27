@@ -477,12 +477,12 @@ pub fn set_taskbar_hidden(hide: bool) {
         if hide {
             let cfg = config::get();
             if cfg.barre_etat_origine == 0 {
-                let st = SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32;
+                let st = trayhost::appbar(ABM_GETSTATE, &mut abd) as u32;
                 config::update(|c| c.barre_etat_origine = st | 0x100);
             }
             // Masquage automatique : Windows ne réserve plus sa place.
             abd.lParam = LPARAM(ABS_AUTOHIDE as isize);
-            SHAppBarMessage(ABM_SETSTATE, &mut abd);
+            trayhost::appbar(ABM_SETSTATE, &mut abd);
             for b in &bars {
                 let _ = ShowWindow(*b, SW_HIDE);
             }
@@ -490,7 +490,7 @@ pub fn set_taskbar_hidden(hide: bool) {
             let orig = config::get().barre_etat_origine;
             let st = if orig & 0x100 != 0 { orig & 0xFF } else { ABS_ALWAYSONTOP };
             abd.lParam = LPARAM(st as isize);
-            SHAppBarMessage(ABM_SETSTATE, &mut abd);
+            trayhost::appbar(ABM_SETSTATE, &mut abd);
             for b in &bars {
                 let _ = ShowWindow(*b, SW_SHOWNA);
             }
@@ -658,7 +658,7 @@ fn destroy(h: HWND) {
             let _ = DeregisterShellHookWindow(h);
             if d.appbar {
                 let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: h, ..Default::default() };
-                SHAppBarMessage(ABM_REMOVE, &mut abd);
+                trayhost::appbar(ABM_REMOVE, &mut abd);
             }
             crate::glisser::refuser(h);
             let _ = DestroyWindow(h);
@@ -702,7 +702,7 @@ fn create(ecran: &str) {
 // ---------------------------------------------------------------------------
 // Fenêtres ouvertes
 
-fn exe_of(h: HWND) -> Option<String> {
+pub(crate) fn exe_of(h: HWND) -> Option<String> {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
@@ -772,7 +772,7 @@ pub(crate) fn epingle_store(id: &str) -> String {
     format!("{STORE}{id}")
 }
 
-fn appli_store(p: &str) -> Option<&str> {
+pub(crate) fn appli_store(p: &str) -> Option<&str> {
     p.get(..STORE.len()).filter(|d| d.eq_ignore_ascii_case(STORE)).map(|_| &p[STORE.len()..])
 }
 
@@ -1149,30 +1149,35 @@ impl Dock {
             }
             r
         };
-        unsafe {
-            let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uCallbackMessage: WM_APPBAR, uEdge: edge, ..Default::default() };
-            if want {
-                if !self.appbar {
-                    SHAppBarMessage(ABM_NEW, &mut abd);
-                    self.appbar = true;
-                }
-                let Some(e) = ecrans::par_cle(&self.ecran) else { return };
-                self.s = e.echelle;
-                let h = self.bar_height() as i32;
-                let voulu = bande(e.rect, h);
-                if voulu == self.reserve {
-                    return;
-                }
-                self.reserve = voulu;
-                abd.rc = voulu;
-                SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-                abd.rc = bande(abd.rc, h);
-                SHAppBarMessage(ABM_SETPOS, &mut abd);
-            } else if self.appbar {
-                SHAppBarMessage(ABM_REMOVE, &mut abd);
-                self.appbar = false;
-                self.reserve = RECT::default();
+        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uCallbackMessage: WM_APPBAR, uEdge: edge, ..Default::default() };
+        if want {
+            if !self.appbar {
+                trayhost::appbar(ABM_NEW, &mut abd);
+                self.appbar = true;
             }
+            let Some(e) = ecrans::par_cle(&self.ecran) else { return };
+            self.s = e.echelle;
+            let h = self.bar_height() as i32;
+            let voulu = bande(e.rect, h);
+            if voulu == self.reserve {
+                return;
+            }
+            self.reserve = voulu;
+            abd.rc = voulu;
+            let mut poser = || {
+                trayhost::appbar(ABM_QUERYPOS, &mut abd);
+                abd.rc = bande(abd.rc, h);
+                trayhost::appbar(ABM_SETPOS, &mut abd);
+            };
+            if cfg.dock_cote == DockCote::Haut {
+                crate::ilot::ceder_la_place(&self.ecran, poser);
+            } else {
+                poser();
+            }
+        } else if self.appbar {
+            trayhost::appbar(ABM_REMOVE, &mut abd);
+            self.appbar = false;
+            self.reserve = RECT::default();
         }
     }
 
@@ -1182,6 +1187,9 @@ impl Dock {
         self.hmon = e.hmon;
         self.mon = e.rect;
         self.work = e.travail;
+        if config::get().dock_cote == DockCote::Haut {
+            self.work.top = crate::ilot::haut_sans_barre(&e);
+        }
         self.plusieurs = config::get().dock_tous_ecrans && ecrans::tous().len() > 1;
         self.cote = config::get().dock_cote;
         let b = config::get().dock_taille as f32 * self.s;

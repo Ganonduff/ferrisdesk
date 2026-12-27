@@ -49,6 +49,7 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 - Les nouveaux fichiers du bureau peuvent être rangés dans les enclos selon leur type.
 - Double-clic sur un titre pour replier l'enclos. Double-clic sur le bureau vide pour tous les cacher.
 - Chaque enclos peut avoir sa couleur et son style de titre.
+- Un enclos peut avoir des onglets, chacun avec ses fichiers ou son dossier : clique sur le + de sa barre de titre. Glisse un fichier sur un onglet pour l'ouvrir.
 
 ### Dock
 
@@ -82,6 +83,7 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 - Une petite barre en haut de l'écran avec l'heure, les notifications, le morceau en cours et, si tu veux, la météo.
 - Un clic ouvre le calendrier, la lecture et le volume de chaque appli, le minuteur et le Pomodoro, l'historique du presse-papiers, une étagère pour tes fichiers et des réglages rapides (Wi-Fi, Bluetooth, luminosité…).
 - Peut remplacer la barre de volume et les bulles de notification de Windows.
+- Garde tes applis préférées : dans la vue des applis, clic droit → *Épingler sur l'îlot*.
 - Liste les mises à jour de tes applis (par winget) et installe celles que tu choisis dans un terminal visible.
 
 ### Widgets
@@ -186,9 +188,9 @@ Ferrisdesk utilise directement l'API Win32, sans bibliothèque d'interface. Les 
 | Fichier | Rôle |
 |---|---|
 | `main.rs`, `capture.rs`, `stash.rs` | rabat, capture en direct, fichiers de la réserve |
-| `enclos.rs`, `titre.rs`, `devant.rs` | enclos |
+| `enclos.rs`, `enclos/onglets.rs`, `titre.rs`, `devant.rs` | enclos |
 | `dock.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs` | dock, zone de notification, ses panneaux et ses dossiers |
-| `lanceur.rs`, `applis.rs`, `recherche.rs`, `demarrer.rs` | vue des applis, menu Démarrer de Windows |
+| `lanceur.rs`, `applis.rs`, `recherche.rs`, `demarrer.rs`, `demarrer_epingler.rs` | vue des applis, menu Démarrer de Windows |
 | `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs` | îlot, notifications, volume |
 | `widgets.rs`, `agenda.rs` | widgets, agenda |
 | `sysinfo.rs`, `capteurs.rs`, `perf.rs` | mesures du PC et météo |

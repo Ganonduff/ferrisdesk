@@ -1337,6 +1337,11 @@ fn menu_appli(i: usize) {
         e.push(Entry::Item(8, tr("Sortir du groupe", "Take out of the group"), false));
     }
     e.push(Entry::Item(5, tr("Garder dans le dock", "Keep in the dock"), false));
+    // (L'îlot ne fait que la lancer : son identifiant suffit, avec son vrai nom et son icône.)
+    let sur_ilot = dock::epingle_store(&t.id);
+    if c.ilot {
+        e.push(Entry::Sub(tr("Épingler sur l'îlot", "Pin to the island"), ilot::menu_epingler(&sur_ilot, 20)));
+    }
     e.push(Entry::Sep);
     e.push(Entry::Item(6, tr("Masquer de la liste", "Hide from the list"), false));
     e.push(Entry::Item(7, tr("Désinstaller…", "Uninstall…"), false));
@@ -1349,6 +1354,7 @@ fn menu_appli(i: usize) {
         }
         4 => config::update(|c| if epinglee { c.lanceur_epingles.retain(|a| *a != t.id) } else { placer(&mut c.lanceur_epingles, &t.id, usize::MAX) }),
         5 => return dock::garder_appli(&ecran, &t.id, programme),
+        n @ 20..=22 => return ilot::epingler(&sur_ilot, n as usize - 20),
         6 => {
             config::update(|c| {
                 c.lanceur_groupes.iter_mut().for_each(|g| g.applis.retain(|a| *a != t.id));
@@ -1381,6 +1387,9 @@ fn menu_trouve(h: HWND, t: &Tuile, ecran: &str) {
     e.push(Entry::Item(4, tr("Copier le chemin", "Copy the path"), false));
     if est(&["exe", "lnk", "url"]) {
         e.push(Entry::Item(5, tr("Garder dans le dock", "Keep in the dock"), false));
+        if config::get().ilot {
+            e.push(Entry::Sub(tr("Épingler sur l'îlot", "Pin to the island"), ilot::menu_epingler(&t.id, 20)));
+        }
     }
     match enclos::show_menu(h, &e) {
         1 => {
@@ -1394,6 +1403,7 @@ fn menu_trouve(h: HWND, t: &Tuile, ecran: &str) {
         }
         4 => extras::copier(h, t.id.clone()),
         5 => dock::garder_appli(ecran, "", Some(t.id.clone())),
+        n @ 20..=22 => ilot::epingler(&t.id, n as usize - 20),
         _ => {}
     }
 }
