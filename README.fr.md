@@ -12,6 +12,7 @@
 <p align="center">
   <a href="https://github.com/Ganonduff/ferrisdesk/releases/latest"><b>Télécharger</b></a> ·
   <a href="https://ganonduff.github.io/ferrisdesk/">Site web</a> ·
+  <a href="https://buymeacoffee.com/ferrisdesk">☕ Offrir un café</a> ·
   <a href="README.md">English</a>
 </p>
 
@@ -200,6 +201,10 @@ Ferrisdesk utilise directement l'API Win32, sans bibliothèque d'interface. Les 
 | `render.rs` | dessin : formes, images, texte |
 
 </details>
+
+## Soutenir
+
+Ferrisdesk est fait par une seule personne. Si tu l'aimes, tu peux [m'offrir un café ☕](https://buymeacoffee.com/ferrisdesk). Merci !
 
 ## Licence
 
