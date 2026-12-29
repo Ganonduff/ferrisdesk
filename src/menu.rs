@@ -449,7 +449,7 @@ impl Volet {
         RegisterClassExW(&WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(proc_), hInstance: hinst, hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(), lpszClassName: CLASSE, ..Default::default() });
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLASSE, w!(""), WS_POPUP | WS_THICKFRAME, x, y, w, h, HWND::default(), HMENU::default(), hinst, None).ok()?;
         let sombre = reglages::is_dark();
-        enclos::apply_glass(hwnd, if sombre { Couleur::Noir } else { Couleur::Clair }, Effet::VerreDepoli);
+        enclos::apply_glass(hwnd, if sombre { Couleur::Noir } else { Couleur::Clair }, Effet::VerreDepoli, 0);
         // Le fin contour des menus de Windows.
         let bord: u32 = if sombre { 0x0046_4646 } else { 0x00D0_D0D0 };
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &bord as *const _ as *const c_void, 4);

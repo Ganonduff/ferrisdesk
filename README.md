@@ -60,6 +60,7 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 - On the first launch, it takes over the apps pinned to your taskbar, in the same order.
 - Can replace the Windows taskbar. It then shows the notification area and the clock, and the Start menu can open on the side of its icon.
 - Can hide all the time, or only when a window is maximized.
+- Pick its color, glass effect (frosted, clear, Mica), opacity and transparency, as for the island, the pens and the widgets.
 
 ### App view
 
@@ -85,6 +86,11 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 - Click it for the calendar, media controls and volume for each app, timer and Pomodoro, clipboard history, a shelf for files, and quick settings (Wi-Fi, Bluetooth, brightness…).
 - Can replace the Windows volume bar and notification pop-ups.
 - Lists the updates of your installed apps (through winget) and installs the ones you choose in a visible terminal.
+
+### Virtual desktops
+
+- The island shows the number of the desktop you are on. Click it to see them all: go to one, add one or close one.
+- If you want, up to four desktops show live on the wallpaper, on the left or right, slightly tilted. Click one to go there.
 
 ### Widgets
 
@@ -161,7 +167,7 @@ There is no account and no tracking.
 - The Start menu opens where Windows puts it, even with the dock at the top or on a side.
 - Drawing is done by the processor: expect a few percent of one core while the flap is open over an animated wallpaper.
 - If the flap disappears behind the desktop, turn on *Always on top of windows* in Settings → Flap.
-- `Win+D` can hide the flap on some versions of Windows. Click the tray icon to bring it back.
+- `Win+D` can hide the flap on some versions of Windows. Right-click the tray icon and choose *Open the flap* to bring it back.
 - `ferrisdesk.exe --accueil` opens the welcome window again.
 
 ## Build it yourself

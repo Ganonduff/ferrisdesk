@@ -60,6 +60,7 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 - Au premier lancement, il reprend les applis épinglées à ta barre des tâches, dans le même ordre.
 - Peut remplacer la barre des tâches de Windows. Il affiche alors la zone de notification et l'heure, et le menu Démarrer peut s'ouvrir du côté de son icône.
 - Peut se cacher tout le temps, ou seulement si une fenêtre est maximisée.
+- Couleur, effet de verre (dépoli, clair, Mica), opacité et transparence au choix, comme l'îlot, les enclos et les widgets.
 
 ### Vue des applis
 
@@ -86,6 +87,11 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 - Peut remplacer la barre de volume et les bulles de notification de Windows.
 - Garde tes applis préférées : dans la vue des applis, clic droit → *Épingler sur l'îlot*.
 - Liste les mises à jour de tes applis (par winget) et installe celles que tu choisis dans un terminal visible.
+
+### Bureaux virtuels
+
+- L'îlot montre le numéro du bureau où tu es. Un clic montre tous tes bureaux : va sur l'un d'eux, ajoute-en ou ferme-en un.
+- Si tu veux, jusqu'à quatre bureaux s'affichent en direct sur le fond d'écran, à gauche ou à droite, légèrement tournés. Un clic y va.
 
 ### Widgets
 
@@ -162,7 +168,7 @@ Il n'y a ni compte ni suivi.
 - Le menu Démarrer s'ouvre là où Windows le place, même si le dock est en haut ou sur un côté.
 - Le dessin est fait par le processeur : compte quelques pour cent d'un cœur quand le rabat est ouvert sur un fond animé.
 - Si le rabat disparaît derrière le bureau, active *Toujours au-dessus des fenêtres* dans Réglages → Rabat.
-- `Win+D` peut cacher le rabat sur certaines versions de Windows. Clique sur l'icône près de l'horloge pour le ramener.
+- `Win+D` peut cacher le rabat sur certaines versions de Windows. Clic droit sur l'icône près de l'horloge → *Ouvrir le rabat* pour le ramener.
 - `ferrisdesk.exe --accueil` rouvre la fenêtre d'accueil.
 
 ## Le compiler toi-même

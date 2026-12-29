@@ -255,7 +255,7 @@ pub fn basculer_ici() {
 
 unsafe fn habiller(hwnd: HWND) {
     let c = config::get();
-    enclos::apply_glass(hwnd, c.lanceur_couleur, c.lanceur_effet);
+    enclos::apply_glass(hwnd, c.lanceur_couleur, c.lanceur_effet, c.lanceur_transparence);
 }
 
 /// La place de la vue : l'écran, moins l'épaisseur du dock tout autour. En haut, l'îlot aussi
@@ -733,10 +733,10 @@ impl Vue {
         }
 
         // --- Fond, puis le contenu, en fondu sous la recherche ---
-        let a = c.lanceur_effet.voile(c.lanceur_opacite);
+        let a = c.lanceur_effet.voile(c.lanceur_opacite) * config::reste(c.lanceur_transparence);
         let v = c.lanceur_couleur.rgb().map(|v| (v as f32 * a) as u32);
         self.canvas.px.fill(((a * 255.0) as u32) << 24 | v[0] << 16 | v[1] << 8 | v[2]);
-        if c.lanceur_effet == Effet::VerreTransparent {
+        if c.lanceur_effet == Effet::VerreTransparent && c.lanceur_transparence < 100 {
             self.canvas.reflets(s);
         }
         let (y0, bord) = (haut as i32, 14.0 * s);
@@ -1638,6 +1638,14 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
     unsafe {
         match msg {
             WM_NCCALCSIZE if wp.0 != 0 => LRESULT(0),
+            WM_WINDOWPOSCHANGED => {
+                crate::verre::suivre(hwnd);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_DESTROY => {
+                crate::verre::retirer(hwnd);
+                LRESULT(0)
+            }
             WM_NCACTIVATE => DefWindowProcW(hwnd, msg, WPARAM(1), LPARAM(-1)), // garde le verre
             WM_NCPAINT => LRESULT(0),
             WM_ERASEBKGND => LRESULT(1),

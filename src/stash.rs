@@ -467,8 +467,19 @@ pub(crate) fn icone_appli(id: &str) -> Option<Image> {
 pub(crate) fn icone_appli_px(id: &str, px: i32) -> Option<Image> {
     let p = wide(std::ffi::OsStr::new(&format!("shell:AppsFolder\\{id}")));
     unsafe {
+        image_shell(&p, px, SIIGBF_ICONONLY).filter(|i| i.px.iter().any(|p| p >> 24 != 0))
+    }
+}
+
+/// Une image (photo, fond d'écran) en petit, sans la déformer.
+pub(crate) fn vignette(p: &Path, px: i32) -> Option<Image> {
+    unsafe { image_shell(&wide(p.as_os_str()), px, SIIGBF_THUMBNAILONLY) }
+}
+
+unsafe fn image_shell(p: &[u16], px: i32, sorte: SIIGBF) -> Option<Image> {
+    {
         let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None).ok()?;
-        let bmp = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok()?;
+        let bmp = f.GetImage(SIZE { cx: px, cy: px }, sorte).ok()?;
         let mut bm = BITMAP::default();
         GetObjectW(bmp, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void));
         let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
@@ -476,7 +487,7 @@ pub(crate) fn icone_appli_px(id: &str, px: i32) -> Option<Image> {
         let px = bitmap_bits(dc, bmp, w, h); // déjà prémultipliée
         ReleaseDC(HWND::default(), dc);
         let _ = DeleteObject(bmp);
-        (w > 0 && h > 0 && px.iter().any(|p| p >> 24 != 0)).then_some(Image { w, h, px })
+        (w > 0 && h > 0).then_some(Image { w, h, px })
     }
 }
 

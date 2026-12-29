@@ -92,7 +92,7 @@ fn creer() {
         let Ok(hwnd) = CreateWindowExW(ex, w!("FerrisdeskApercu"), w!(""), WS_POPUP | WS_THICKFRAME, 0, 0, 10, 10, HWND::default(), HMENU::default(), hinst, None) else {
             return;
         };
-        apply_glass(hwnd, Couleur::Noir, Effet::VerreDepoli);
+        apply_glass(hwnd, Couleur::Noir, Effet::VerreDepoli, 0);
         A.with(|a| {
             *a.borrow_mut() = Some(Apercu {
                 hwnd,

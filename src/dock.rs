@@ -44,7 +44,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{self, DockCote};
+use crate::config::{self, Effet, DockCote};
 use crate::i18n::tr;
 use crate::render::{Canvas, Image, Text};
 use crate::panneau::{self, Genre};
@@ -232,6 +232,8 @@ struct Dock {
     /// Ce qu'il y a derrière chaque tuile (x, y, largeur, rang, pixels), pour les animer sans
     /// redessiner tout le dock.
     fonds: Vec<(i32, i32, i32, usize, Vec<u32>)>,
+    /// Son fond, là où va le verre flou (voir verre.rs).
+    forme: Option<crate::verre::Forme>,
     perf_timer: bool,
     hwnd: HWND,
     /// Y a-t-il un dock sur plusieurs écrans ?
@@ -661,6 +663,7 @@ fn destroy(h: HWND) {
                 trayhost::appbar(ABM_REMOVE, &mut abd);
             }
             crate::glisser::refuser(h);
+            crate::verre::retirer(h);
             let _ = DestroyWindow(h);
         }
     }
@@ -724,18 +727,22 @@ pub(crate) fn fenetre_maximisee(hmon: HMONITOR) -> bool {
     app_windows().into_iter().any(|h| unsafe { IsZoomed(h).as_bool() && !IsIconic(h).as_bool() } && ecrans::de_fenetre(h) == hmon)
 }
 
+/// Une fenêtre d'appli, sur n'importe quel bureau virtuel (elle peut y être cachée par Windows).
+pub(crate) fn fenetre_appli(h: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(h).as_bool() || GetWindowTextLengthW(h) == 0 || GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
+            return false;
+        }
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        ex & WS_EX_TOOLWINDOW.0 == 0 || ex & WS_EX_APPWINDOW.0 != 0
+    }
+}
+
 pub(crate) fn app_windows() -> Vec<HWND> {
     let mut out: Vec<HWND> = Vec::new();
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
         let out = &mut *(lp.0 as *mut Vec<HWND>);
-        if !IsWindowVisible(h).as_bool() || GetWindowTextLengthW(h) == 0 {
-            return TRUE;
-        }
-        if GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
-            return TRUE;
-        }
-        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-        if ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0 {
+        if !fenetre_appli(h) {
             return TRUE;
         }
         let mut cloaked = 0u32;
@@ -858,7 +865,7 @@ fn raccourci_appli_web(id: &str) -> Option<PathBuf> {
     racines.iter().find_map(|r| chercher(r, id, 0))
 }
 
-fn window_icon(h: HWND) -> Option<Image> {
+pub(crate) fn window_icon(h: HWND) -> Option<Image> {
     unsafe {
         let mut r = 0usize;
         let _ = SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 100, Some(&mut r));
@@ -917,6 +924,7 @@ impl Dock {
             maximisee: false,
             tuiles: Vec::new(),
             fonds: Vec::new(),
+            forme: None,
             perf_timer: false,
         }
     }
@@ -1282,7 +1290,7 @@ impl Dock {
     /// Les couleurs choisies pour le fond du dock (les mêmes choix que l'îlot).
     fn look(&self) -> crate::ilot::Look {
         let c = config::get();
-        crate::ilot::look_de(c.dock_couleur, c.dock_opacite)
+        crate::ilot::look_de(c.dock_couleur, c.dock_opacite, c.dock_effet, c.dock_transparence)
     }
 
     fn start_anim(&mut self) {
@@ -1382,6 +1390,7 @@ impl Dock {
         self.canvas.px.fill(0);
         self.rects.clear();
         self.fonds.clear();
+        self.forme = None;
         let (sizes, total, gap) = self.layout();
         let pad = b * 0.16;
         let slide = self.hide_t * (b + pad * 2.0 + 14.0 * s);
@@ -1402,8 +1411,13 @@ impl Dock {
             self.present();
             return;
         }
-        plein(&mut self.canvas, r4(debut - 1.0, total + 2.0, bg_d - 1.0, bg_h + 2.0), bg_h * 0.32 + 1.0, [255, 255, 255], 0.16);
-        plein(&mut self.canvas, r4(debut, total, bg_d, bg_h), bg_h * 0.32, lk.bg, lk.alpha);
+        plein(&mut self.canvas, r4(debut - 1.0, total + 2.0, bg_d - 1.0, bg_h + 2.0), bg_h * 0.32 + 1.0, [255, 255, 255], 0.16 * lk.reste);
+        let fond = r4(debut, total, bg_d, bg_h);
+        plein(&mut self.canvas, fond, bg_h * 0.32, lk.bg, lk.alpha);
+        if lk.effet == Effet::VerreTransparent {
+            self.canvas.reflet_forme(fond.0, fond.1, fond.2, fond.3, bg_h * 0.32, lk.reste);
+        }
+        self.forme = Some((fond.0, fond.1, fond.2, fond.3, bg_h * 0.32));
         let mut a = debut + gap;
         let accent = reglages::accent();
         // Sur un fond clair, les signes et le texte deviennent sombres.
@@ -1748,6 +1762,8 @@ impl Dock {
             let _ = UpdateLayeredWindow(self.hwnd, screen, Some(&dst), Some(&sz), self.surface.dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
             ReleaseDC(HWND::default(), screen);
         }
+        let c = config::get();
+        crate::verre::poser(self.hwnd, c.dock_effet, config::reste(c.dock_transparence), self.forme.as_slice());
     }
 
     /// Le dossier d'une icône du dock.
@@ -2256,6 +2272,9 @@ fn montrer_apercu() {
 }
 
 extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGED {
+        crate::verre::suivre(hwnd);
+    }
     let _p = pour(hwnd);
     unsafe {
         static SHELLHOOK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -2676,6 +2695,63 @@ pub(crate) mod tests {
             println!("tuiles, zone seule : {:.2} ms", chrono(&mut || d.animer_perf()));
             println!("envoi seul, entier : {:.2} ms ; zone : {:.2} ms", chrono(&mut || d.present()), chrono(&mut || d.presenter_zone(zone)));
             let _ = DestroyWindow(d.hwnd);
+        }
+    }
+
+    /// Le vrai dock (sans appli à toi) avec chaque effet, devant des rayures ; visible 2 s :
+    /// `FERRISDESK_RENDU=dossier cargo test dock_verre_reel -- --ignored`
+    #[test]
+    #[ignore]
+    fn dock_verre_reel() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+            let (x0, y0, w, h) = (700, 350, 520, 160);
+            let fond = CreateWindowExW(ex, w!("STATIC"), w!(""), WS_POPUP | WS_VISIBLE, x0, y0, w, h, HWND::default(), HMENU::default(), None, None).unwrap();
+            let pomper = |ms: u128| {
+                let t = Instant::now();
+                while t.elapsed().as_millis() < ms {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            pomper(50);
+            let dc = GetDC(fond);
+            for i in 0..w / 20 {
+                let b = CreateSolidBrush(COLORREF([0x0030_90F0, 0x00C0_5020, 0x0040_B060, 0x00F0_F0F0][i as usize % 4]));
+                FillRect(dc, &RECT { left: i * 20, top: 0, right: i * 20 + 20, bottom: h }, b);
+                let _ = DeleteObject(b);
+            }
+            ReleaseDC(fond, dc);
+            for (nom, effet, o, t) in [("dock_depoli", Effet::VerreDepoli, 30, 0), ("dock_clair", Effet::VerreTransparent, 30, 0), ("dock_mica", Effet::Flou, 30, 0), ("dock_plein", Effet::Teinte, 62, 0), ("dock_depoli_60", Effet::VerreDepoli, 30, 60)] {
+                config::update(|k| (k.dock_effet, k.dock_opacite, k.dock_transparence) = (effet, o, t));
+                let mut d = Dock::nouveau(HWND::default(), &ecrans::tous()[0].cle);
+                d.canvas = Canvas::new(w, 110);
+                d.surface = Surface::new(w, 110);
+                d.items = [Kind::Start, Kind::Downloads, Kind::Trash].map(|k| Item::new(k, "", None)).into();
+                d.win = (x0, y0 + h - d.canvas.h, w, d.canvas.h);
+                d.hwnd = CreateWindowExW(ex | WS_EX_LAYERED, w!("STATIC"), w!(""), WS_POPUP, x0, y0, 10, 10, HWND::default(), HMENU::default(), None, None).unwrap();
+                d.draw();
+                let _ = ShowWindow(d.hwnd, SW_SHOWNOACTIVATE);
+                crate::verre::suivre(d.hwnd);
+                pomper(300);
+                let ecran = GetDC(HWND::default());
+                let s = Surface::new(w, h);
+                BitBlt(s.dc, 0, 0, w, h, ecran, x0, y0, SRCCOPY).unwrap();
+                ReleaseDC(HWND::default(), ecran);
+                let mut c = Canvas::new(w, h);
+                std::ptr::copy_nonoverlapping(s.bits, c.px.as_mut_ptr(), (w * h) as usize);
+                c.px.iter_mut().for_each(|p| *p |= 0xFF00_0000);
+                crate::render::enregistrer_calque(&c, nom);
+                crate::verre::retirer(d.hwnd);
+                let _ = DestroyWindow(d.hwnd);
+            }
+            let _ = DestroyWindow(fond);
         }
     }
 

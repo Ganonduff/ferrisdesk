@@ -78,6 +78,20 @@ impl Canvas {
         }
     }
 
+    /// Reflet d'une vitre claire sur un rectangle arrondi (dock, îlot).
+    pub fn reflet_forme(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, op: f32) {
+        let r = r.min(h / 2.0).min(w / 2.0);
+        for yy in y.max(0.0).round() as i32..((y + h).round() as i32).min(self.h) {
+            let d = yy as f32 + 0.5 - y;
+            let coin = (r - d).max(r - (h - d)).max(0.0);
+            let bord = r - (r * r - coin * coin).max(0.0).sqrt();
+            let a = 0.04 + 0.20 * (1.0 - d / (h * 0.5).min(60.0)).max(0.0).powi(2);
+            for xx in (x + bord).ceil().max(0.0) as i32..((x + w - bord).floor() as i32).min(self.w) {
+                self.blend(xx, yy, [255, 255, 255], a * op);
+            }
+        }
+    }
+
     /// Mélange d'un pixel déjà prémultiplié, avec une opacité globale.
     #[inline]
     pub fn blend_premul(&mut self, x: i32, y: i32, s: u32, op: f32) {

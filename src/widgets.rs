@@ -218,7 +218,8 @@ pub fn config_changed() {
     for h in hwnds() {
         let t = with_w(h, |w| w.data.teinte).unwrap_or(Couleur::Noir);
         unsafe {
-            enclos::apply_glass(h, t, config::get().widget_effet);
+            let c = config::get();
+            enclos::apply_glass(h, t, c.widget_effet, c.widget_transparence);
             let _ = InvalidateRect(h, None, false);
         }
     }
@@ -359,7 +360,8 @@ fn open_window(d: WidgetData) {
             couvert: false,
         };
         with(|st| st.list.push(w));
-        enclos::apply_glass(hwnd, teinte, config::get().widget_effet);
+        let c = config::get();
+        enclos::apply_glass(hwnd, teinte, c.widget_effet, c.widget_transparence);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         devant::ranger(hwnd);
         match kind {
@@ -466,7 +468,7 @@ impl Widget {
         let cfg = config::get();
         let tint = self.data.teinte.rgb();
         let fg = self.data.teinte.texte();
-        let alpha = cfg.widget_effet.voile(cfg.widget_opacite);
+        let alpha = cfg.widget_effet.voile(cfg.widget_opacite) * config::reste(cfg.widget_transparence);
         let (wf, hf) = (w as f32, h as f32);
         self.canvas.px.fill(0);
         self.canvas.fill_round_rect(0.0, 0.0, wf, hf, 0.0, tint, alpha);
@@ -475,7 +477,7 @@ impl Widget {
         self.canvas.fill_round_rect(0.0, hf - 1.0, wf, 1.0, 0.0, edge, 0.04);
         self.canvas.fill_round_rect(0.0, 0.0, 1.0, hf, 0.0, edge, 0.05);
         self.canvas.fill_round_rect(wf - 1.0, 0.0, 1.0, hf, 0.0, edge, 0.05);
-        if cfg.widget_effet == config::Effet::VerreTransparent {
+        if cfg.widget_effet == config::Effet::VerreTransparent && cfg.widget_transparence < 100 {
             self.canvas.reflets(self.scale);
         }
         self.buttons.clear();
@@ -981,7 +983,7 @@ fn menu(hwnd: HWND, item: Option<usize>) {
             if let Some(t) = COULEURS.get((cmd - 100) as usize) {
                 with_w(hwnd, |w| w.data.teinte = *t);
                 save();
-                unsafe { enclos::apply_glass(hwnd, *t, config::get().widget_effet) };
+                unsafe { enclos::apply_glass(hwnd, *t, config::get().widget_effet, config::get().widget_transparence) };
             }
         }
         _ => {}
@@ -1093,6 +1095,14 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
             WM_WINDOWPOSCHANGING => {
                 devant::garder_au_fond(lp);
+                LRESULT(0)
+            }
+            WM_WINDOWPOSCHANGED => {
+                crate::verre::suivre(hwnd);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_DESTROY => {
+                crate::verre::retirer(hwnd);
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => {

@@ -1,6 +1,6 @@
 [package]
 name = "ferrisdesk"
-version = "0.2.13"
+version = "0.2.14"
 edition = "2021"
 description = "Range et personnalise le bureau de Windows : groupes d'icônes, dock, îlot, widgets et coin qui se replie"
 repository = "https://github.com/Ganonduff/ferrisdesk"
@@ -21,6 +21,7 @@ features = [
     "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
+    "Foundation_Numerics",
     "Graphics",
     "Graphics_Capture",
     "Graphics_Imaging",
@@ -34,13 +35,18 @@ features = [
     "Graphics_DirectX_Direct3D11",
     "ApplicationModel",
     "Data_Xml_Dom",
+    "System",
+    "UI_Composition",
+    "UI_Composition_Desktop",
     "UI_Notifications",
     "UI_Notifications_Management",
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Dwm",
@@ -68,6 +74,7 @@ features = [
     "Win32_System_ProcessStatus",
     "Win32_Security",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
@@ -76,6 +83,7 @@ features = [
     "Win32_System_Time",
     "Win32_System_Variant",
     "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",

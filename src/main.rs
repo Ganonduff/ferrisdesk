@@ -56,6 +56,9 @@ mod sysinfo;
 mod titre;
 mod trayhost;
 mod uac;
+mod verre;
+mod bureaux;
+mod bureaux_vue;
 mod update;
 #[cfg(test)]
 mod vitrine;
@@ -1204,10 +1207,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
             WM_TRAY => {
                 match (lp.0 & 0xFFFF) as u32 {
-                    WM_LBUTTONUP if !config::get().rabat => reglages::open(),
-                    WM_LBUTTONUP => {
-                        with_app(|a| a.set_open(!a.open));
-                    }
+                    // (Le rabat s'ouvre par son coin, le raccourci ou le menu du clic droit.)
+                    WM_LBUTTONUP => reglages::open(),
                     WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
                     // Clic sur la bulle « nouvelle version » : l'onglet À propos.
                     0x405 => reglages::open_tab(reglages::onglet::A_PROPOS),
@@ -1256,6 +1257,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 dock::config_changed();
                 lanceur::config_changed();
                 mosaique::config_changed();
+                bureaux_vue::config_changed();
                 bulles::config_changed();
                 touche_capture(hwnd);
                 if raccourcis::appliquer() {
@@ -1275,7 +1277,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     // Écran branché, débranché ou déplacé : un dock et un îlot par écran.
                     ilot::config_changed();
                     dock::config_changed();
+                    bureaux_vue::config_changed();
                 }
+                LRESULT(0)
+            }
+
+            bureaux::WM_BUREAUX => {
+                ilot::bureaux_changes();
+                bureaux_vue::bureaux_changes();
                 LRESULT(0)
             }
 
@@ -1476,6 +1485,8 @@ fn main() {
         lanceur::touche_windows::init(hwnd);
         lanceur::init();
         mosaique::config_changed();
+        bureaux::surveiller(hwnd);
+        bureaux_vue::config_changed();
         SetTimer(hwnd, POLL_TIMER, 2000, None);
         stash::menu_bureau(config::get().menu_bureau);
         if !config::get().accueil_fait || args.iter().any(|a| a == "--accueil") {

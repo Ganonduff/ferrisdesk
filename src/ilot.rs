@@ -28,13 +28,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{self, Couleur, DockCote, IlotPosition, IlotStyle};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::bureaux;
+use crate::config::{self, Effet, Couleur, DockCote, IlotPosition, IlotStyle};
 use crate::extras::{self, Controls, Mode, Timer, TimerEvent};
 use crate::i18n::{langue, tr};
 use crate::media::{self, Cmd, Media};
 use crate::logiciels::{self, Statut};
 use crate::notifs::{self, Notif};
-use crate::render::{Canvas, Text};
+use crate::render::{Canvas, Image, Text};
 use crate::{ecrans, reglages, stash, trayhost, Surface};
 
 /// Le morceau en cours a changé (envoyé par le fil de media.rs).
@@ -73,6 +77,7 @@ const P_MAJ: u8 = 7;
 pub const P_NOTIFS: u8 = 8;
 const P_CACHEES: u8 = 9;
 const P_HEURE: u8 = 10;
+const P_BUREAUX: u8 = 11;
 
 type R4 = (f32, f32, f32, f32);
 
@@ -104,6 +109,7 @@ const IC_MAJ: char = '\u{E895}';
 const IC_NOTIF: char = '\u{EA8F}';
 const IC_HEURE: char = '\u{E787}';
 const IC_CACHEES: char = '\u{E70E}';
+const IC_BUREAUX: char = '\u{E7C4}';
 const IC_EPINGLE: char = '\u{E718}';
 const IC_MASQUER: char = '\u{ED1A}';
 const IC_FERMER: char = '\u{E711}';
@@ -141,6 +147,10 @@ enum Act {
     /// Clic sur un élément de la pilule : ouvre son onglet (ou replie s'il est déjà ouvert).
     Ouvrir(u8),
     Mois(i32),
+    /// Bureaux virtuels : y aller, en fermer un, en ajouter un.
+    Bureau(usize),
+    BureauFermer(usize),
+    BureauNouveau,
     /// Montrer ou non le morceau en cours dans l'îlot replié.
     EpinglerMedia,
     /// Notification de Windows (son identifiant) : ouvrir l'appli, l'effacer.
@@ -217,6 +227,8 @@ struct Island {
     win: (i32, i32, i32, i32),
     canvas: Canvas,
     surface: Surface,
+    /// Ses fonds, là où va le verre flou (voir verre.rs).
+    formes: Vec<crate::verre::Forme>,
     text: Text,
     bold: Text,
     icons: Text,
@@ -242,6 +254,11 @@ struct Island {
     maj_defil: usize,
     /// Idem pour l'onglet Applis, en rangées.
     applis_defil: usize,
+    /// Onglet Bureaux : ce qui a défilé (et où ça va), leurs fenêtres, les icônes de celles-ci.
+    bureaux_x: f32,
+    bureaux_but: f32,
+    bureaux_fen: Vec<Vec<bureaux::Fenetre>>,
+    fen_icones: HashMap<isize, Option<Arc<Image>>>,
     /// L'onglet montre les applis masquées.
     maj_masquees: bool,
     /// Mois affiché par le calendrier (0 = actuel).
@@ -437,6 +454,18 @@ fn with<R>(f: impl FnOnce(&mut Island) -> R) -> Option<R> {
 // ---------------------------------------------------------------------------
 // Démarrage
 
+/// Le bureau virtuel actuel ou leur liste a changé.
+pub fn bureaux_changes() {
+    if config::get().ilot_bureaux {
+        chacun(|i| {
+            if i.expanded && i.page == P_BUREAUX {
+                i.lire_bureaux();
+            }
+            i.start_anim();
+        });
+    }
+}
+
 /// Crée ou retire les îlots selon les réglages et les écrans branchés.
 pub fn config_changed() {
     let cfg = config::get();
@@ -566,6 +595,7 @@ fn destroy(h: HWND) {
             }
             i.rendre_place();
             crate::glisser::refuser(h);
+            crate::verre::retirer(h);
             let _ = DestroyWindow(h);
         }
     }
@@ -604,6 +634,10 @@ impl Island {
             notif_defil: 0,
             maj_defil: 0,
             applis_defil: 0,
+            bureaux_x: 0.0,
+            bureaux_but: 0.0,
+            bureaux_fen: Vec::new(),
+            fen_icones: HashMap::new(),
             maj_masquees: false,
             mois: 0,
             vol: media::volume().unwrap_or((0.5, false)),
@@ -613,6 +647,7 @@ impl Island {
             perf_max: usize::MAX,
             maximisee: false,
             rentre: 0.0,
+            formes: Vec::new(),
             clock: String::new(),
             page: P_HEURE,
             timer,
@@ -804,22 +839,36 @@ pub(crate) struct Look {
     pub alpha: f32,
     pub fg: [u8; 3],
     accent: [u8; 3],
+    pub effet: Effet,
+    /// Ce qui reste du fond, de 0 à 1 (voir `config::reste`).
+    pub reste: f32,
+}
+
+impl Look {
+    /// Opacité d'un fond qui doit rester lisible : au moins `min`, sauf si on veut voir à travers.
+    fn au_moins(&self, min: f32) -> f32 {
+        if self.effet == Effet::Teinte { self.alpha.max(min * self.reste) } else { self.alpha }
+    }
 }
 
 fn look() -> Look {
     let c = config::get();
-    look_de(c.ilot_couleur, c.ilot_opacite)
+    look_de(c.ilot_couleur, c.ilot_opacite, c.ilot_effet, c.ilot_transparence)
 }
 
 /// Les couleurs d'un fond (îlot ou dock) et de ce qui s'écrit dessus.
-pub(crate) fn look_de(couleur: Couleur, opacite: u32) -> Look {
-    let (alpha, blanc) = (opacite as f32 / 100.0, [255, 255, 255]);
+pub(crate) fn look_de(couleur: Couleur, opacite: u32, effet: Effet, transparence: u32) -> Look {
+    let (reste, blanc) = (config::reste(transparence), [255, 255, 255]);
+    // « Plein » suit l'opacité telle quelle, comme avant les effets. Jamais tout à fait rien :
+    // Windows laisserait passer les clics.
+    let a = if effet == Effet::Teinte { opacite as f32 / 100.0 } else { effet.voile(opacite) };
+    let alpha = (a * reste).max(1.5 / 255.0);
     match couleur {
         // Noir pur : l'encoche se confond avec le bord de l'écran.
-        Couleur::Noir => Look { bg: [0, 0, 0], alpha, fg: blanc, accent: reglages::accent() },
-        Couleur::Graphite | Couleur::Clair => Look { bg: couleur.rgb(), alpha, fg: couleur.texte(), accent: reglages::accent() },
+        Couleur::Noir => Look { bg: [0, 0, 0], alpha, fg: blanc, accent: reglages::accent(), effet, reste },
+        Couleur::Graphite | Couleur::Clair => Look { bg: couleur.rgb(), alpha, fg: couleur.texte(), accent: reglages::accent(), effet, reste },
         // Sur un fond coloré, la couleur d'accent se verrait mal.
-        _ => Look { bg: couleur.rgb(), alpha, fg: blanc, accent: blanc },
+        _ => Look { bg: couleur.rgb(), alpha, fg: blanc, accent: blanc, effet, reste },
     }
 }
 
@@ -874,6 +923,9 @@ impl Island {
         }
         if cfg.ilot_presse {
             v.push((P_PRESSE, IC_CLIP));
+        }
+        if cfg.ilot_bureaux {
+            v.push((P_BUREAUX, IC_BUREAUX));
         }
         // Les applis cachées de la zone de notification, quand le dock ne les montre pas.
         if trayhost::running() && !(cfg.dock && cfg.dock_zone) {
@@ -1056,7 +1108,7 @@ impl Island {
 
     fn expanded_size(&self) -> (f32, f32) {
         // Le calendrier et la liste des notifications demandent plus de hauteur.
-        let h = if matches!(self.page, P_HEURE | P_NOTIFS | P_MAJ) { 300.0 } else { 236.0 };
+        let h = if matches!(self.page, P_HEURE | P_NOTIFS | P_MAJ) { 300.0 } else if self.page == P_BUREAUX { 192.0 } else { 236.0 };
         (440.0 * self.k, h * self.k)
     }
 
@@ -1097,6 +1149,9 @@ impl Island {
         for i in nl..self.pill_apps.len().min(40) {
             out.push((100 + i as u8, 20.0 * k));
         }
+        if cfg.ilot_bureaux {
+            out.push((13, 20.0 * k));
+        }
         if let Some(t) = &self.timer {
             let txt = if self.timer_done.is_some() { tr("Terminé", "Done").to_string() } else { t.text(false) };
             out.push((5, 22.0 * k + self.bold.measure(&txt, 12.5 * k)));
@@ -1129,7 +1184,7 @@ impl Island {
             let tient = if barre {
                 // À droite de l'heure, elle-même au milieu.
                 let h = out.iter().position(|i| i.0 == 2).unwrap_or(0);
-                let droite = largeur(&out, &|c| matches!(c, 3 | 5 | 6 | 9 | 12)) + largeur(&out[h..], &|c| c >= 100);
+                let droite = largeur(&out, &|c| matches!(c, 3 | 5 | 6 | 9 | 12 | 13)) + largeur(&out[h..], &|c| c >= 100);
                 droite + out[h].1 / 2.0 + 24.0 * k < ecran / 2.0
             } else {
                 largeur(&out, &|_| true) + 100.0 * k < ecran
@@ -1186,7 +1241,11 @@ impl Island {
         }
         let x = cx - w / 2.0;
         self.canvas.fill_bas_arrondi(x, bas, w, h, 15.0 * k, lk.bg, lk.alpha);
-        self.ears(x, bas, w, (7.0 * k).min(h), lk.bg, lk.alpha);
+        if crate::verre::floute(lk.effet) {
+            self.formes.push((x, bas - 16.0 * k, w, h + 16.0 * k, 15.0 * k));
+        } else {
+            self.ears(x, bas, w, (7.0 * k).min(h), lk.bg, lk.alpha);
+        }
         let pleine = if self.langue == Languette::Volume { 34.0 } else { 36.0 } * k;
         let op = ((h / pleine - 0.55) / 0.45).clamp(0.0, 1.0);
         if op <= 0.0 {
@@ -1384,6 +1443,10 @@ impl Island {
         } else {
             moving = true;
         }
+        if (self.bureaux_but - self.bureaux_x).abs() > 0.004 {
+            self.bureaux_x += (self.bureaux_but - self.bureaux_x) * 0.25;
+            moving |= self.expanded && self.page == P_BUREAUX;
+        }
         // Le chronomètre affiche les dixièmes quand son onglet est ouvert.
         let live_chrono = self.expanded && self.page == P_MINUTEUR && self.timer.as_ref().is_some_and(|t| t.mode == Mode::Chrono && t.running);
         self.draw();
@@ -1479,6 +1542,9 @@ impl Island {
         if self.chef && cfg.ilot_maj {
             logiciels::veiller();
         }
+        if self.expanded && self.page == P_BUREAUX && self.lire_bureaux() {
+            self.start_anim();
+        }
         let c = clock_text(cfg.ilot_secondes);
         if c != self.clock {
             self.clock = c;
@@ -1495,6 +1561,13 @@ impl Island {
         self.notif_defil = 0;
         self.maj_defil = 0;
         self.applis_defil = 0;
+        if self.page == P_BUREAUX {
+            // Le bureau où l'on est, bien en vue.
+            self.bureaux_but = bureaux::etat().actuel as f32 - 1.0;
+            self.bureaux_x = self.bureaux_but.max(0.0);
+            self.fen_icones.clear();
+            self.lire_bureaux();
+        }
         self.maj_masquees = false;
         match self.page {
             P_CONTROLES => extras::controls_refresh(self.hwnd, WM_ISLAND_CTRL),
@@ -1541,6 +1614,15 @@ impl Island {
             Act::MajWindows => {
                 self.expanded = false;
                 extras::open_uri(w!("ms-settings:windowsupdate"));
+            }
+            Act::Bureau(n) => {
+                self.expanded = false;
+                bureaux::aller(n);
+            }
+            Act::BureauFermer(n) => bureaux::fermer(n),
+            Act::BureauNouveau => {
+                self.expanded = false;
+                bureaux::creer();
             }
             Act::Mois(m) => self.mois = if m == 0 { 0 } else { self.mois + m },
             Act::EpinglerMedia => {
@@ -1688,6 +1770,7 @@ impl Island {
         self.elargir();
         let (cw, ch) = (self.canvas.w as f32, self.canvas.h as f32);
         self.canvas.px.fill(0);
+        self.formes.clear();
         self.buttons.clear();
         self.vol_track = None;
         self.bright_track = None;
@@ -1701,7 +1784,7 @@ impl Island {
                 self.hit_band((cw - lw) / 2.0 - 30.0 * k, 0.0, lw + 60.0 * k, 16.0 * k);
                 self.canvas.fill_round_rect((cw - lw) / 2.0, 0.0, lw, self.h.x.max(3.0 * k), 2.5 * k, lk.bg, lk.alpha.max(0.6));
             } else {
-                self.canvas.fill_round_rect(0.0, 0.0, cw, bar_h.round(), 0.0, lk.bg, lk.alpha);
+                self.fond(&lk, (0.0, 0.0, cw, bar_h.round()), 0.0, lk.alpha);
                 self.draw_bar_items(&lk, bar_h);
                 self.draw_langue(&lk, cw / 2.0, bar_h.round());
                 self.draw_deplace(&lk);
@@ -1709,7 +1792,7 @@ impl Island {
                     let (pw, ph) = (self.w.x, self.h.x);
                     let px = (cw - pw) / 2.0;
                     let py = bar_h + 6.0 * k;
-                    self.canvas.fill_round_rect(px, py, pw, ph.min(ch - py), 22.0 * k, lk.bg, lk.alpha.max(0.85));
+                    self.fond(&lk, (px, py, pw, ph.min(ch - py)), 22.0 * k, lk.au_moins(0.85));
                     if e > 0.05 {
                         self.draw_panel(&lk, (px, py, pw, ph), e);
                     }
@@ -1740,12 +1823,13 @@ impl Island {
         if notch {
             // Encoche : collée en haut, coins du bas arrondis, et deux petits
             // congés qui la raccordent au bord de l'écran.
-            self.canvas.fill_round_rect(x, -r, w, h + r, r, lk.bg, lk.alpha);
-            if !self.line {
+            self.fond(&lk, (x, -r, w, h + r), r, lk.alpha);
+            // (Le verre n'a pas de congés : la teinte seule y ferait deux taches.)
+            if !self.line && !crate::verre::floute(lk.effet) {
                 self.ears(x, 0.0, w, 8.0 * k, lk.bg, lk.alpha);
             }
         } else {
-            self.canvas.fill_round_rect(x, y, w, h, r, lk.bg, lk.alpha);
+            self.fond(&lk, (x, y, w, h), r, lk.alpha);
         }
         if self.line {
             self.present();
@@ -1769,6 +1853,16 @@ impl Island {
     /// reçoit la souris.
     fn hit_band(&mut self, x: f32, y: f32, w: f32, h: f32) {
         self.canvas.fill_round_rect(x, y, w, h, 0.0, [0, 0, 0], 1.5 / 255.0);
+    }
+
+    /// Un fond de l'îlot : sa couleur, et l'effet choisi.
+    fn fond(&mut self, lk: &Look, (x, y, w, h): R4, r: f32, alpha: f32) {
+        self.canvas.fill_round_rect(x, y, w, h, r, lk.bg, alpha);
+        match lk.effet {
+            Effet::VerreTransparent => self.canvas.reflet_forme(x, y, w, h, r, lk.reste),
+            Effet::Teinte => {}
+            _ => self.formes.push((x, y, w, h, r)),
+        }
     }
 
     /// Petits congés qui raccordent les côtés d'une forme au bord `y`, au-dessus d'elle.
@@ -1875,7 +1969,7 @@ impl Island {
         let items = self.items();
         let cy = bar_h / 2.0;
         let cw = self.canvas.w as f32;
-        let right: Vec<(u8, f32)> = items.iter().copied().filter(|i| matches!(i.0, 3 | 5 | 6 | 9 | 12)).collect();
+        let right: Vec<(u8, f32)> = items.iter().copied().filter(|i| matches!(i.0, 3 | 5 | 6 | 9 | 12 | 13)).collect();
         let mut rx = cw - 16.0 * k - right.iter().map(|i| i.1 + 14.0 * k).sum::<f32>() + 14.0 * k;
         self.draw_row(lk, &right, &mut rx, cy, 14.0 * k, 1.0);
         for it in items.iter().filter(|i| matches!(i.0, 1 | 7)) {
@@ -1908,6 +2002,7 @@ impl Island {
                 8 => Some(P_METEO),
                 10 => Some(P_NOTIFS),
                 12 => Some(P_MAJ),
+                13 => Some(P_BUREAUX),
                 _ => None,
             };
             if let Some(p) = onglet.filter(|_| barre || self.open.x < 10.0) {
@@ -1998,6 +2093,7 @@ impl Island {
                         self.label(false, *x + 20.0 * k, cy - 12.0 * k * 0.68, &nombre(n), 12.0 * k, lk.fg, 0.85 * op);
                     }
                 }
+                13 => bureaux::icone(&mut self.canvas, &mut self.bold, *x, cy, k, bureaux::etat().actuel + 1, lk.fg, op),
                 n if n >= 100 => {
                     let i = (n - 100) as usize;
                     if let Some(id) = self.pill_apps.get(i).cloned() {
@@ -2087,6 +2183,7 @@ impl Island {
             P_MAJ => self.page_maj(lk, content, op, e),
             P_NOTIFS => self.page_notifs(lk, content, op, e),
             P_CACHEES => self.page_cachees(lk, content, op, e),
+            P_BUREAUX => self.page_bureaux(lk, content, op, e),
             _ => self.page_heure(lk, content, op, e),
         }
     }
@@ -2623,6 +2720,120 @@ impl Island {
         }
     }
 
+    /// Relit les fenêtres de chaque bureau virtuel. Vrai si l'image change.
+    fn lire_bureaux(&mut self) -> bool {
+        let f = bureaux::fenetres(&bureaux::etat(), &self.mon);
+        let change = f != self.bureaux_fen;
+        self.bureaux_fen = f;
+        change
+    }
+
+    /// Les bureaux virtuels côte à côte ; la molette fait défiler la rangée.
+    fn page_bureaux(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
+        let k = self.k;
+        let (cx, cy, cw, ch) = c;
+        let etat = bureaux::etat();
+        let n = etat.liste.len();
+        // Trois et un bout du suivant : on voit qu'il y en a d'autres.
+        let ecart = 12.0 * k;
+        let w = (cw - 3.0 * ecart) / 3.3;
+        let format = (self.mon.bottom - self.mon.top) as f32 / (self.mon.right - self.mon.left).max(1) as f32;
+        let h = (w * format).min(ch - 52.0 * k);
+        let pas = w + ecart;
+        let plus = 44.0 * k;
+        // Où l'on peut défiler, compté en bureaux.
+        let total = n as f32 * pas + plus;
+        let max = ((total - cw) / pas).max(0.0);
+        self.bureaux_but = self.bureaux_but.clamp(0.0, max);
+        self.bureaux_x = self.bureaux_x.clamp(0.0, max);
+        let marge = 6.0 * k; // place du contour qui dépasse
+        let mut t = Canvas::new((cw + 2.0 * marge) as i32, ch as i32);
+        let debut = if total < cw { (cw - total) / 2.0 } else { -self.bureaux_x * pas };
+        let y = 14.0 * k;
+        let bord = cx + cw;
+        let tout = |_: i32, _: i32| true;
+        for (i, b) in etat.liste.iter().enumerate() {
+            let x = debut + i as f32 * pas;
+            if x + w < -marge || x > cw + marge {
+                continue;
+            }
+            let survol = self.hover_act == Some(Act::Bureau(i)) || self.hover_act == Some(Act::BureauFermer(i));
+            let r = (x + marge, y, w, h);
+            let vide = Vec::new();
+            bureaux::dessiner_mini(&mut t, r, k, b, self.bureaux_fen.get(i).unwrap_or(&vide), &mut self.fen_icones);
+            let ici = i == etat.actuel;
+            bureaux::contour(&mut t, r, 7.0 * k, k, lk.fg, 0.18);
+            if ici || survol {
+                let d = 3.0 * k;
+                bureaux::contour(&mut t, (r.0 - d, r.1 - d, w + 2.0 * d, h + 2.0 * d), 10.0 * k, 2.0 * k, if ici { lk.accent } else { lk.fg }, if ici { 1.0 } else { 0.5 });
+            }
+            let nom = fit(&mut self.text, &b.nom, 11.5 * k, w);
+            let police = if ici { &mut self.bold } else { &mut self.text };
+            let nw = police.measure(&nom, 11.5 * k);
+            police.draw(&mut t, r.0 + (w - nw) / 2.0, y + h + 9.0 * k, &nom, 11.5 * k, lk.fg, if ici { 1.0 } else { 0.75 }, &tout);
+            let vu = |r: R4| -> Option<R4> {
+                let (a, b) = (r.0.max(cx - marge), (r.0 + r.2).min(bord + marge));
+                (b - a > 4.0 * k).then_some((a, r.1, b - a, r.3))
+            };
+            if e > 0.9 {
+                if let Some(z) = vu((cx + x, cy + y, w, h + 26.0 * k)) {
+                    self.buttons.push((z, Act::Bureau(i)));
+                }
+            }
+            if survol && n > 1 {
+                let s = 18.0 * k;
+                let (fx, fy) = (x + w - s - 4.0 * k, y + 4.0 * k);
+                let chaud = self.hover_act == Some(Act::BureauFermer(i));
+                t.fill_round_rect(fx + marge, fy, s, s, s / 2.0, if chaud { [232, 17, 35] } else { [30, 30, 36] }, 0.92);
+                let ic = IC_FERMER.to_string();
+                let iw = self.icons.measure(&ic, 8.5 * k);
+                let asc = self.icons.ascent(8.5 * k);
+                self.icons.draw(&mut t, fx + marge + (s - iw) / 2.0, fy + s / 2.0 - asc + 4.25 * k, &ic, 8.5 * k, [255; 3], 1.0, &tout);
+                if e > 0.9 {
+                    if let Some(z) = vu((cx + fx, cy + fy, s, s)) {
+                        self.buttons.push((z, Act::BureauFermer(i)));
+                    }
+                }
+            }
+        }
+        // En ajouter un.
+        let x = debut + n as f32 * pas;
+        if x < cw - 4.0 * k {
+            let chaud = self.hover_act == Some(Act::BureauNouveau);
+            t.fill_round_rect(x + marge, y, plus, h, 7.0 * k, lk.fg, if chaud { 0.2 } else { 0.1 });
+            let ic = IC_ADD.to_string();
+            let iw = self.icons.measure(&ic, 14.0 * k);
+            let asc = self.icons.ascent(14.0 * k);
+            self.icons.draw(&mut t, x + marge + (plus - iw) / 2.0, y + h / 2.0 - asc + 7.0 * k, &ic, 14.0 * k, lk.fg, 0.9, &tout);
+            if e > 0.9 {
+                self.buttons.push(((cx + x, cy + y, plus.min(cw - x), h), Act::BureauNouveau));
+            }
+        }
+        // Fondu sur les bords quand la rangée continue.
+        let (g, d) = (self.bureaux_x > 0.01, self.bureaux_x < max - 0.01);
+        let flou = 16.0 * k;
+        for py in 0..t.h {
+            for px in 0..t.w {
+                let f = px as f32;
+                let mut a = 1.0f32;
+                if g {
+                    a = a.min(f / flou);
+                }
+                if d {
+                    a = a.min((t.w as f32 - f) / flou);
+                }
+                self.canvas.blend_premul((cx - marge) as i32 + px, cy as i32 + py, t.px[(py * t.w + px) as usize], op * a);
+            }
+        }
+        if max > 0.0 {
+            let (lw, ly) = (90.0 * k, cy + y + h + 38.0 * k);
+            let part = (cw / total).min(1.0);
+            let x0 = cx + (cw - lw) / 2.0;
+            self.canvas.fill_round_rect(x0, ly, lw, 3.0 * k, 1.5 * k, lk.fg, 0.12 * op);
+            self.canvas.fill_round_rect(x0 + (lw * (1.0 - part)) * self.bureaux_x / max, ly, lw * part, 3.0 * k, 1.5 * k, lk.fg, 0.45 * op);
+        }
+    }
+
     fn page_weather(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
         let k = self.k;
         let (cx, cy, cw, _ch) = c;
@@ -2836,6 +3047,8 @@ impl Island {
             self.canvas.px.copy_within(d.., 0);
             let n = self.canvas.px.len();
             self.canvas.px[n - d..].fill(0);
+            let d = (d / (w as usize).max(1)) as f32;
+            self.formes.iter_mut().for_each(|f| f.1 -= d);
             self.buttons.clear();
             let large = if self.style() == IlotStyle::Barre { w as f32 } else { self.w.x };
             let x = match config::get().ilot_position {
@@ -2859,6 +3072,8 @@ impl Island {
             let _ = UpdateLayeredWindow(self.hwnd, screen, Some(&dst), Some(&sz), self.surface.dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
             ReleaseDC(HWND::default(), screen);
         }
+        let c = config::get();
+        crate::verre::poser(self.hwnd, c.ilot_effet, config::reste(c.ilot_transparence), &self.formes);
     }
 
     fn button_at(&self, x: f32, y: f32) -> Option<Act> {
@@ -3249,6 +3464,9 @@ fn pt(lp: LPARAM) -> (f32, f32) {
 }
 
 extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGED {
+        crate::verre::suivre(hwnd);
+    }
     let _p = pour(hwnd);
     let r = traiter(hwnd, msg, wp, lp);
     // Ces messages ont pu changer le minuteur ou l'étagère : les autres écrans suivent.
@@ -3523,6 +3741,14 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 });
                 LRESULT(0)
             }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL if with(|i| i.expanded && i.page == P_BUREAUX) == Some(true) => {
+                let d = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                with(|i| {
+                    i.bureaux_but += if msg == WM_MOUSEHWHEEL { d } else { -d };
+                    i.start_anim();
+                });
+                LRESULT(0)
+            }
             WM_MOUSEWHEEL if with(|i| i.expanded && i.page == P_MAJ) == Some(true) => {
                 let haut = ((wp.0 >> 16) & 0xFFFF) as i16 > 0;
                 with(|i| {
@@ -3689,11 +3915,30 @@ mod tests {
         let b = faire("onglet_heure", Some(P_HEURE), &rien, &|_| {});
         assert!(b.iter().any(|b| b.1 == Act::Mois(1)));
         let onglets: Vec<u8> = b.iter().filter_map(|b| if let Act::Tab(p) = b.1 { Some(p) } else { None }).collect();
-        assert_eq!(onglets, [P_NOTIFS, P_METEO, P_HEURE, P_APPLIS, P_LECTURE, P_MINUTEUR, P_ETAGERE, P_PRESSE, P_MAJ, P_CONTROLES]);
+        assert_eq!(onglets, [P_NOTIFS, P_METEO, P_HEURE, P_APPLIS, P_LECTURE, P_MINUTEUR, P_ETAGERE, P_PRESSE, P_BUREAUX, P_MAJ, P_CONTROLES]);
         let b = faire("onglet_notifs", Some(P_NOTIFS), &rien, &|i| i.hover_act = Some(Act::NotifOuvrir(2)));
         assert_eq!(b.iter().filter(|b| matches!(b.1, Act::NotifRetirer(_))).count(), 4);
         for (nom, p) in [("lecture", P_LECTURE), ("applis", P_APPLIS), ("meteo", P_METEO), ("controles", P_CONTROLES), ("minuteur", P_MINUTEUR)] {
             faire(&format!("onglet_{nom}"), Some(p), &rien, &|_| {});
+        }
+        // Bureaux virtuels : un seul, puis six avec des fenêtres inventées, au début et à la fin.
+        let fen = |v: &[[f32; 4]]| v.iter().map(|p| bureaux::Fenetre { hwnd: 0, place: *p }).collect::<Vec<_>>();
+        let exemple = vec![fen(&[[0.1, 0.1, 0.5, 0.6], [0.4, 0.3, 0.55, 0.6]]), fen(&[[0.0, 0.0, 1.0, 0.95]]), vec![], fen(&[[-0.2, 0.2, 0.6, 0.5]])];
+        bureaux::tests::exemples(1, 0);
+        let b = faire("onglet_bureaux1", Some(P_BUREAUX), &rien, &|i| i.hover_act = Some(Act::Bureau(0)));
+        assert!(b.iter().any(|b| b.1 == Act::BureauNouveau) && !b.iter().any(|b| matches!(b.1, Act::BureauFermer(_))), "on ne ferme pas le dernier");
+        bureaux::tests::exemples(6, 1);
+        let b = faire("onglet_bureaux", Some(P_BUREAUX), &rien, &|i| (i.bureaux_fen, i.hover_act) = (exemple.clone(), Some(Act::Bureau(2))));
+        let vus = b.iter().filter(|b| matches!(b.1, Act::Bureau(_))).count();
+        assert!((3..=4).contains(&vus) && b.iter().any(|b| b.1 == Act::BureauFermer(2)), "{vus} vus");
+        let b = faire("onglet_bureaux_fin", Some(P_BUREAUX), &rien, &|i| (i.bureaux_x, i.bureaux_but) = (99.0, 99.0));
+        assert!(b.iter().any(|b| b.1 == Act::BureauNouveau));
+        for (nom, style) in [("pilule", IlotStyle::Pilule), ("barre", IlotStyle::Barre)] {
+            let b = faire(&format!("bureaux_{nom}"), None, &|c| c.ilot_style = style, &|_| {});
+            assert!(b.iter().any(|b| b.1 == Act::Ouvrir(P_BUREAUX)));
+        }
+        for (nom, effet) in [("depoli", Effet::VerreDepoli), ("clair", Effet::VerreTransparent)] {
+            faire(&format!("effet_{nom}"), Some(P_HEURE), &|c| (c.ilot_effet, c.ilot_opacite) = (effet, 35), &|_| {});
         }
         logiciels::tests::exemples();
         let b = faire("onglet_maj", Some(P_MAJ), &rien, &|i| i.hover_act = Some(Act::MajWindows));

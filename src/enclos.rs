@@ -558,20 +558,27 @@ fn open_window(d: EnclosData) {
 /// actif (voir WM_NCACTIVATE), ce qui garde le verre visible.
 unsafe fn apply_effect(hwnd: HWND) {
     let teinte = with_enclos(hwnd, |f, _| f.data.teinte).unwrap_or(Couleur::Noir);
-    apply_glass(hwnd, teinte, config::get().enclos_effet);
+    let c = config::get();
+    apply_glass(hwnd, teinte, c.enclos_effet, c.enclos_transparence);
 }
 
 /// Le verre (selon l'effet choisi pour les enclos) sur n'importe quelle fenêtre
-/// de bureau : enclos et widgets.
-pub(crate) unsafe fn apply_glass(hwnd: HWND, teinte: Couleur, effet: Effet) {
+/// de bureau : enclos et widgets. Le verre de Windows ne sait pas s'effacer : dès que
+/// `transparence` (en %) n'est plus nulle, le nôtre le remplace (voir verre.rs).
+pub(crate) unsafe fn apply_glass(hwnd: HWND, teinte: Couleur, effet: Effet, transparence: u32) {
+    let pose = transparence > 0 && crate::verre::poser_entier(hwnd, effet, 1.0 - transparence as f32 / 100.0);
+    if !pose {
+        crate::verre::retirer(hwnd);
+    }
     let dark: BOOL = (teinte != Couleur::Clair).into();
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
     let backdrop = match effet {
+        _ if pose => DWMSBT_NONE,
         Effet::VerreDepoli => DWMSBT_TRANSIENTWINDOW,
         Effet::Flou => DWMSBT_MAINWINDOW,
         Effet::Teinte | Effet::VerreTransparent => DWMSBT_NONE,
     };
-    let clair = effet == Effet::VerreTransparent;
+    let clair = effet == Effet::VerreTransparent || pose;
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop as *const _ as *const c_void, 4);
     // Le cadre étendu porte le verre dépoli et le Mica. Pour une vitre claire, pas de cadre :
     // Windows mélange alors notre image telle quelle avec ce qu'il y a derrière. (Ce mode
@@ -801,10 +808,10 @@ impl Enclos {
         let cfg = config::get();
         let tint = self.data.teinte.rgb();
         let fg = self.data.teinte.texte();
-        let alpha = cfg.enclos_effet.voile(cfg.enclos_opacite);
+        let alpha = cfg.enclos_effet.voile(cfg.enclos_opacite) * config::reste(cfg.enclos_transparence);
         let clair = cfg.enclos_effet == Effet::VerreTransparent;
         // Sans flou derrière, le texte a besoin d'une ombre plus marquée.
-        let ombre = if clair { 0.85 } else { 0.55 };
+        let ombre = if clair || cfg.enclos_transparence >= 40 { 0.85 } else { 0.55 };
         let (_, cell, icon_px) = sizes(s);
         let rolled = self.rolled();
         let top = self.top();
@@ -820,7 +827,7 @@ impl Enclos {
             c.fill_round_rect(0.0, hf - 1.0, wf, 1.0, 0.0, edge, 0.04);
             c.fill_round_rect(0.0, 0.0, 1.0, hf, 0.0, edge, 0.05);
             c.fill_round_rect(wf - 1.0, 0.0, 1.0, hf, 0.0, edge, 0.05);
-            if clair {
+            if clair && cfg.enclos_transparence < 100 {
                 c.reflets(s);
             }
         }
@@ -1965,6 +1972,14 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 devant::garder_au_fond(lp);
                 LRESULT(0)
             }
+            WM_WINDOWPOSCHANGED => {
+                crate::verre::suivre(hwnd);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_DESTROY => {
+                crate::verre::retirer(hwnd);
+                LRESULT(0)
+            }
             WM_MOUSEACTIVATE => {
                 let editing = with_enclos(hwnd, |f, _| !f.edit.is_invalid()).unwrap_or(false);
                 LRESULT(if editing { MA_ACTIVATE } else { MA_NOACTIVATE } as isize)
@@ -2307,8 +2322,9 @@ pub(crate) mod tests {
             let mut e = essai(Style { cote: Cote::Gauche, gras: true, ..Default::default() }, false, (400, 180), h);
             e.items = [r"C:\Windows", r"C:\Windows\notepad.exe", r"C:\Windows\win.ini"].iter().map(|p| stash::load_item(p.into())).collect();
             ST.with(|s| *s.borrow_mut() = Some(State { enclos: vec![e], text: Text::new(), hidden: false, main: HWND::default(), seen: HashSet::new() }));
-            for (nom, effet) in [("depoli", Effet::VerreDepoli), ("mica", Effet::Flou), ("opaque", Effet::Teinte), ("clair", Effet::VerreTransparent), ("depoli2", Effet::VerreDepoli)] {
-                config::update(|c| c.enclos_effet = effet);
+            for (nom, effet) in [("depoli", Effet::VerreDepoli), ("mica", Effet::Flou), ("opaque", Effet::Teinte), ("clair", Effet::VerreTransparent), ("depoli2", Effet::VerreDepoli), ("depoli_60", Effet::VerreDepoli), ("opaque_100", Effet::Teinte)] {
+                let t = nom.split_once('_').map_or(0, |n| n.1.parse().unwrap());
+                config::update(|c| (c.enclos_effet, c.enclos_transparence) = (effet, t));
                 apply_effect(h);
                 let _ = ShowWindow(fond, SW_SHOWNOACTIVATE);
                 let _ = ShowWindow(h, SW_SHOWNOACTIVATE);

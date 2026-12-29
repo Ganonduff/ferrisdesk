@@ -95,6 +95,11 @@ impl Effet {
     }
 }
 
+/// Ce qui reste du fond, selon la transparence réglée (en %). Le contenu, lui, reste net.
+pub fn reste(transparence: u32) -> f32 {
+    1.0 - transparence.min(100) as f32 / 100.0
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum IlotStyle {
@@ -169,6 +174,14 @@ pub enum IlotPosition {
     Droite,
 }
 
+/// Le côté de l'écran où sont les aperçus des bureaux virtuels.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum BureauxCote {
+    Gauche,
+    Droite,
+}
+
 /// Le bord de l'écran où est le dock.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -230,6 +243,8 @@ pub struct Config {
     /// Opacité de la teinte des enclos, en %.
     #[serde(alias = "fences_opacite")]
     pub enclos_opacite: u32,
+    /// À quel point tout le fond s'efface, en %.
+    pub enclos_transparence: u32,
     /// Tous les enclos verrouillés : ni déplacement ni redimensionnement.
     #[serde(alias = "fences_verrou")]
     pub enclos_verrou: bool,
@@ -251,6 +266,10 @@ pub struct Config {
     pub ilot_taille: u32,
     /// Opacité du fond de l'îlot, en %.
     pub ilot_opacite: u32,
+    /// Ce qu'on voit derrière le fond (voir `Effet`).
+    pub ilot_effet: Effet,
+    /// À quel point tout le fond s'efface, en %.
+    pub ilot_transparence: u32,
     pub ilot_date: bool,
     pub ilot_secondes: bool,
     /// Le morceau en cours est épinglé dans l'îlot replié (l'onglet Lecture reste toujours là).
@@ -300,6 +319,8 @@ pub struct Config {
     pub ilot_meteo: bool,
     /// Nombre de mises à jour dans l'îlot replié (cherchées alors toutes les 3 heures).
     pub ilot_maj: bool,
+    /// Petit écran avec le numéro du bureau virtuel, et son onglet.
+    pub ilot_bureaux: bool,
     /// Applis (identifiants winget) dont on ne propose plus la mise à jour.
     pub maj_masquees: Vec<String>,
     pub meteo_ville: String,
@@ -313,6 +334,10 @@ pub struct Config {
     /// Couleur du fond (les mêmes que l'îlot) et son opacité, en %.
     pub dock_couleur: Couleur,
     pub dock_opacite: u32,
+    /// Ce qu'on voit derrière le fond (voir `Effet`).
+    pub dock_effet: Effet,
+    /// À quel point tout le fond s'efface, en %.
+    pub dock_transparence: u32,
     /// Les icônes grossissent sous la souris.
     pub dock_loupe: bool,
     /// Montrer aussi chaque fenêtre réduite à droite du dock (comme macOS).
@@ -354,6 +379,8 @@ pub struct Config {
     pub lanceur_couleur: Couleur,
     pub lanceur_effet: Effet,
     pub lanceur_opacite: u32,
+    /// À quel point tout le fond s'efface, en %.
+    pub lanceur_transparence: u32,
     pub lanceur_taille: TailleIcones,
     /// Sa recherche trouve aussi les fichiers, les dossiers et les programmes hors du menu.
     pub lanceur_fichiers: bool,
@@ -422,6 +449,17 @@ pub struct Config {
     pub widget_couleur: Couleur,
     pub widget_effet: Effet,
     pub widget_opacite: u32,
+    /// À quel point tout le fond s'efface, en %.
+    pub widget_transparence: u32,
+
+    // --- Bureaux virtuels ---
+    /// Leurs aperçus en direct, sur le bureau.
+    pub bureaux_apercus: bool,
+    pub bureaux_cote: BureauxCote,
+    /// Largeur d'un aperçu, en pixels à 100 %.
+    pub bureaux_taille: u32,
+    /// De combien ils sont tournés, en degrés.
+    pub bureaux_angle: u32,
 }
 
 impl Default for Config {
@@ -445,6 +483,7 @@ impl Default for Config {
             enclos_effet: Effet::VerreDepoli,
             enclos_couleur: Couleur::Noir,
             enclos_opacite: 35,
+            enclos_transparence: 0,
             enclos_verrou: false,
             enclos_dessiner: true,
             enclos_titre_masque: false,
@@ -455,6 +494,8 @@ impl Default for Config {
             ilot_position: IlotPosition::Centre,
             ilot_taille: 100,
             ilot_opacite: 100,
+            ilot_effet: Effet::Teinte,
+            ilot_transparence: 0,
             ilot_date: false,
             ilot_secondes: false,
             ilot_media: true,
@@ -482,6 +523,7 @@ impl Default for Config {
             ilot_perf: false,
             ilot_meteo: false,
             ilot_maj: false,
+            ilot_bureaux: true,
             maj_masquees: Vec::new(),
             meteo_ville: String::new(),
             meteo_lat: 0.0,
@@ -490,6 +532,8 @@ impl Default for Config {
             dock_taille: 48,
             dock_couleur: Couleur::Noir,
             dock_opacite: 62,
+            dock_effet: Effet::Teinte,
+            dock_transparence: 0,
             dock_loupe: true,
             dock_reduites: true,
             dock_auto: false,
@@ -511,6 +555,7 @@ impl Default for Config {
             lanceur_couleur: Couleur::Noir,
             lanceur_effet: Effet::VerreDepoli,
             lanceur_opacite: 45,
+            lanceur_transparence: 0,
             lanceur_taille: TailleIcones::Moyenne,
             lanceur_fichiers: true,
             lanceur_reseau: true,
@@ -545,6 +590,11 @@ impl Default for Config {
             widget_couleur: Couleur::Noir,
             widget_effet: Effet::VerreDepoli,
             widget_opacite: 35,
+            widget_transparence: 0,
+            bureaux_apercus: false,
+            bureaux_cote: BureauxCote::Droite,
+            bureaux_taille: 240,
+            bureaux_angle: 14,
         }
     }
 }
@@ -635,17 +685,22 @@ impl Config {
     fn clamped(mut self) -> Self {
         self.taille_ouvert = self.taille_ouvert.clamp(OUVERT_MIN, OUVERT_MAX);
         self.taille_ferme = self.taille_ferme.clamp(FERME_MIN, FERME_MAX);
-        self.enclos_opacite = self.enclos_opacite.min(90);
-        self.widget_opacite = self.widget_opacite.min(90);
-        self.lanceur_opacite = self.lanceur_opacite.min(90);
+        self.enclos_opacite = self.enclos_opacite.min(100);
+        self.widget_opacite = self.widget_opacite.min(100);
+        self.lanceur_opacite = self.lanceur_opacite.min(100);
+        for t in [&mut self.enclos_transparence, &mut self.widget_transparence, &mut self.lanceur_transparence, &mut self.ilot_transparence, &mut self.dock_transparence] {
+            *t = (*t).min(100);
+        }
         self.mosaique_ecart = self.mosaique_ecart.min(40);
         self.mosaique_duree = self.mosaique_duree.min(800);
+        self.bureaux_taille = self.bureaux_taille.clamp(140, 420);
+        self.bureaux_angle = self.bureaux_angle.min(35);
         self.ilot_taille = self.ilot_taille.clamp(70, 160);
-        self.ilot_opacite = self.ilot_opacite.clamp(30, 100);
+        self.ilot_opacite = self.ilot_opacite.min(100);
         self.pomodoro_travail = self.pomodoro_travail.clamp(5, 90);
         self.pomodoro_pause = self.pomodoro_pause.clamp(1, 30);
         self.dock_taille = self.dock_taille.clamp(28, 96);
-        self.dock_opacite = self.dock_opacite.clamp(30, 100);
+        self.dock_opacite = self.dock_opacite.min(100);
         // Les raccourcis système sont toujours proposés dans l'onglet Applis.
         for id in APPLIS_SYSTEME {
             if !self.ilot_apps.iter().any(|a| a == id) {

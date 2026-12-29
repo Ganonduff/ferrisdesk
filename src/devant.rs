@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{dock, enclos, ilot, raccourcis, widgets};
+use crate::{bureaux_vue, dock, enclos, ilot, raccourcis, widgets};
 
 /// Le voile, quand il y en a un : c'est lui qui dit si les enclos sont devant.
 static VOILE: AtomicIsize = AtomicIsize::new(0);
@@ -58,7 +58,7 @@ pub unsafe fn garder_au_fond(lp: LPARAM) {
 }
 
 fn fenetres() -> Vec<HWND> {
-    [enclos::hwnds(), widgets::hwnds()].concat()
+    [enclos::hwnds(), widgets::hwnds(), bureaux_vue::hwnds()].concat()
 }
 
 /// La zone que couvre le voile : tous les écrans.
@@ -129,7 +129,7 @@ pub fn quitter() {
     unsafe {
         let _ = DestroyWindow(HWND(v as *mut c_void));
     }
-    for h in widgets::hwnds() {
+    for h in [widgets::hwnds(), bureaux_vue::hwnds()].concat() {
         placer(h, HWND_BOTTOM, SET_WINDOW_POS_FLAGS(0));
     }
     let caches = enclos::hidden();

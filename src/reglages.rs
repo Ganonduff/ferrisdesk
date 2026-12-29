@@ -19,7 +19,7 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{self, Coin, Config, Couleur, CouleurReserve, DockCote, DosRabat, Effet, IlotPosition, IlotStyle, Langue, TailleIcones, Theme, COULEURS};
+use crate::config::{self, BureauxCote, Coin, Config, Couleur, CouleurReserve, DockCote, DosRabat, Effet, IlotPosition, IlotStyle, Langue, TailleIcones, Theme, COULEURS};
 use crate::enclos;
 use crate::i18n::tr;
 use crate::raccourcis::{self, Action, Touches};
@@ -53,7 +53,8 @@ pub mod onglet {
     pub const RACCOURCIS: usize = 8;
     pub const APPLIS: usize = 9;
     pub const MOSAIQUE: usize = 10;
-    pub const ORDRE: [usize; 11] = [GENERAL, RABAT, ENCLOS, WIDGETS, ILOT, DOCK, APPLIS, MOSAIQUE, PERF, RACCOURCIS, A_PROPOS];
+    pub const BUREAUX: usize = 11;
+    pub const ORDRE: [usize; 12] = [GENERAL, RABAT, ENCLOS, WIDGETS, ILOT, DOCK, APPLIS, MOSAIQUE, BUREAUX, PERF, RACCOURCIS, A_PROPOS];
 
     pub fn nom(i: usize) -> &'static str {
         match i {
@@ -65,6 +66,7 @@ pub mod onglet {
             DOCK => "Dock",
             APPLIS => tr("Vue des applis", "App view"),
             MOSAIQUE => tr("Mosaïque", "Tiling"),
+            BUREAUX => tr("Bureaux virtuels", "Virtual desktops"),
             PERF => tr("Performances", "Performance"),
             RACCOURCIS => tr("Raccourcis", "Shortcuts"),
             _ => tr("À propos", "About"),
@@ -525,6 +527,7 @@ impl Ui {
             onglet::DOCK => self.onglet_dock(p, x, &mut y, w, &c),
             onglet::APPLIS => self.onglet_applis(p, x, &mut y, w, &c),
             onglet::MOSAIQUE => self.onglet_mosaique(p, x, &mut y, w, &c),
+            onglet::BUREAUX => self.onglet_bureaux(p, x, &mut y, w, &c),
             onglet::PERF => self.onglet_perf(p, x, &mut y, w, &c),
             onglet::RACCOURCIS => self.onglet_raccourcis(p, x, &mut y, w, &c),
             _ => self.onglet_a_propos(p, x, &mut y, w, &c),
@@ -639,7 +642,8 @@ impl Ui {
         let note = tr("Pour tous les enclos. Pour un seul : clic droit dessus → Couleur.", "For all pens. For one only: right-click it → Color.");
         self.couleurs(p, x, y, w, enclos::couleur_commune(), note, |i, _| Act::Enclos(enclos::CMD_COULEUR + i));
         self.effet(p, x, y, w, c.enclos_effet, |c, v| c.enclos_effet = v);
-        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.enclos_opacite, 0, 90, "%", |c, v| c.enclos_opacite = v);
+        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.enclos_opacite, 0, 100, "%", |c, v| c.enclos_opacite = v);
+        self.transparence(p, x, y, w, c.enclos_transparence, |c, v| c.enclos_transparence = v);
         const TAILLES: [TailleIcones; 3] = [TailleIcones::Petite, TailleIcones::Moyenne, TailleIcones::Grande];
         self.choix(p, x, y, w, tr("Taille des icônes", "Icon size"), &[tr("Petite", "Small"), tr("Moyenne", "Medium"), tr("Grande", "Large")], &TAILLES, c.enclos_icones, |c, v| c.enclos_icones = v);
         self.option(
@@ -722,7 +726,8 @@ impl Ui {
         let note = tr("Pour tous les widgets. Pour un seul : clic droit dessus → Couleur.", "For all widgets. For one only: right-click it → Color.");
         self.couleurs(p, x, y, w, crate::widgets::couleur_commune(), note, |i, _| Act::Widget(crate::widgets::CMD_COULEUR + i));
         self.effet(p, x, y, w, c.widget_effet, |c, v| c.widget_effet = v);
-        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.widget_opacite, 0, 90, "%", |c, v| c.widget_opacite = v);
+        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.widget_opacite, 0, 100, "%", |c, v| c.widget_opacite = v);
+        self.transparence(p, x, y, w, c.widget_transparence, |c, v| c.widget_transparence = v);
         self.section(p, x, y, tr("Horloge", "Clock"));
         self.option(p, x, y, w, tr("Secondes", "Seconds"), tr("Double-clic sur l'horloge : à aiguilles ou en chiffres.", "Double-click the clock to switch between analog and digital."), c.widget_secondes, |c| c.widget_secondes = !c.widget_secondes);
         self.section(p, x, y, tr("Agenda du calendrier", "Calendar events"));
@@ -761,7 +766,9 @@ impl Ui {
 
         self.section(p, x, y, tr("Apparence", "Appearance"));
         self.couleurs(p, x, y, w, Some(c.ilot_couleur), "", |_, v| Act::Set(Box::new(move |c| c.ilot_couleur = v)));
-        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.ilot_opacite, 30, 100, "%", |c, v| c.ilot_opacite = v);
+        self.effet(p, x, y, w, c.ilot_effet, |c, v| c.ilot_effet = v);
+        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.ilot_opacite, 0, 100, "%", |c, v| c.ilot_opacite = v);
+        self.transparence(p, x, y, w, c.ilot_transparence, |c, v| c.ilot_transparence = v);
         self.slider(p, x, y, w, tr("Taille", "Size"), c.ilot_taille, 70, 160, "%", |c, v| c.ilot_taille = v);
         self.choix(p, x, y, w, tr("Forme", "Shape"), &[tr("Pilule", "Pill"), tr("Encoche", "Notch"), tr("Barre", "Bar")], &FORMES, c.ilot_style, |c, v| c.ilot_style = v);
         self.choix(p, x, y, w, tr("Position", "Position"), &[tr("Gauche", "Left"), tr("Centre", "Center"), tr("Droite", "Right")], &POSITIONS, c.ilot_position, |c, v| c.ilot_position = v);
@@ -905,7 +912,9 @@ impl Ui {
 
         self.section(p, x, y, tr("Apparence", "Appearance"));
         self.couleurs(p, x, y, w, Some(c.dock_couleur), "", |_, v| Act::Set(Box::new(move |c| c.dock_couleur = v)));
-        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.dock_opacite, 30, 100, "%", |c, v| c.dock_opacite = v);
+        self.effet(p, x, y, w, c.dock_effet, |c, v| c.dock_effet = v);
+        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.dock_opacite, 0, 100, "%", |c, v| c.dock_opacite = v);
+        self.transparence(p, x, y, w, c.dock_transparence, |c, v| c.dock_transparence = v);
         self.slider(p, x, y, w, tr("Taille des icônes", "Icon size"), c.dock_taille, 28, 96, "px", |c, v| c.dock_taille = v);
         self.option(p, x, y, w, tr("Effet loupe", "Magnification"), tr("Les icônes grossissent sous la souris.", "Icons grow under the mouse."), c.dock_loupe, |c| c.dock_loupe = !c.dock_loupe);
 
@@ -965,12 +974,40 @@ impl Ui {
         self.section(p, x, y, tr("Apparence", "Appearance"));
         self.couleurs(p, x, y, w, Some(c.lanceur_couleur), "", |_, v| Act::Set(Box::new(move |c| c.lanceur_couleur = v)));
         self.effet(p, x, y, w, c.lanceur_effet, |c, v| c.lanceur_effet = v);
-        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.lanceur_opacite, 0, 90, "%", |c, v| c.lanceur_opacite = v);
+        self.slider(p, x, y, w, tr("Opacité", "Opacity"), c.lanceur_opacite, 0, 100, "%", |c, v| c.lanceur_opacite = v);
+        self.transparence(p, x, y, w, c.lanceur_transparence, |c, v| c.lanceur_transparence = v);
         const TAILLES: [TailleIcones; 3] = [TailleIcones::Petite, TailleIcones::Moyenne, TailleIcones::Grande];
         self.choix(p, x, y, w, tr("Taille des icônes", "Icon size"), &[tr("Petite", "Small"), tr("Moyenne", "Medium"), tr("Grande", "Large")], &TAILLES, c.lanceur_taille, |c, v| c.lanceur_taille = v);
         if !c.lanceur_masquees.is_empty() {
             let t = format!("{} ({})", tr("Remontrer les applis masquées", "Show hidden apps again"), c.lanceur_masquees.len());
             self.button(p, x, y, &t, Act::Set(Box::new(|c| c.lanceur_masquees.clear())));
+        }
+    }
+
+    fn onglet_bureaux(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        self.note(p, x, y, w, tr("Ce sont ceux de Windows. Win + Ctrl + flèches passe de l'un à l'autre.", "These are the ones from Windows. Win + Ctrl + arrows moves between them."));
+        self.option(
+            p, x, y, w,
+            tr("Dans l'îlot", "In the island"),
+            tr("Un petit écran avec le numéro du bureau. Un clic montre tous les bureaux.", "A small screen with the desktop's number. Click it to see all the desktops."),
+            c.ilot_bureaux,
+            |c| c.ilot_bureaux = !c.ilot_bureaux,
+        );
+        if c.ilot_bureaux && !c.ilot {
+            self.note(p, x, y, w, tr("L'îlot est masqué pour l'instant.", "The island is hidden for now."));
+        }
+        self.section(p, x, y, tr("Aperçus sur le bureau", "Previews on the desktop"));
+        self.option(
+            p, x, y, w,
+            tr("Montrer les bureaux en direct", "Show the desktops live"),
+            tr("Jusqu'à quatre, sous les fenêtres. Un clic sur l'un d'eux y va.", "Up to four, below the windows. Click one to go there."),
+            c.bureaux_apercus,
+            |c| c.bureaux_apercus = !c.bureaux_apercus,
+        );
+        if c.bureaux_apercus {
+            self.choix(p, x, y, w, tr("Côté de l'écran", "Side of the screen"), &[tr("Gauche", "Left"), tr("Droite", "Right")], &[BureauxCote::Gauche, BureauxCote::Droite], c.bureaux_cote, |c, v| c.bureaux_cote = v);
+            self.slider(p, x, y, w, tr("Taille", "Size"), c.bureaux_taille, 140, 420, "px", |c, v| c.bureaux_taille = v);
+            self.slider(p, x, y, w, tr("Inclinaison", "Tilt"), c.bureaux_angle, 0, 35, "°", |c, v| c.bureaux_angle = v);
         }
     }
 
@@ -1239,6 +1276,11 @@ impl Ui {
         }
     }
 
+    fn transparence(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, v: u32, poser: fn(&mut Config, u32)) {
+        self.slider(p, x, y, w, tr("Transparence", "Transparency"), v, 0, 100, "%", poser);
+        self.note(p, x, y, w, tr("L'opacité règle la force de la couleur. La transparence efface tout le fond, verre compris.", "Opacity sets how strong the color is. Transparency fades the whole background, glass included."));
+    }
+
     fn effet(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, actuel: Effet, poser: fn(&mut Config, Effet)) {
         const EFFETS: [Effet; 4] = [Effet::VerreDepoli, Effet::VerreTransparent, Effet::Flou, Effet::Teinte];
         self.choix(p, x, y, w, tr("Effet", "Effect"), &[tr("Verre dépoli", "Frosted glass"), tr("Verre clair", "Clear glass"), "Mica", tr("Plein", "Solid")], &EFFETS, actuel, poser);
@@ -1383,7 +1425,7 @@ impl Ui {
         self.card(p, r, hot);
         self.text.draw(&mut self.canvas, r.0 + 17.0 * s, r.1 + 11.0 * s, t, 13.0 * s, p.text, 1.0, &all);
         self.hits.push(Hit { r, act: Act::Sauvegarde(RESTAURER) });
-        self.label(x, *y + 5.0 * s, tr("Les réglages : clic droit sur l'icône de Ferrisdesk,", "Settings: right-click the Ferrisdesk icon,"), 12.0, p.sub);
+        self.label(x, *y + 5.0 * s, tr("Les réglages : clique sur l'icône de Ferrisdesk,", "Settings: click the Ferrisdesk icon,"), 12.0, p.sub);
         self.label(x, *y + 21.0 * s, tr("près de l'horloge de Windows.", "near the Windows clock."), 12.0, p.sub);
         *y += 44.0 * s;
     }
