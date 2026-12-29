@@ -258,6 +258,8 @@ struct Island {
     bureaux_x: f32,
     bureaux_but: f32,
     bureaux_fen: Vec<Vec<bureaux::Fenetre>>,
+    /// Leurs images en direct, posées par-dessus à chaque dessin.
+    bureaux_direct: crate::bureaux_vue::Rangee,
     fen_icones: HashMap<isize, Option<Arc<Image>>>,
     /// L'onglet montre les applis masquées.
     maj_masquees: bool,
@@ -596,6 +598,7 @@ fn destroy(h: HWND) {
             i.rendre_place();
             crate::glisser::refuser(h);
             crate::verre::retirer(h);
+            crate::bureaux_vue::direct_cacher(h, true);
             let _ = DestroyWindow(h);
         }
     }
@@ -637,6 +640,7 @@ impl Island {
             bureaux_x: 0.0,
             bureaux_but: 0.0,
             bureaux_fen: Vec::new(),
+            bureaux_direct: Default::default(),
             fen_icones: HashMap::new(),
             maj_masquees: false,
             mois: 0,
@@ -1567,6 +1571,7 @@ impl Island {
             self.bureaux_x = self.bureaux_but.max(0.0);
             self.fen_icones.clear();
             self.lire_bureaux();
+            crate::bureaux_vue::preparer_direct(self.hwnd);
         }
         self.maj_masquees = false;
         match self.page {
@@ -2736,9 +2741,15 @@ impl Island {
         let n = etat.liste.len();
         // Trois et un bout du suivant : on voit qu'il y en a d'autres.
         let ecart = 12.0 * k;
-        let w = (cw - 3.0 * ecart) / 3.3;
+        if ch < 1.0 {
+            return;
+        }
         let format = (self.mon.bottom - self.mon.top) as f32 / (self.mon.right - self.mon.left).max(1) as f32;
-        let h = (w * format).min(ch - 52.0 * k);
+        // Leur taille est celle du panneau ouvert, qui les découvre en s'ouvrant (mêmes marges que
+        // `draw_panel`).
+        let ouvert = self.expanded_size();
+        let w = (ouvert.0 - 36.0 * k - 3.0 * ecart) / 3.3;
+        let h = (w * format).min(ouvert.1 - 66.0 * k - 52.0 * k);
         let pas = w + ecart;
         let plus = 44.0 * k;
         // Où l'on peut défiler, compté en bureaux.
@@ -2752,6 +2763,8 @@ impl Island {
         let y = 14.0 * k;
         let bord = cx + cw;
         let tout = |_: i32, _: i32| true;
+        // Les vraies fenêtres, en direct ; un schéma pour celles que Windows ne sait pas montrer.
+        let mut direct = crate::bureaux_vue::Rangee { rayon: 7.0 * k, opacite: op, taille: (w, h), bas: cy + ch, ..Default::default() };
         for (i, b) in etat.liste.iter().enumerate() {
             let x = debut + i as f32 * pas;
             if x + w < -marge || x > cw + marge {
@@ -2759,9 +2772,11 @@ impl Island {
             }
             let survol = self.hover_act == Some(Act::Bureau(i)) || self.hover_act == Some(Act::BureauFermer(i));
             let r = (x + marge, y, w, h);
-            let vide = Vec::new();
-            bureaux::dessiner_mini(&mut t, r, k, b, self.bureaux_fen.get(i).unwrap_or(&vide), &mut self.fen_icones);
+            let schema: Vec<_> = self.bureaux_fen.get(i).into_iter().flatten().filter(|f| !crate::bureaux_vue::en_direct(self.hwnd, f)).copied().collect();
+            bureaux::dessiner_mini(&mut t, r, k, b, &schema, &mut self.fen_icones);
             let ici = i == etat.actuel;
+            let (dx, dy) = ((cx - marge) as i32 as f32, cy as i32 as f32); // où `t` est posé
+            direct.cartes.push(crate::bureaux_vue::Carte { n: i, place: (dx + r.0, dy + r.1, w, h), fen: self.bureaux_fen.get(i).cloned().unwrap_or_default() });
             bureaux::contour(&mut t, r, 7.0 * k, k, lk.fg, 0.18);
             if ici || survol {
                 let d = 3.0 * k;
@@ -2789,6 +2804,10 @@ impl Island {
                 let iw = self.icons.measure(&ic, 8.5 * k);
                 let asc = self.icons.ascent(8.5 * k);
                 self.icons.draw(&mut t, fx + marge + (s - iw) / 2.0, fy + s / 2.0 - asc + 4.25 * k, &ic, 8.5 * k, [255; 3], 1.0, &tout);
+                let mut croix = Canvas::new(s.ceil() as i32 + 1, s.ceil() as i32 + 1);
+                croix.fill_round_rect(0.0, 0.0, s, s, s / 2.0, if chaud { [232, 17, 35] } else { [30, 30, 36] }, 0.92);
+                self.icons.draw(&mut croix, (s - iw) / 2.0, s / 2.0 - asc + 4.25 * k, &ic, 8.5 * k, [255; 3], 1.0, &tout);
+                direct.croix = Some((dx + fx + marge, dy + fy, croix));
                 if e > 0.9 {
                     if let Some(z) = vu((cx + fx, cy + fy, s, s)) {
                         self.buttons.push((z, Act::BureauFermer(i)));
@@ -2812,6 +2831,8 @@ impl Island {
         // Fondu sur les bords quand la rangée continue.
         let (g, d) = (self.bureaux_x > 0.01, self.bureaux_x < max - 0.01);
         let flou = 16.0 * k;
+        direct.zone = (cx - marge + if g { flou * 0.6 } else { 0.0 }, bord + marge - if d { flou * 0.6 } else { 0.0 });
+        self.bureaux_direct = direct;
         for py in 0..t.h {
             for px in 0..t.w {
                 let f = px as f32;
@@ -2825,7 +2846,8 @@ impl Island {
                 self.canvas.blend_premul((cx - marge) as i32 + px, cy as i32 + py, t.px[(py * t.w + px) as usize], op * a);
             }
         }
-        if max > 0.0 {
+        // (Pas avant que le panneau soit assez ouvert pour la contenir.)
+        if max > 0.0 && y + h + 46.0 * k < ch + 8.0 * k {
             let (lw, ly) = (90.0 * k, cy + y + h + 38.0 * k);
             let part = (cw / total).min(1.0);
             let x0 = cx + (cw - lw) / 2.0;
@@ -3074,6 +3096,9 @@ impl Island {
         }
         let c = config::get();
         crate::verre::poser(self.hwnd, c.ilot_effet, config::reste(c.ilot_transparence), &self.formes);
+        // (Prise à chaque fois : un dessin sans l'onglet des bureaux les enlève.)
+        let direct = std::mem::take(&mut self.bureaux_direct);
+        crate::bureaux_vue::direct(self.hwnd, &direct);
     }
 
     fn button_at(&self, x: f32, y: f32) -> Option<Act> {
@@ -3466,6 +3491,9 @@ fn pt(lp: LPARAM) -> (f32, f32) {
 extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_WINDOWPOSCHANGED {
         crate::verre::suivre(hwnd);
+        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            crate::bureaux_vue::direct_cacher(hwnd, false);
+        }
     }
     let _p = pour(hwnd);
     let r = traiter(hwnd, msg, wp, lp);
@@ -4113,6 +4141,79 @@ mod tests {
 
     unsafe extern "system" fn proc_menu(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         DefWindowProcW(h, m, wp, lp)
+    }
+
+    /// L'onglet des bureaux qui s'ouvre, image par image, dans une vraie fenêtre (visible 2 s) :
+    /// jamais de schéma, l'image en direct dès le début. `cargo test ouverture_directe_reelle -- --ignored`
+    #[test]
+    #[ignore]
+    fn ouverture_directe_reelle() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        config::update(|c| *c = config::Config { ilot_couleur: Couleur::Graphite, ilot_opacite: 100, ..Default::default() });
+        bureaux::tests::exemples(4, 1);
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let fen = |ex, x, y, w, h| CreateWindowExW(ex, w!("STATIC"), w!(""), WS_POPUP | WS_VISIBLE, x, y, w, h, HWND::default(), HMENU::default(), None, None).unwrap();
+            let pomper = |ms: u128| {
+                let t = Instant::now();
+                while t.elapsed().as_millis() < ms {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+            };
+            let (x0, y0) = (900, 500);
+            let src = fen(ex, x0 + 20, y0 + 20, 400, 200);
+            let mut i = Island::nouveau(HWND::default(), &ecrans::tous()[0].cle);
+            i.page = P_BUREAUX;
+            i.relayout();
+            let (w, h) = (i.canvas.w, i.canvas.h);
+            let fond = fen(ex | WS_EX_TOPMOST, x0, y0, w, h);
+            pomper(60);
+            let peindre = |h: HWND, c: u32| {
+                let dc = GetDC(h);
+                let b = CreateSolidBrush(COLORREF(c));
+                FillRect(dc, &RECT { left: 0, top: 0, right: 3000, bottom: 2000 }, b);
+                let _ = DeleteObject(b);
+                ReleaseDC(h, dc);
+            };
+            peindre(fond, 0x00603020);
+            peindre(src, 0x0000_FF00);
+            i.hwnd = fen(ex | WS_EX_TOPMOST | WS_EX_LAYERED, x0, y0, w, h);
+            i.win.0 = x0;
+            i.win.1 = y0;
+            i.expanded = true;
+            i.bureaux_fen = vec![vec![bureaux::Fenetre { hwnd: src.0 as isize, place: [0.1, 0.1, 0.8, 0.8] }]; 4];
+            crate::bureaux_vue::preparer_direct(i.hwnd);
+            let but = i.expanded_size();
+            for (n, e) in [55.0f32, 65.0, 75.0, 90.0, 100.0].into_iter().enumerate() {
+                i.open.x = e;
+                (i.w.x, i.h.x) = (but.0 * (0.4 + 0.6 * e / 100.0), but.1 * e / 100.0);
+                let t = Instant::now();
+                i.draw();
+                println!("{e} : {:?}", t.elapsed());
+                // Aucune icône ni cadre dessiné par l'îlot lui-même.
+                assert!(i.fen_icones.is_empty(), "schéma à {e}");
+                pomper(60);
+                let ecran = GetDC(HWND::default());
+                let s = Surface::new(w, h);
+                BitBlt(s.dc, 0, 0, w, h, ecran, x0, y0, SRCCOPY).unwrap();
+                ReleaseDC(HWND::default(), ecran);
+                let mut c = Canvas::new(w, h);
+                std::ptr::copy_nonoverlapping(s.bits, c.px.as_mut_ptr(), (w * h) as usize);
+                c.px.iter_mut().for_each(|p| *p |= 0xFF00_0000);
+                let verts = c.px.iter().filter(|p| { let (r, v, b) = (*p >> 16 & 255, *p >> 8 & 255, *p & 255); v > r + 20 && v > b + 20 }).count();
+                assert!(verts > 100, "pas d'image en direct à {e} : {verts}");
+                crate::render::enregistrer_calque(&c, &format!("ouv{n}"));
+            }
+            crate::bureaux_vue::direct_cacher(i.hwnd, true);
+            for h in [i.hwnd, fond, src] {
+                let _ = DestroyWindow(h);
+            }
+        }
     }
 
     /// Le menu clic droit reste devant l'îlot, même après plusieurs rappels « au-dessus » :

@@ -1340,6 +1340,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 bulles::arreter();
                 ilot::shutdown();
                 dock::shutdown();
+                bureaux_vue::arreter();
+                verre::fin();
                 // Les fichiers des enclos reviennent sur le bureau (sauf si on se relance aussitôt).
                 if !RELANCE.load(Ordering::Relaxed) {
                     gardien::tout_remettre();
@@ -1424,11 +1426,17 @@ fn main() {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Déjà lancé : relancer Ferrisdesk ouvre ses réglages (ou l'accueil, sur demande).
             let quoi = if args.iter().any(|a| a == "--accueil") { WM_ACCUEIL } else { WM_OPEN_SETTINGS };
-            if let Ok(h) = FindWindowW(w!("FerrisdeskWindow"), PCWSTR::null()) {
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
-                let _ = PostMessageW(h, quoi, WPARAM(0), LPARAM(0));
+            // (Il démarre peut-être encore. Sans fenêtre au bout de ce temps, il est resté bloqué
+            // en quittant, comme le pouvait la 0.2.14 : on prend sa place.)
+            for _ in 0..80 {
+                if let Ok(h) = FindWindowW(w!("FerrisdeskWindow"), PCWSTR::null()) {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = PostMessageW(h, quoi, WPARAM(0), LPARAM(0));
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            return;
+            journal::log("Un ancien Ferrisdesk est resté bloqué en quittant : on prend sa place");
         }
 
         journal::install();
@@ -1508,9 +1516,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
         journal::log("Boucle de messages terminée : Ferrisdesk s'arrête");
-        if RELANCE.load(Ordering::Relaxed) {
-            std::process::exit(gardien::CODE_RELANCE);
-        }
+        gardien::quitter(if RELANCE.load(Ordering::Relaxed) { gardien::CODE_RELANCE } else { 0 });
     }
 }
 

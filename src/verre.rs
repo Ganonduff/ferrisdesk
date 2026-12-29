@@ -48,7 +48,7 @@ thread_local! {
 }
 
 fn moteur() -> Option<Compositor> {
-    MOTEUR.with(|m| {
+    MOTEUR.try_with(|m| {
         let mut m = m.try_borrow_mut().ok()?;
         m.get_or_insert_with(|| unsafe {
             let o = DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE };
@@ -64,6 +64,21 @@ fn moteur() -> Option<Compositor> {
         .as_ref()
         .map(|x| x.1.clone())
     })
+    .ok()
+    .flatten()
+}
+
+/// Ferrisdesk s'arrête : tout est rendu à Windows pendant que c'est encore possible (à la toute
+/// fin du programme, ça bloque ou ça plante). Plus aucun verre après ça.
+pub fn fin() {
+    let v = VITRES.try_with(|v| v.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());
+    v.unwrap_or_default().into_iter().for_each(detruire);
+    let m = MOTEUR.try_with(|m| m.try_borrow_mut().ok().and_then(|mut m| m.replace(None))).ok().flatten().flatten();
+    if let Some((file, moteur)) = m {
+        let _ = moteur.Close();
+        // Sa file ne se ferme qu'avec une boucle de messages, qui est finie.
+        std::mem::forget(file);
+    }
 }
 
 /// Cet effet a-t-il besoin d'une vitre ? (Les autres se dessinent avec le reste.)
@@ -105,8 +120,10 @@ impl Vitre {
             let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
             let class = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(proc_), hInstance: hinst, lpszClassName: w!("FerrisdeskVerre"), ..Default::default() };
             RegisterClassExW(&class);
-            let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST;
+            // Sans LAYERED, TRANSPARENT ne laisse pas passer les clics vers les autres applis.
+            let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST;
             let hwnd = CreateWindowExW(ex, w!("FerrisdeskVerre"), w!(""), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None)?;
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             Ok(hwnd)
         }
     }
@@ -210,7 +227,7 @@ fn detruire(v: Vitre) {
 
 /// `devant` a bougé, s'est caché ou est repassé devant les autres (WM_WINDOWPOSCHANGED).
 pub fn suivre(devant: HWND) {
-    VITRES.with(|v| {
+    let _ = VITRES.try_with(|v| {
         if let Ok(mut v) = v.try_borrow_mut() {
             v.iter_mut().filter(|x| x.devant == devant).for_each(Vitre::suivre);
         }
@@ -219,13 +236,13 @@ pub fn suivre(devant: HWND) {
 
 /// Enlève le verre de `devant` (et celui des fenêtres qui n'existent plus).
 pub fn retirer(devant: HWND) {
-    let partis: Vec<Vitre> = VITRES.with(|v| {
+    let partis = VITRES.try_with(|v| {
         let Ok(mut v) = v.try_borrow_mut() else { return Vec::new() };
         let (partis, restent) = std::mem::take(&mut *v).into_iter().partition(|x| x.devant == devant || unsafe { !IsWindow(x.devant).as_bool() });
         *v = restent;
         partis
     });
-    partis.into_iter().for_each(detruire);
+    partis.unwrap_or_default().into_iter().for_each(detruire);
 }
 
 #[cfg(test)]
@@ -241,6 +258,95 @@ mod tests {
                 DispatchMessageW(&m);
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    extern "system" fn dessous(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, m, wp, lp) }
+    }
+
+    /// Un clic traverse le verre et tombe sur l'appli de derrière. Vu depuis un autre programme :
+    /// dans le nôtre, Windows interroge nos fenêtres et la réponse n'est pas la même.
+    /// Montré une seconde : `cargo test clic_traverse_reel -- --ignored`
+    #[test]
+    #[ignore]
+    fn clic_traverse_reel() {
+        const POINTS: [(i32, i32); 3] = [(1510, 710), (1650, 720), (1650, 880)];
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            if std::env::var("FERRISDESK_CLIC").is_ok() {
+                for (x, y) in POINTS {
+                    let mut b = [0u16; 64];
+                    let n = GetClassNameW(WindowFromPoint(POINT { x, y }), &mut b) as usize;
+                    println!("vu={}", String::from_utf16_lossy(&b[..n]));
+                }
+                return;
+            }
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+            let c = WNDCLASSW { lpfnWndProc: Some(dessous), lpszClassName: w!("EssaiDessous"), ..Default::default() };
+            RegisterClassW(&c);
+            let fond = CreateWindowExW(ex, w!("EssaiDessous"), w!(""), WS_POPUP | WS_VISIBLE, 1500, 700, 300, 200, HWND::default(), HMENU::default(), None, None).unwrap();
+            for effet in [Effet::Flou, Effet::VerreDepoli] {
+                let devant = CreateWindowExW(ex | WS_EX_LAYERED | WS_EX_TRANSPARENT, w!("STATIC"), w!(""), WS_POPUP | WS_VISIBLE, 1500, 700, 300, 200, HWND::default(), HMENU::default(), None, None).unwrap();
+                assert!(poser(devant, effet, 0.75, &[(100.0, 0.0, 100.0, 40.0, 20.0)]));
+                pomper(200);
+                let mut fils = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "--ignored", "--nocapture", "verre::tests::clic_traverse_reel"])
+                    .env("FERRISDESK_CLIC", "1")
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                while fils.try_wait().unwrap().is_none() {
+                    pomper(20);
+                }
+                let s = String::from_utf8_lossy(&fils.wait_with_output().unwrap().stdout).into_owned();
+                assert_eq!(s.matches("vu=EssaiDessous").count(), POINTS.len(), "{effet:?} : {s}");
+                retirer(devant);
+                let _ = DestroyWindow(devant);
+            }
+            let _ = DestroyWindow(fond);
+        }
+    }
+
+    /// Quitter avec du verre encore posé ne plante pas (code 7 attendu) :
+    /// `cargo test sortie_avec_verre -- --ignored`
+    #[test]
+    #[ignore]
+    fn sortie_avec_verre() {
+        if std::env::var("FERRISDESK_SORTIE").is_err() {
+            let s = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--ignored", "--nocapture", "--test-threads=1", "verre::tests::sortie_avec_verre"])
+                .env("FERRISDESK_SORTIE", "1")
+                .output()
+                .unwrap();
+            assert_eq!(s.status.code(), Some(7), "{}", String::from_utf8_lossy(&s.stderr));
+            return;
+        }
+        extern "system" fn enclos(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            match m {
+                WM_WINDOWPOSCHANGED => suivre(h),
+                WM_DESTROY => retirer(h),
+                _ => {}
+            }
+            unsafe { DefWindowProcW(h, m, wp, lp) }
+        }
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let c = WNDCLASSW { lpfnWndProc: Some(enclos), lpszClassName: w!("EssaiSortie"), ..Default::default() };
+            RegisterClassW(&c);
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("EssaiSortie"), w!(""), WS_POPUP | WS_VISIBLE, 1500, 700, 200, 100, HWND::default(), HMENU::default(), None, None).unwrap();
+            assert!(poser_entier(h, Effet::Flou, 0.5));
+            // Les vues des bureaux aussi, avec leur minuterie en attente.
+            assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+            crate::config::update(|c| c.bureaux_apercus = true);
+            crate::bureaux_vue::config_changed();
+            assert!(!crate::bureaux_vue::hwnds().is_empty());
+            pomper(200);
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            crate::bureaux_vue::arreter();
+            fin();
+            crate::gardien::quitter(7);
         }
     }
 

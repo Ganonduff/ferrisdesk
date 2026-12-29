@@ -78,6 +78,7 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 
 - An optional mode: open windows share the screen without overlapping. A new window takes half of the active one's space, and the others slide to make room.
 - Drag a window by its title to put it elsewhere, or drag an edge to change how the space is shared. Everything works from the keyboard too.
+- With several screens, an app opens on the one with the mouse (optional).
 - Pick the speed, the bounce, the gap between windows and the apps to leave alone. When you turn the mode off, windows go back where they were.
 
 ### Island
@@ -89,8 +90,8 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 
 ### Virtual desktops
 
-- The island shows the number of the desktop you are on. Click it to see them all: go to one, add one or close one.
-- If you want, up to four desktops show live on the wallpaper, on the left or right, slightly tilted. Click one to go there.
+- The island shows the number of the desktop you are on. Click it to see them all, with their windows live: go to one, add one or close one.
+- If you want, up to four desktops show live on the wallpaper, on the left or right, slightly tilted, on the screen you choose or on all of them. Click one to go there.
 
 ### Widgets
 

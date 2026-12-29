@@ -401,6 +401,8 @@ pub struct Config {
     pub mosaique_rebond: bool,
     /// Un bord de la couleur de Windows autour de la fenêtre active.
     pub mosaique_bord: bool,
+    /// Une nouvelle fenêtre s'ouvre sur l'écran de la souris, pas là où l'appli était la dernière fois.
+    pub mosaique_souris: bool,
     /// Applis (nom du .exe) qu'on ne range jamais.
     pub mosaique_exclues: Vec<String>,
     /// L'alignement de la barre des tâches avant qu'on y touche (voir demarrer.rs), 0 = intact.
@@ -455,6 +457,8 @@ pub struct Config {
     // --- Bureaux virtuels ---
     /// Leurs aperçus en direct, sur le bureau.
     pub bureaux_apercus: bool,
+    /// Leur écran : vide pour le principal, `*` pour tous, sinon sa clé (voir ecrans.rs).
+    pub bureaux_ecran: String,
     pub bureaux_cote: BureauxCote,
     /// Largeur d'un aperçu, en pixels à 100 %.
     pub bureaux_taille: u32,
@@ -567,6 +571,7 @@ impl Default for Config {
             mosaique_duree: 280,
             mosaique_rebond: true,
             mosaique_bord: true,
+            mosaique_souris: true,
             mosaique_exclues: Vec::new(),
             demarrer_origine: 0,
             corbeille_cachee: false,
@@ -592,6 +597,7 @@ impl Default for Config {
             widget_opacite: 35,
             widget_transparence: 0,
             bureaux_apercus: false,
+            bureaux_ecran: String::new(),
             bureaux_cote: BureauxCote::Droite,
             bureaux_taille: 240,
             bureaux_angle: 14,

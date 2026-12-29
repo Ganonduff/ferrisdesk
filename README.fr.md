@@ -78,6 +78,7 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 
 - Un mode à activer si tu veux : les fenêtres ouvertes se partagent l'écran sans se recouvrir. Une nouvelle fenêtre prend la moitié de la place de celle qui est active, et les autres glissent pour lui laisser la place.
 - Tire une fenêtre par son titre pour la poser ailleurs, ou tire un bord pour changer le partage. Tout se fait aussi au clavier.
+- Avec plusieurs écrans, une appli s'ouvre sur celui où est la souris (au choix).
 - Vitesse, rebond, écart entre les fenêtres et applis à laisser libres au choix. Quand tu arrêtes le mode, les fenêtres retournent où elles étaient.
 
 ### Îlot
@@ -90,8 +91,8 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 
 ### Bureaux virtuels
 
-- L'îlot montre le numéro du bureau où tu es. Un clic montre tous tes bureaux : va sur l'un d'eux, ajoute-en ou ferme-en un.
-- Si tu veux, jusqu'à quatre bureaux s'affichent en direct sur le fond d'écran, à gauche ou à droite, légèrement tournés. Un clic y va.
+- L'îlot montre le numéro du bureau où tu es. Un clic montre tous tes bureaux, avec leurs fenêtres en direct : va sur l'un d'eux, ajoute-en ou ferme-en un.
+- Si tu veux, jusqu'à quatre bureaux s'affichent en direct sur le fond d'écran, à gauche ou à droite, légèrement tournés, sur l'écran de ton choix ou sur tous. Un clic y va.
 
 ### Widgets
 

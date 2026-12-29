@@ -1005,10 +1005,47 @@ impl Ui {
             |c| c.bureaux_apercus = !c.bureaux_apercus,
         );
         if c.bureaux_apercus {
+            self.choix_ecran(p, x, y, w, c);
             self.choix(p, x, y, w, tr("Côté de l'écran", "Side of the screen"), &[tr("Gauche", "Left"), tr("Droite", "Right")], &[BureauxCote::Gauche, BureauxCote::Droite], c.bureaux_cote, |c, v| c.bureaux_cote = v);
             self.slider(p, x, y, w, tr("Taille", "Size"), c.bureaux_taille, 140, 420, "px", |c, v| c.bureaux_taille = v);
             self.slider(p, x, y, w, tr("Inclinaison", "Tilt"), c.bureaux_angle, 0, 35, "°", |c, v| c.bureaux_angle = v);
         }
+    }
+
+    /// Sur quel écran montrer les bureaux, s'il y en a plusieurs.
+    fn choix_ecran(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        let mut ecs = crate::ecrans::tous();
+        if ecs.len() < 2 {
+            return;
+        }
+        // Dans l'ordre où ils sont posés, de gauche à droite.
+        ecs.sort_by_key(|e| (e.rect.left, e.rect.top));
+        let s = self.scale;
+        let debranche = !c.bureaux_ecran.is_empty() && c.bureaux_ecran != "*" && !ecs.iter().any(|e| e.cle == c.bureaux_ecran);
+        let mut cases = vec![(tr("Tous", "All").to_string(), c.bureaux_ecran == "*", "*".to_string())];
+        for (i, e) in ecs.iter().enumerate() {
+            let taille = format!("{} × {}", e.rect.right - e.rect.left, e.rect.bottom - e.rect.top);
+            let nom = if e.principal { format!("{} ({taille})", tr("Principal", "Main")) } else { format!("{} {} ({taille})", tr("Écran", "Screen"), i + 1) };
+            let choisi = c.bureaux_ecran == e.cle || (e.principal && (c.bureaux_ecran.is_empty() || debranche));
+            cases.push((nom, choisi, if e.principal { String::new() } else { e.cle.clone() }));
+        }
+        *y += 6.0 * s;
+        self.label(x, *y, tr("Écran", "Screen"), 14.0, p.text);
+        *y += 26.0 * s;
+        // Trois par ligne : les noms sont longs.
+        let gap = 6.0 * s;
+        let n = cases.len().min(3);
+        let bw = (w - gap * (n as f32 - 1.0)) / n as f32;
+        for ligne in cases.chunks(n) {
+            for (i, (nom, choisi, cle)) in ligne.iter().enumerate() {
+                let cle = cle.clone();
+                self.case(p, (x + i as f32 * (bw + gap), *y, bw, 38.0 * s), nom, 13.0, *choisi, Act::Set(Box::new(move |c| c.bureaux_ecran = cle.clone())));
+            }
+            *y += 38.0 * s + gap;
+        }
+        *y += 4.0 * s;
+        self.note(p, x, y, w, tr("Chaque écran montre ses propres fenêtres.", "Each screen shows its own windows."));
+        *y += 8.0 * s;
     }
 
     fn onglet_mosaique(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
@@ -1020,6 +1057,7 @@ impl Ui {
             |c| c.mosaique = !c.mosaique,
         );
         self.note(p, x, y, w, tr("Tire une fenêtre par son titre pour la poser ailleurs, ou tire un bord pour changer le partage.", "Drag a window by its title to put it elsewhere, or drag an edge to change how the space is shared."));
+        self.option(p, x, y, w, tr("Ouvrir les applis sur l'écran de la souris", "Open apps on the mouse's screen"), tr("Sinon, une appli s'ouvre sur l'écran où tu l'as fermée la dernière fois.", "Otherwise, an app opens on the screen where you last closed it."), c.mosaique_souris, |c| c.mosaique_souris = !c.mosaique_souris);
         self.section(p, x, y, tr("Mouvement", "Motion"));
         self.choix(p, x, y, w, tr("Vitesse", "Speed"), &[tr("Aucun", "None"), tr("Vif", "Fast"), "Normal", tr("Doux", "Slow")], &[0, 170, 280, 450], c.mosaique_duree, |c, v| c.mosaique_duree = v);
         if c.mosaique_duree > 0 {
@@ -2082,6 +2120,7 @@ mod tests {
         crate::sysinfo::start_perf();
         std::thread::sleep(std::time::Duration::from_millis(1500));
         for tab in onglet::ORDRE.into_iter().chain([ACCUEIL]) {
+            config::update(|c| (c.bureaux_apercus, c.bureaux_ecran) = (true, "*".into()));
             let mut u = essai(tab);
             if tab == onglet::GENERAL {
                 (u.retour, u.avis) = (Some("22/12/2026 à 12:10".into()), Some(tr("C'est fait : la sauvegarde est restaurée.", "Done: the backup is restored.").into()));

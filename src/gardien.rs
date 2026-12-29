@@ -338,6 +338,16 @@ fn administrateur() -> bool {
     unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
 }
 
+/// Fin du programme, une fois tout rendu. Direct : la sortie habituelle passe par les pilotes de
+/// la carte graphique, qui peuvent la bloquer pour toujours (aperçus des bureaux), et par des
+/// fenêtres dont les données n'existent déjà plus.
+pub fn quitter(code: i32) -> ! {
+    unsafe {
+        let _ = windows::Win32::System::Threading::TerminateProcess(GetCurrentProcess(), code as u32);
+    }
+    std::process::exit(code)
+}
+
 pub fn instance_ouverte() -> bool {
     unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, INSTANCE).map(|h| CloseHandle(h)).is_ok() }
 }
