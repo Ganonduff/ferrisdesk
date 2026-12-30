@@ -59,7 +59,7 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 - Keeps folders too. A click shows what is inside, next to the dock. Drop a file on a folder to move it there.
 - Drop a file on an app to open it with that app. Hold it there to bring the app's window forward and drop the file inside.
 - On the first launch, it takes over the apps pinned to your taskbar, in the same order.
-- Can replace the Windows taskbar. It then shows the notification area and the clock, and the Start menu can open on the side of its icon.
+- Can replace the Windows taskbar. It then shows the notification area, the keyboard language and the clock, and the Start menu can open on the side of its icon.
 - Can hide all the time, or only when a window is maximized.
 - Pick its color, glass effect (frosted, clear, Mica), opacity and transparency, as for the island, the pens and the widgets.
 
@@ -67,7 +67,7 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 
 <img src="docs/img/apps-en.webp" width="700" alt="The app view">
 
-- The dock's Start button shows all your apps in a large panel, with a search. It also finds your files, folders and programs missing from the menu, network drives included. An option brings back the Windows Start menu.
+- The dock's Start button shows all your apps in a large panel, with a search. It also finds your files, folders and programs missing from the menu, network drives included. Small typos are fine, a sum such as `125*1.2` shows its result, and `Ctrl + Enter` searches the web in your browser. An option brings back the Windows Start menu.
 - Pin your favorite apps at the top, or on the island (right-click → *Pin to the island*).
 - Drag an app onto another to put them in a group, and give it a name.
 - Also holds File Explorer, the settings and the power menu (sleep, restart, shut down…).
@@ -80,6 +80,7 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 - An optional mode: open windows share the screen without overlapping. A new window takes half of the active one's space, and the others slide to make room.
 - Drag a window by its title to put it elsewhere, or drag an edge to change how the space is shared. Everything works from the keyboard too.
 - With several screens, an app opens on the one with the mouse (optional).
+- Choose which screens and which Windows desktops use it. Elsewhere, windows are left alone.
 - Pick the speed, the bounce, the gap between windows and the apps to leave alone. When you turn the mode off, windows go back where they were.
 
 ### Island
@@ -88,6 +89,7 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 - Click it for a summary: the weather, your next event, the song that plays, the latest notification and the last thing you copied. Click a line to see more.
 - Tabs for the calendar, media controls and volume for each app, timer and Pomodoro, clipboard history, a shelf for files, and quick settings (Wi-Fi, Bluetooth, brightness…).
 - Clipboard history (texts, pictures, files): search it, pin what you use often, and paste with a click or Enter. A new screenshot waits below the island, ready to be dragged into a chat or a folder.
+- Shows a sign when an app is using your microphone or camera. Point at it for the app's name.
 - Can replace the Windows volume bar and notification pop-ups.
 - Lists the updates of your installed apps (through winget) and installs the ones you choose in a visible terminal.
 
@@ -133,7 +135,7 @@ While tiling is on:
 
 ### PC performance
 
-- CPU, GPU, memory, temperatures and network speed, in the dock, the island or a widget.
+- CPU, GPU, memory, temperatures and network speed as ring gauges, in the dock, the island or a widget.
 - If Windows cannot read the CPU temperature, Ferrisdesk takes it from LibreHardwareMonitor, Core Temp, HWiNFO or MSI Afterburner while one of them is open.
 
 ### Backup
@@ -201,10 +203,11 @@ Ferrisdesk uses the Win32 API directly, without a UI framework. Comments and nam
 |---|---|
 | `main.rs`, `capture.rs`, `stash.rs` | flap, live capture, stashed files |
 | `enclos.rs`, `enclos/onglets.rs`, `titre.rs`, `devant.rs` | pens |
-| `dock.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs`, `ouvrir_avec.rs` | dock, notification area, its panels and folders |
-| `lanceur.rs`, `applis.rs`, `recherche.rs`, `demarrer.rs`, `demarrer_epingler.rs` | app view, Windows Start menu |
-| `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs`, `copies.rs` | island, notifications, volume, clipboard history |
+| `dock.rs`, `clavier.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs`, `ouvrir_avec.rs` | dock, notification area, its panels and folders |
+| `lanceur.rs`, `calcul.rs`, `applis.rs`, `recherche.rs`, `demarrer.rs`, `demarrer_epingler.rs` | app view, Windows Start menu |
+| `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs`, `copies.rs`, `temoin.rs` | island, notifications, volume, microphone and camera sign, clipboard history |
 | `widgets.rs`, `agenda.rs` | widgets, calendar |
+| `traits.rs` | the island's icons |
 | `sysinfo.rs`, `capteurs.rs`, `perf.rs` | PC readings and weather |
 | `logiciels.rs`, `update.rs` | app updates, Ferrisdesk updates |
 | `reglages.rs`, `config.rs`, `raccourcis.rs`, `sauvegarde.rs` | settings, keyboard shortcuts, backup |

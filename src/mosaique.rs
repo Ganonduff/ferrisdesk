@@ -68,6 +68,11 @@ const WM_REGLAGES: u32 = WM_APP + 2;
 /// Un écran, et un bureau virtuel de Windows.
 type Lieu = (String, u128);
 
+/// Les réglages veulent-ils une mosaïque ici ?
+fn admis(l: &Lieu, c: &Config) -> bool {
+    !c.mosaique_sans_ecrans.contains(&l.0) && (c.mosaique_sans_bureaux.is_empty() || !c.mosaique_sans_bureaux.contains(&crate::bureaux::cle(l.1)))
+}
+
 /// Une fenêtre rangée.
 struct Suivie {
     lieu: Lieu,
@@ -246,6 +251,17 @@ fn poser(h: isize, r: &RECT) -> bool {
     // ASYNC : une appli occupée ne nous fait pas attendre.
     let f = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
     unsafe { SetWindowPos(hwnd(h), HWND::default(), r.left, r.top, r.right - r.left, r.bottom - r.top, f) }.is_ok()
+}
+
+fn remettre(h: isize, origine: &WINDOWPLACEMENT) {
+    unsafe {
+        if !IsWindow(hwnd(h)).as_bool() || IsIconic(hwnd(h)).as_bool() {
+            return;
+        }
+        // Sans changer la fenêtre active.
+        let montrer = if origine.showCmd == SW_SHOWMAXIMIZED.0 as u32 { SW_SHOWMAXIMIZED } else { SW_SHOWNOACTIVATE };
+        let _ = SetWindowPlacement(hwnd(h), &WINDOWPLACEMENT { flags: WPF_ASYNCWINDOWPLACEMENT, showCmd: montrer.0 as u32, ..*origine });
+    }
 }
 
 fn cachee_par_windows(h: isize) -> bool {
@@ -539,7 +555,7 @@ impl Etat {
 
     fn adopter(&mut self, h: isize, lieu: Option<Lieu>) {
         let c = config::get();
-        let Some(lieu) = lieu.or_else(|| self.lieu(h)) else { return };
+        let Some(lieu) = lieu.or_else(|| self.lieu(h)).filter(|l| admis(l, &c)) else { return };
         let Some((z, ecart)) = self.espace(&lieu, &c) else { return };
         let mut origine = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         unsafe {
@@ -611,7 +627,8 @@ impl Etat {
         deplacees.into_iter().for_each(|h| self.demenager(h));
         let neuves: Vec<isize> = visibles.into_iter().filter(|h| !self.suivies.contains_key(h) && !self.libres.contains(h) && rangeable(*h, &c)).collect();
         for h in &neuves {
-            let ici = self.accueil(*h, c.mosaique_souris);
+            // (Vers un écran sans mosaïque, on n'amène rien : elle reste où l'appli l'a mise.)
+            let ici = self.accueil(*h, c.mosaique_souris).filter(|l| admis(l, &c));
             let amenee = ici.is_some();
             self.adopter(*h, ici);
             if let Some(s) = self.suivies.get_mut(h).filter(|_| amenee) {
@@ -619,7 +636,7 @@ impl Etat {
             }
         }
         self.noter();
-        if change || !neuves.is_empty() {
+        if change || neuves.iter().any(|h| self.suivies.contains_key(h)) {
             self.grande = None;
         }
         self.arranger(true);
@@ -783,6 +800,8 @@ impl Etat {
                 self.geste = Some(Geste { h, depart: rect(h), etire: false });
             }
             EVENT_SYSTEM_MOVESIZEEND if self.geste.as_ref().is_some_and(|g| g.h == h) => self.lacher(),
+            // Libre jusqu'ici, posée sur un écran qui a une mosaïque.
+            EVENT_SYSTEM_MOVESIZEEND if !suivie => self.relire_bientot(20),
             EVENT_OBJECT_LOCATIONCHANGE if suivie => {
                 if self.geste.as_ref().is_some_and(|g| g.h == h) {
                     self.suivre_souris();
@@ -808,6 +827,17 @@ impl Etat {
         // Un écran débranché : ses fenêtres vont où Windows les a mises.
         let perdues: Vec<isize> = self.suivies.iter().filter(|(_, s)| !self.ecrans.iter().any(|e| e.cle == s.lieu.0)).map(|x| *x.0).collect();
         perdues.into_iter().for_each(|h| self.demenager(h));
+        // Un écran ou un bureau qu'on ne veut plus : ses fenêtres retournent où elles étaient.
+        let dehors: Vec<isize> = self.suivies.iter().filter(|(_, s)| !admis(&s.lieu, &c)).map(|x| *x.0).collect();
+        for h in dehors {
+            let (origine, cle) = (self.suivies[&h].origine, self.suivies[&h].lieu.0.clone());
+            self.oublier(h);
+            // (Pas si c'était sur un autre écran : elle reste sur le sien.)
+            let avant = unsafe { MonitorFromRect(&origine.rcNormalPosition, MONITOR_DEFAULTTONEAREST) };
+            if self.ecrans.iter().any(|e| e.cle == cle && e.hmon == avant) {
+                remettre(h, &origine);
+            }
+        }
         self.synchroniser();
     }
 
@@ -967,6 +997,9 @@ impl Etat {
         let c = config::get();
         let e = self.ecrans.iter().find(|e| zone(&e.rect).contient(x, y))?;
         let l = (e.cle.clone(), self.suivies.get(&h)?.lieu.1);
+        if !admis(&l, &c) {
+            return None;
+        }
         let (tout, ecart) = espace(e, &c);
         let mut a = self.arbres.get(&l).cloned().unwrap_or_default();
         let cible = a.placer(tout, ecart).into_iter().find(|(_, z)| z.contient(x, y));
@@ -986,6 +1019,10 @@ impl Etat {
         let Some(g) = &self.geste else { return };
         let (h, etire, deplacee) = (g.h, g.etire, rect(g.h) != g.depart);
         if !etire && deplacee {
+            if self.sortie(h, souris()) {
+                self.arranger(false);
+                return self.border();
+            }
             if let Some(((l, a), _)) = self.depot(souris()) {
                 if let Some(s) = self.suivies.get_mut(&h) {
                     if let Some(v) = self.arbres.get_mut(&s.lieu) {
@@ -1000,6 +1037,21 @@ impl Etat {
         }
         self.finir_geste();
         self.arranger(false);
+    }
+
+    /// Lâchée sur un écran sans mosaïque : elle y reste, libre, avec la taille qu'elle avait.
+    fn sortie(&mut self, h: isize, (x, y): (f32, f32)) -> bool {
+        let c = config::get();
+        let Some(e) = self.ecrans.iter().find(|e| zone(&e.rect).contient(x, y)) else { return false };
+        let Some(s) = self.suivies.get(&h).filter(|s| !admis(&(e.cle.clone(), s.lieu.1), &c)) else { return false };
+        let (r, o, place) = (zone(&rect(h)), zone(&s.origine.rcNormalPosition), zone(&e.travail));
+        let (w, hh) = (o.w.min(place.w), o.h.min(place.h));
+        // Son titre reste sous la souris.
+        let part = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+        self.oublier(h);
+        self.grande = None;
+        poser(h, &avec_cadre(&Zone { x: x - part * w, y: r.y.max(place.y), w, h: hh }, &[0.0; 4]));
+        true
     }
 
     fn finir_geste(&mut self) {
@@ -1048,14 +1100,7 @@ impl Etat {
         let mut l: Vec<(isize, Suivie)> = self.suivies.drain().collect();
         l.sort_by_key(|x| x.0 == active);
         for (h, s) in l {
-            unsafe {
-                if !IsWindow(hwnd(h)).as_bool() || IsIconic(hwnd(h)).as_bool() {
-                    continue;
-                }
-                // Sans changer la fenêtre active.
-                let montrer = if s.origine.showCmd == SW_SHOWMAXIMIZED.0 as u32 { SW_SHOWMAXIMIZED } else { SW_SHOWNOACTIVATE };
-                let _ = SetWindowPlacement(hwnd(h), &WINDOWPLACEMENT { flags: WPF_ASYNCWINDOWPLACEMENT, showCmd: montrer.0 as u32, ..s.origine });
-            }
+            remettre(h, &s.origine);
         }
         unsafe {
             let _ = DestroyWindow(self.apercu);
@@ -1405,6 +1450,58 @@ mod tests {
                 e.synchroniser();
                 assert_eq!(e.suivies[&m].lieu.0, ecs[0].cle);
                 config::update(|c| c.mosaique_souris = true);
+                // Plus de mosaïque sur l'écran 1 : ses fenêtres reviennent, l'écran 2 garde la sienne.
+                let pause = || std::thread::sleep(Duration::from_millis(80));
+                let origines = [x, y, z].map(|h| e.suivies[&h].origine.rcNormalPosition);
+                let sans = |k: Vec<String>| config::update(move |c| c.mosaique_sans_ecrans = k);
+                sans(vec![ecs[0].cle.clone()]);
+                e.reglages();
+                pause();
+                assert!([x, y, z, m].iter().all(|h| !e.suivies.contains_key(h)) && e.suivies.contains_key(&n));
+                assert!([x, y, z].into_iter().zip(origines).all(|(h, o)| rect(h) == o), "comme avant");
+                // La souris est sur l'écran 2 : ce qui s'ouvre y va, le reste ne bouge pas.
+                e.grande = Some(n);
+                e.synchroniser();
+                assert!(e.grande == Some(n) && !e.suivies.contains_key(&x));
+                // Tirée de l'écran 2 vers le 1 : libre, à sa taille.
+                e.grande = None;
+                e.geste = Some(Geste { h: n, depart: rect(n), etire: false });
+                let o = zone(&e.suivies[&n].origine.rcNormalPosition);
+                poser(n, &RECT { left: 300, top: 200, right: 1300, bottom: 900 });
+                pause();
+                *SOURIS_ESSAI.lock().unwrap() = Some((800.0, 210.0));
+                assert!(e.depot(souris()).is_none());
+                e.lacher();
+                pause();
+                e.synchroniser();
+                let r = zone(&rect(n));
+                assert!(!e.suivies.contains_key(&n) && r.w == o.w && r.h == o.h && r.contient(800.0, 210.0), "{r:?}");
+                // Et ramenée sur le 2 : rangée de nouveau.
+                poser(n, &la_bas);
+                pause();
+                e.evenement(EVENT_SYSTEM_MOVESIZEEND, n);
+                assert!(e.relire.take().is_some());
+                e.synchroniser();
+                assert_eq!(e.suivies[&n].lieu.0, ecs[1].cle);
+                // Une appli qui s'ouvre sur le 1 avec la souris là : laissée tranquille.
+                let q = ap.ouvrir(8);
+                let ici = rect(q);
+                e.synchroniser();
+                finir(&mut e);
+                assert!(!e.suivies.contains_key(&q) && rect(q) == ici);
+                unsafe { PostMessageW(hwnd(q), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+                attendre("fermée", || unsafe { !IsWindow(hwnd(q)).as_bool() });
+                // Plus de mosaïque sur ce bureau : nulle part ; puis partout de nouveau.
+                let bureau = crate::bureaux::cle(e.suivies[&n].lieu.1);
+                sans(vec![]);
+                config::update(|c| c.mosaique_sans_bureaux = vec![bureau]);
+                e.reglages();
+                assert!(e.suivies.is_empty() && e.arbres.is_empty());
+                config::update(|c| c.mosaique_sans_bureaux.clear());
+                e.reglages();
+                finir(&mut e);
+                assert!([x, y, z, n, m].into_iter().all(|h| e.suivies.contains_key(&h) && place(h, e.suivies[&h].but)));
+                *SOURIS_ESSAI.lock().unwrap() = Some(milieu(&ecs[0].rect));
                 for h in [n, m] {
                     unsafe { PostMessageW(hwnd(h), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
                     attendre("fermée", || unsafe { !IsWindow(hwnd(h)).as_bool() });

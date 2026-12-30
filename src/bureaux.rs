@@ -33,6 +33,11 @@ pub struct Bureau {
     pub fond: Option<PathBuf>,
 }
 
+/// Son identifiant, comme on le garde dans les réglages.
+pub fn cle(id: u128) -> String {
+    format!("{id:032x}")
+}
+
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Etat {
     pub liste: Vec<Bureau>,

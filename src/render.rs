@@ -227,6 +227,32 @@ impl Canvas {
         }
     }
 
+    /// Un arc aux bouts arrondis, qui part du haut et tourne comme une montre. `part` : 1 = le tour.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arc(&mut self, cx: f32, cy: f32, r: f32, w: f32, part: f32, rgb: [u8; 3], a: f32) {
+        use std::f32::consts::TAU;
+        let fin = part.clamp(0.0, 1.0) * TAU;
+        let (demi, bord) = (w / 2.0, r + w / 2.0 + 1.0);
+        let bout = |t: f32| (cx + r * t.sin(), cy - r * t.cos());
+        let bouts = [bout(0.0), bout(fin)];
+        for yy in ((cy - bord).floor() as i32).max(0)..((cy + bord).ceil() as i32).min(self.h) {
+            for xx in ((cx - bord).floor() as i32).max(0)..((cx + bord).ceil() as i32).min(self.w) {
+                let (px, py) = (xx as f32 + 0.5, yy as f32 + 0.5);
+                let (dx, dy) = (px - cx, py - cy);
+                let d2 = dx * dx + dy * dy;
+                if d2 > bord * bord || d2 < (r - demi - 1.0).max(0.0).powi(2) {
+                    continue;
+                }
+                let dedans = part >= 1.0 || dx.atan2(-dy).rem_euclid(TAU) <= fin;
+                let d = if dedans { (d2.sqrt() - r).abs() } else { bouts.iter().map(|b| (px - b.0).hypot(py - b.1)).fold(f32::MAX, f32::min) };
+                let cov = (demi - d + 0.5).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend(xx, yy, rgb, a * cov);
+                }
+            }
+        }
+    }
+
     /// Dessine une image en la redimensionnant (bilinéaire) vers `size` × `size`.
     pub fn draw_image(&mut self, img: &Image, x: i32, y: i32, size: i32, op: f32, clip: &dyn Fn(i32, i32) -> bool) {
         if img.w == 0 || img.h == 0 || size <= 0 {

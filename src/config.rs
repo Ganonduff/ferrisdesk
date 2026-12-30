@@ -62,6 +62,17 @@ pub enum Theme {
     Clair,
 }
 
+/// Où la recherche continue sur le web.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum MoteurWeb {
+    Aucun,
+    Google,
+    Bing,
+    DuckDuckGo,
+    Qwant,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum TailleIcones {
@@ -279,6 +290,8 @@ pub struct Config {
     /// Chaque nouvelle notification s'annonce quelques secondes dans l'îlot replié.
     pub ilot_notif_annonce: bool,
     pub ilot_batterie: bool,
+    /// Un signe quand une appli se sert du micro ou de la caméra (voir temoin.rs).
+    pub ilot_temoin: bool,
     /// La molette sur l'îlot change le volume.
     pub ilot_molette: bool,
     /// L'îlot se réduit en fine ligne et revient quand la souris s'approche.
@@ -394,6 +407,7 @@ pub struct Config {
     pub lanceur_fichiers: bool,
     /// Y compris sur les lecteurs réseau.
     pub lanceur_reseau: bool,
+    pub lanceur_web: MoteurWeb,
     /// Applis épinglées en haut, et groupes rangés parmi les autres applis.
     pub lanceur_epingles: Vec<String>,
     pub lanceur_groupes: Vec<crate::lanceur::Groupe>,
@@ -413,6 +427,10 @@ pub struct Config {
     pub mosaique_souris: bool,
     /// Applis (nom du .exe) qu'on ne range jamais.
     pub mosaique_exclues: Vec<String>,
+    /// Écrans (`Ecran::cle`) et bureaux virtuels (identifiant de Windows) où l'on ne range rien.
+    /// Un nouveau est donc rangé.
+    pub mosaique_sans_ecrans: Vec<String>,
+    pub mosaique_sans_bureaux: Vec<String>,
     /// L'alignement de la barre des tâches avant qu'on y touche (voir demarrer.rs), 0 = intact.
     pub demarrer_origine: u32,
     /// La Corbeille a été cachée du bureau depuis le dock (remontrée quand Ferrisdesk se ferme).
@@ -432,6 +450,8 @@ pub struct Config {
     pub dock_heure: bool,
     /// Zone de notification dans le dock ; sinon dans un onglet de l'îlot.
     pub dock_zone: bool,
+    /// La langue du clavier à côté du volume, s'il y en a plusieurs.
+    pub dock_langue: bool,
     /// Un îlot sur chaque écran.
     pub ilot_tous_ecrans: bool,
 
@@ -514,6 +534,7 @@ impl Default for Config {
             ilot_notifs: true,
             ilot_notif_annonce: true,
             ilot_batterie: true,
+            ilot_temoin: true,
             ilot_molette: true,
             ilot_ligne: false,
             ilot_plein_ecran: true,
@@ -575,6 +596,7 @@ impl Default for Config {
             lanceur_taille: TailleIcones::Moyenne,
             lanceur_fichiers: true,
             lanceur_reseau: true,
+            lanceur_web: MoteurWeb::Google,
             lanceur_epingles: Vec::new(),
             lanceur_groupes: Vec::new(),
             lanceur_masquees: Vec::new(),
@@ -585,6 +607,8 @@ impl Default for Config {
             mosaique_bord: true,
             mosaique_souris: true,
             mosaique_exclues: Vec::new(),
+            mosaique_sans_ecrans: Vec::new(),
+            mosaique_sans_bureaux: Vec::new(),
             demarrer_origine: 0,
             corbeille_cachee: false,
             dock_tous_ecrans: true,
@@ -595,6 +619,7 @@ impl Default for Config {
             dock_pastilles: true,
             dock_heure: true,
             dock_zone: true,
+            dock_langue: true,
             ilot_tous_ecrans: true,
             menu_bureau: true,
             menus_verre: true,

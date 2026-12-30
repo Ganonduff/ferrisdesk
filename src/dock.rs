@@ -52,6 +52,29 @@ use crate::pile;
 use crate::pastilles::{self, Pastille};
 use crate::enclos::{show_menu_en, Entry};
 
+/// Les claviers installés, au choix.
+fn choisir_langue() {
+    let Some(hwnd) = with(|d| d.hwnd) else { return };
+    // Avant le menu, qui passe devant.
+    let cible = crate::clavier::cible();
+    let actuel = crate::clavier::actuel();
+    let l: Vec<_> = crate::clavier::liste().into_iter().map(crate::clavier::decrire).collect();
+    let mut m: Vec<Entry> = l.iter().enumerate().map(|(i, c)| Entry::Item(100 + i as u32, &c.nom, c.hkl == actuel)).collect();
+    m.push(Entry::Sep);
+    m.push(Entry::Item(1, tr("Réglages de langue de Windows…", "Windows language settings…"), false));
+    m.push(Entry::Item(9, tr("Réglages du dock…", "Dock settings…"), false));
+    match show_menu_bas(hwnd, &m) {
+        1 => extras::open_uri(w!("ms-settings:regionlanguage")),
+        9 => reglages::open_tab(reglages::onglet::DOCK),
+        n if n >= 100 => {
+            if let (Some(c), Some(h)) = (l.get(n as usize - 100), cible) {
+                crate::clavier::changer(h, c.hkl);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Menu du dock : s'ouvre à côté de l'icône (même agrandie par la loupe), et la loupe
 /// reste en place tant que le menu est ouvert.
 fn show_menu_bas(hwnd: HWND, entries: &[Entry]) -> u32 {
@@ -156,6 +179,8 @@ enum Kind {
     TrayChevron,
     TrayNet,
     TrayVol,
+    /// Langue du clavier (« FRA »).
+    TrayLangue(String),
     TrayClock,
     ShowDesktop,
 }
@@ -166,6 +191,7 @@ impl Kind {
         match self {
             Kind::TrayClock if vertical => 0.72,
             Kind::TrayChevron | Kind::TrayNet | Kind::TrayVol => 0.55,
+            Kind::TrayLangue(_) => 0.72,
             Kind::TrayClock => 1.45,
             Kind::Perf(_, l) => *l,
             Kind::ShowDesktop => 0.22,
@@ -240,6 +266,8 @@ struct Dock {
     /// Son fond, là où va le verre flou (voir verre.rs).
     forme: Option<crate::verre::Forme>,
     perf_timer: bool,
+    /// Les cercles et les chiffres dessinés en dernier par `animer_perf`.
+    perf_montre: ([u16; 7], String),
     hwnd: HWND,
     /// Y a-t-il un dock sur plusieurs écrans ?
     plusieurs: bool,
@@ -283,6 +311,7 @@ struct Dock {
     ressort: Option<(String, Vec<HWND>, usize)>,
     /// Applis gardées déjà lues : réglages d'alors, quand, chemins et identités.
     gardees: Option<(Arc<config::Config>, Instant, Vec<(String, String)>)>,
+    clavier: Option<crate::clavier::Clavier>,
     /// Dernière image des tuiles de performances.
     anime: Option<Instant>,
     /// Ce qui est à l'écran : réglages d'alors, et empreinte de tout ce qui se voit.
@@ -988,6 +1017,7 @@ impl Dock {
             gardees: None,
             montre: None,
             anime: None,
+            clavier: None,
             dossiers: HashMap::new(),
             menu: false,
             maximisee: false,
@@ -995,6 +1025,7 @@ impl Dock {
             fonds: Vec::new(),
             forme: None,
             perf_timer: false,
+            perf_montre: Default::default(),
         }
     }
 
@@ -1172,7 +1203,9 @@ impl Dock {
         self.tuiles.clear();
         if cfg.dock_perf {
             crate::sysinfo::start_perf();
-            self.tuiles = perf::tuiles(&cfg.perf_mesures, &crate::sysinfo::perf());
+            let p = crate::sysinfo::perf();
+            perf::avancer(&p);
+            self.tuiles = perf::tuiles(&cfg.perf_mesures, &p);
             let v = self.cote.vertical();
             items.extend(self.tuiles.iter().enumerate().map(|(i, t)| Item::new(Kind::Perf(i, if v { t.hauteur() } else { t.largeur() }), t.bulle(), None)));
         }
@@ -1191,6 +1224,15 @@ impl Dock {
             items.push(Item::new(Kind::TrayNet, tr("Réseau", "Network"), None));
             let vol = media::volume().map(|(v, m)| if m { tr("Son coupé", "Muted").to_string() } else { format!("Volume {:.0} %", v * 100.0) }).unwrap_or_default();
             items.push(Item::new(Kind::TrayVol, vol, None));
+            if cfg.dock_langue && crate::clavier::liste().len() > 1 {
+                let k = crate::clavier::actuel();
+                if self.clavier.as_ref().is_none_or(|c| c.hkl != k) {
+                    self.clavier = Some(crate::clavier::decrire(k));
+                }
+                if let Some(c) = &self.clavier {
+                    items.push(Item::new(Kind::TrayLangue(c.court.clone()), c.nom.clone(), None));
+                }
+            }
         }
         if replacing() {
             if heure_ici() {
@@ -1347,7 +1389,13 @@ impl Dock {
         if self.timer_on || self.fonds.is_empty() || self.hidden_fs || self.hide_t > 0.02 || self.glisse.is_some() {
             return; // caché, ou déjà redessiné en entier
         }
+        // Des cercles immobiles et les mêmes chiffres : rien à redessiner.
         perf::avancer(&crate::sysinfo::perf());
+        let vu = (perf::etat(), self.tuiles.iter().map(|t| t.texte(" ")).collect::<Vec<_>>().join("|"));
+        if vu == self.perf_montre {
+            return;
+        }
+        self.perf_montre = vu;
         let b = self.taille();
         let fg = self.look().fg;
         let larg = self.canvas.w;
@@ -1654,6 +1702,11 @@ impl Dock {
                 Kind::TrayVol => {
                     let mute = media::volume().is_some_and(|v| v.1);
                     self.glyph(if mute { '\u{E74F}' } else { '\u{E767}' }, zx, zy, b * 0.3, white, 0.95);
+                }
+                Kind::TrayLangue(t) => {
+                    let fs = b * 0.235;
+                    let tw = self.text.measure(t, fs);
+                    self.text.draw(&mut self.canvas, zx - tw / 2.0, zy - self.text.ascent(fs) * 0.64, t, fs, white, 0.95, &all);
                 }
                 Kind::TrayClock => {
                     let (time, date) = self.clock.split_once('|').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
@@ -2088,6 +2141,7 @@ fn click(hwnd: HWND, i: usize) {
                 panneau::basculer(genre, ax, ay);
             }
         }
+        Kind::TrayLangue(_) => choisir_langue(),
         Kind::ShowDesktop => extras::keys(&[VK_WIN, b'D' as u16]),
         Kind::App { path, wins, ailleurs, .. } => {
             if let (true, Some(h)) = (wins.is_empty(), ailleurs.first()) {
@@ -2308,6 +2362,7 @@ fn menu(hwnd: HWND, i: usize) {
                 _ => {}
             }
         }
+        Kind::TrayLangue(_) => choisir_langue(),
         Kind::TrayClock => {
             e.push((4, tr("Régler la date et l'heure", "Adjust date and time").into(), false));
             e.push((0, String::new(), false));
@@ -2696,7 +2751,7 @@ pub(crate) mod tests {
         d.items.insert(n + 1, Item::new(Kind::Trash, "Recycle Bin", None));
         d.tuiles = perf::tuiles(&config::get().perf_mesures, mesures);
         d.items.extend(d.tuiles.iter().enumerate().map(|(i, t)| Item::new(Kind::Perf(i, t.largeur()), t.bulle(), None)));
-        for k in [Kind::TrayChevron, Kind::TrayNet, Kind::TrayVol, Kind::ShowDesktop] {
+        for k in [Kind::TrayChevron, Kind::TrayNet, Kind::TrayVol, Kind::TrayLangue("FRA".into()), Kind::ShowDesktop] {
             d.items.push(Item::new(k, "", None));
         }
         d.draw();
@@ -3481,7 +3536,7 @@ pub(crate) mod tests {
             mesurer("draw_si_change", 1.0, &mut || d.draw_si_change());
             for (n, t) in d.tuiles.clone().iter().enumerate() {
                 let mut c = Canvas::new(200, 100);
-                mesurer(&format!("  icône {n} {}", t.nom), 0.0, &mut || perf::icone(&mut c, t, 50.0, 50.0, 40.0, [255; 3], 1.0));
+                mesurer(&format!("  icône {n} {}", t.nom), 0.0, &mut || perf::icone(&mut c, &mut d.text, t, 50.0, 50.0, 40.0, [255; 3], 1.0));
                 mesurer("  avec son texte", 0.0, &mut || perf::tuile_dock(&mut c, &mut d.text, t, 10.0, 50.0, 72.0, [255; 3]));
             }
             mesurer("animer_perf (sans présenter)", 20.0, &mut || d.animer_perf());

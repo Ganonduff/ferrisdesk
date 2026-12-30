@@ -208,10 +208,54 @@ impl Critere {
     }
 }
 
-/// Les applis qui répondent à cette recherche, les plus proches d'abord.
+/// Combien de fautes séparent ce qui est tapé (`m`) du début de ce mot : une lettre en trop,
+/// oubliée, changée, ou deux lettres inversées.
+fn fautes(m: &[char], mot: &[char]) -> usize {
+    let mut avant: Vec<usize> = Vec::new();
+    let mut ligne: Vec<usize> = (0..=mot.len()).collect();
+    for i in 1..=m.len() {
+        let mut neuve = vec![i; mot.len() + 1];
+        for j in 1..=mot.len() {
+            neuve[j] = (ligne[j - 1] + (m[i - 1] != mot[j - 1]) as usize).min(ligne[j] + 1).min(neuve[j - 1] + 1);
+            if i > 1 && j > 1 && m[i - 1] == mot[j - 2] && m[i - 2] == mot[j - 1] {
+                neuve[j] = neuve[j].min(avant[j - 2] + 1);
+            }
+        }
+        avant = std::mem::replace(&mut ligne, neuve);
+    }
+    // Le mot n'est peut-être pas fini : la suite ne compte pas.
+    ligne.into_iter().min().unwrap_or(0)
+}
+
+/// Le nombre de fautes de toute la recherche, ou rien si elle est trop loin de ce nom.
+fn a_peu_pres(c: &Critere, cle: &str) -> Option<usize> {
+    let siens: Vec<Vec<char>> = cle.split(|c: char| !c.is_alphanumeric()).filter(|m| !m.is_empty()).map(|m| m.chars().collect()).collect();
+    let mut total = 0;
+    for m in &c.mots {
+        if cle.contains(m.as_str()) {
+            continue;
+        }
+        let m: Vec<char> = m.chars().collect();
+        // Trop court, tout se ressemble.
+        let permis = match m.len() {
+            0..=3 => return None,
+            4..=7 => 1,
+            _ => 2,
+        };
+        // La première lettre est presque toujours la bonne, ou inversée avec la suivante.
+        total += siens.iter().filter(|s| m[..2].contains(&s[0])).map(|s| fautes(&m, s)).min().filter(|n| *n <= permis)?;
+    }
+    Some(total)
+}
+
+/// Les applis qui répondent à cette recherche, les plus proches d'abord. Si aucune ne répond,
+/// celles dont le nom y ressemble à une faute de frappe près.
 pub fn chercher(applis: &[Appli], recherche: &str) -> Vec<Appli> {
     let Some(c) = Critere::nouveau(recherche) else { return Vec::new() };
     let mut v: Vec<(u8, &Appli)> = applis.iter().filter_map(|a| c.rang(&a.cle).map(|r| (r, a))).collect();
+    if v.is_empty() {
+        v = applis.iter().filter_map(|a| a_peu_pres(&c, &a.cle).map(|n| (n as u8, a))).collect();
+    }
     v.sort_by_key(|x| x.0); // (tri stable : l'ordre alphabétique reste)
     v.into_iter().map(|x| x.1.clone()).collect()
 }
@@ -233,6 +277,20 @@ pub fn programme(id: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn fautes_de_frappe() {
+        let l: Vec<Appli> = ["Google Chrome", "Calculatrice", "Visual Studio Code", "Firefox", "Paint", "Steam", "Éditeur de code", "Spotify"].map(appli).into();
+        let noms = |t: &str| chercher(&l, t).into_iter().map(|a| a.nom).collect::<Vec<_>>();
+        for (t, n) in [("chorme", "Google Chrome"), ("chrme", "Google Chrome"), ("hcrome", "Google Chrome"), ("calculatirce", "Calculatrice"), ("claculat", "Calculatrice"), ("visaul code", "Visual Studio Code"), ("fierfox", "Firefox"), ("stema", "Steam"), ("spotfy", "Spotify"), ("editeru", "Éditeur de code")] {
+            assert_eq!(noms(t).first().map(String::as_str), Some(n), "{t}");
+        }
+        // Une vraie réponse passe avant, et seule.
+        assert_eq!(noms("pain"), ["Paint"]);
+        for t in ["zzzz", "pan", "facture", "document"] {
+            assert!(noms(t).is_empty(), "{t} : {:?}", noms(t));
+        }
+    }
 
     pub(crate) fn appli(nom: &str) -> Appli {
         Appli { id: format!("Demo.{}", nom.replace(' ', "")), nom: nom.into(), cle: simplifier(nom) }

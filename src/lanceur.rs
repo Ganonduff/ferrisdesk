@@ -26,9 +26,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::applis::{self, Appli};
-use crate::config::{self, Config, Effet, TailleIcones};
+use crate::config::{self, Config, Effet, MoteurWeb, TailleIcones};
 use crate::enclos::{self, Entry};
-use crate::i18n::tr;
+use crate::i18n::{langue, tr};
 use crate::render::{Canvas, Text};
 use crate::recherche::{self, Genre, Trouve};
 use crate::{bureau, dock, ecrans, extras, ilot, journal, reglages, stash, Surface};
@@ -65,6 +65,8 @@ enum Act {
     Effacer,
     /// Continuer la recherche dans l'Explorateur.
     Fichiers,
+    /// Et sur le web, dans le navigateur.
+    Web,
     Dossiers,
     Parametres,
     Personnaliser,
@@ -86,6 +88,8 @@ enum Lieu {
     Groupe(usize, usize),
     /// Un fichier, un dossier ou un programme trouvé par la recherche : `Tuile::id` est son chemin.
     Trouve,
+    /// Le résultat d'un calcul : `Tuile::id` est ce qui sera copié.
+    Calcul,
 }
 
 /// Une appli dessinée, ou un groupe.
@@ -323,7 +327,7 @@ fn deposer(c: &mut Config, id: &str, de: Lieu, vers: &Cible, nom: String) -> Opt
         Cible::Avec(_) | Cible::Liste => match de {
             Lieu::Epinglee(_) => c.lanceur_epingles.retain(|a| a != id),
             Lieu::Groupe(..) => sortir(c),
-            Lieu::Liste | Lieu::Trouve => {}
+            Lieu::Liste | Lieu::Trouve | Lieu::Calcul => {}
         },
     }
     None
@@ -458,10 +462,16 @@ impl Vue {
         let place = |x0: f32, y: f32, n: usize, i: usize| (x0 + (i % n) as f32 * cw, y + (i / n) as f32 * ch, cw, ch);
         if self.cherche() {
             // Toutes les applis, même celles des groupes. Peu de résultats : au milieu.
+            let mut y = 10.0 * s;
+            if let Some(r) = crate::calcul::calculer(&self.recherche, langue()) {
+                let w = (440.0 * s).min(large);
+                self.tuiles.push(Tuile { id: r.copie, nom: r.montre, lieu: Lieu::Calcul, groupe: None, r: (self.libre.0 + (self.libre.2 - w) / 2.0, y, w, 72.0 * s), cadre: false });
+                y += 84.0 * s;
+            }
             let l = applis::chercher(&liste, &self.recherche);
             let x = x0 + n.saturating_sub(l.len()) as f32 * cw / 2.0;
-            self.tuiles.extend(l.iter().enumerate().map(|(i, a)| Tuile { id: a.id.clone(), nom: a.nom.clone(), lieu: Lieu::Liste, groupe: None, r: place(x, 10.0 * s, n, i), cadre: false }));
-            let bas = self.ranger_trouves(x0, n as f32 * cw, 10.0 * s + l.len().div_ceil(n) as f32 * ch);
+            self.tuiles.extend(l.iter().enumerate().map(|(i, a)| Tuile { id: a.id.clone(), nom: a.nom.clone(), lieu: Lieu::Liste, groupe: None, r: place(x, y, n, i), cadre: false }));
+            let bas = self.ranger_trouves(x0, n as f32 * cw, y + l.len().div_ceil(n) as f32 * ch);
             self.total = bas + 70.0 * s;
             return bas;
         }
@@ -667,14 +677,21 @@ impl Vue {
             // Sous les résultats : la même recherche dans l'Explorateur.
             let t = tr("Continuer dans l'Explorateur", "Continue in File Explorer").to_string();
             let (tw, mut y) = (self.text.measure(&t, 13.5 * s) + 58.0 * s, repere + 14.0 * s);
+            let web = moteur(c.lanceur_web).map(|(nom, _)| format!("{} {nom}", tr("Chercher avec", "Search with")));
+            let ww = web.as_ref().map_or(0.0, |t| self.text.measure(t, 13.5 * s) + 58.0 * s);
+            let ecart = if web.is_some() { 10.0 * s } else { 0.0 };
             if self.tuiles.is_empty() {
                 let t = if self.cherche_encore { tr("Recherche…", "Searching…") } else { tr("Aucun résultat", "No results") };
                 let tw = self.text.measure(t, 15.0 * s);
                 self.text.draw(&mut self.contenu, self.libre.0 + (self.libre.2 - tw) / 2.0, y - d + 30.0 * s, t, 15.0 * s, fg, 0.7, &tout);
                 y += 74.0 * s;
             }
-            let r = (self.libre.0 + (self.libre.2 - tw) / 2.0, y, tw, 38.0 * s);
+            let mut r = (self.libre.0 + (self.libre.2 - tw - ww - ecart) / 2.0, y, tw, 38.0 * s);
             self.pastille(zone(r), (r.0, r.1 - d, r.2, r.3), Act::Fichiers, '\u{E8B7}', &t, fg);
+            if let Some(t) = web {
+                r = (r.0 + tw + ecart, y, ww, r.3);
+                self.pastille(zone(r), (r.0, r.1 - d, r.2, r.3), Act::Web, '\u{E774}', &t, fg);
+            }
             if self.cherche_encore && !self.tuiles.is_empty() {
                 self.text.draw(&mut self.contenu, r.0 + r.2 + 16.0 * s, r.1 - d + 10.0 * s, tr("Recherche…", "Searching…"), 13.0 * s, fg, 0.55, &tout);
             }
@@ -797,6 +814,17 @@ impl Vue {
         });
         if t.lieu == Lieu::Trouve {
             return self.ligne(&t, y, survol, choisie, fg);
+        }
+        if t.lieu == Lieu::Calcul {
+            let r = (t.r.0, y, t.r.2, t.r.3);
+            self.contenu.fill_round_rect(r.0, r.1, r.2, r.3, 14.0 * s, fg, if choisie || survol { 0.18 } else { 0.10 });
+            Self::glyphe(&mut self.icons, &mut self.contenu, '\u{E8EF}', r.0 + 30.0 * s, r.1 + r.3 / 2.0, 20.0 * s, fg, 0.8);
+            let (tx, max) = (r.0 + 58.0 * s, r.2 - 74.0 * s);
+            let nom = raccourcir(&mut self.bold, &format!("= {}", t.nom), 24.0 * s, max);
+            self.bold.draw(&mut self.contenu, tx, r.1 + 9.0 * s, &nom, 24.0 * s, fg, 1.0, &tout);
+            let aide = if choisie { tr("Entrée ou clic : copier le résultat", "Enter or click: copy the result") } else { tr("Clic : copier le résultat", "Click: copy the result") };
+            self.text.draw(&mut self.contenu, tx, r.1 + 45.0 * s, aide, 12.0 * s, fg, 0.6, &tout);
+            return;
         }
         let k = &mut self.contenu;
         if let Some(g) = t.groupe {
@@ -1254,6 +1282,12 @@ fn agir(a: Act) {
                 fermer();
                 stash::open(Path::new(&t.id));
             }
+            Some(t) if t.lieu == Lieu::Calcul => {
+                if let Some(h) = with(|v| v.hwnd) {
+                    extras::copier(h, t.id);
+                }
+                fermer();
+            }
             Some(t) => lancer(&t.id),
             None => {}
         },
@@ -1286,6 +1320,13 @@ fn agir(a: Act) {
             fermer();
             bureau::ouvrir(&adresse_recherche(&t), "");
         }
+        Act::Web => {
+            let t = with(|v| v.recherche.trim().to_string()).unwrap_or_default();
+            if let Some((_, adresse)) = moteur(config::get().lanceur_web).filter(|_| !t.is_empty()) {
+                fermer();
+                bureau::ouvrir(&format!("{adresse}{}", coder(&t)), "");
+            }
+        }
         Act::Dossiers => {
             fermer();
             extras::run("explorer.exe");
@@ -1304,8 +1345,22 @@ fn agir(a: Act) {
 
 /// La recherche de fichiers de l'Explorateur.
 fn adresse_recherche(t: &str) -> String {
-    let code: String = t.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-    format!("search-ms:query={code}")
+    format!("search-ms:query={}", coder(t))
+}
+
+fn coder(t: &str) -> String {
+    t.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Son nom, et l'adresse à compléter par ce qu'on cherche.
+fn moteur(m: MoteurWeb) -> Option<(&'static str, &'static str)> {
+    match m {
+        MoteurWeb::Aucun => None,
+        MoteurWeb::Google => Some(("Google", "https://www.google.com/search?q=")),
+        MoteurWeb::Bing => Some(("Bing", "https://www.bing.com/search?q=")),
+        MoteurWeb::DuckDuckGo => Some(("DuckDuckGo", "https://duckduckgo.com/?q=")),
+        MoteurWeb::Qwant => Some(("Qwant", "https://www.qwant.com/?q=")),
+    }
 }
 
 fn menu_appli(i: usize) {
@@ -1315,6 +1370,9 @@ fn menu_appli(i: usize) {
     }
     if t.lieu == Lieu::Trouve {
         return menu_trouve(h, &t, &ecran);
+    }
+    if t.lieu == Lieu::Calcul {
+        return;
     }
     let c = config::get();
     let sien = c.lanceur_groupes.iter().position(|g| g.applis.contains(&t.id));
@@ -1574,6 +1632,12 @@ fn touche(hwnd: HWND, k: VIRTUAL_KEY) -> bool {
                 v.dessiner();
             });
         }
+        // Ctrl + Entrée : sur le web.
+        VK_RETURN if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
+            if with(|v| v.cherche()) == Some(true) {
+                plus_tard(hwnd, Act::Web, false);
+            }
+        }
         VK_RETURN => {
             let i = with(|v| v.choisie.or((v.cherche() && !v.tuiles.is_empty()).then_some(0))).flatten();
             match i {
@@ -1704,7 +1768,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     if let Some((Act::Tuile(i), x0, y0)) = v.appui {
                         if v.glisse.is_none() && wp.0 & 1 != 0 && (x - x0).abs().max((y - y0).abs()) > 7.0 * v.s {
                             // On emporte l'appli ; on revient à la page si on cherchait.
-                            if let Some(t) = v.tuiles.get(i).cloned().filter(|t| t.groupe.is_none() && t.lieu != Lieu::Trouve) {
+                            if let Some(t) = v.tuiles.get(i).cloned().filter(|t| t.groupe.is_none() && !matches!(t.lieu, Lieu::Trouve | Lieu::Calcul)) {
                                 v.finir_renommer(true);
                                 let vers = match t.lieu {
                                     Lieu::Groupe(g, i) if t.cadre => Cible::Place(g, i),
@@ -2001,6 +2065,7 @@ pub(crate) mod tests {
 
     #[test]
     fn recherche_de_fichiers() {
+        assert_eq!(moteur(MoteurWeb::Qwant).unwrap().1.to_string() + &coder("a&b=é"), "https://www.qwant.com/?q=a%26b%3D%C3%A9");
         assert_eq!(adresse_recherche("été & co"), "search-ms:query=%C3%A9t%C3%A9%20%26%20co");
     }
 
@@ -2146,6 +2211,13 @@ pub(crate) mod tests {
         (v.trouves, v.cherche_encore, v.choisie) = (Default::default(), false, None);
         v.recherche = "zzz".into();
         photo(&mut v, "lanceur_rien");
+        v.recherche = "125*1,2+1000".into();
+        photo(&mut v, "lanceur_calcul");
+        assert_eq!((v.tuiles.len(), v.tuiles[0].lieu, v.tuiles[0].id.as_str()), (1, Lieu::Calcul, "1150"));
+        assert!(v.zones.iter().any(|z| z.1 == Act::Web));
+        v.recherche = "terminla".into();
+        photo(&mut v, "lanceur_faute");
+        assert_eq!(v.tuiles[0].nom, "Terminal");
         // Petit écran, grandes icônes, clair, un groupe plein à craquer.
         config::update(|c| {
             (c.lanceur_taille, c.lanceur_couleur, c.lanceur_opacite) = (TailleIcones::Grande, Couleur::Clair, 80);

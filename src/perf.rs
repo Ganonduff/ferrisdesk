@@ -1,5 +1,5 @@
 //! Affichage des performances du PC, partagé par le dock, l'îlot et le widget :
-//! choix des mesures, textes et petites icônes animées.
+//! choix des mesures, textes et jauges en cercle.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -80,12 +80,13 @@ pub enum Icone {
     Reseau(bool, bool),
 }
 
-/// Une case d'affichage : une icône et une ou deux valeurs.
+/// Une case d'affichage : une jauge en cercle et une ou deux valeurs.
 #[derive(Clone)]
 pub struct Tuile {
     pub icone: Icone,
-    /// Nom complet (bulle du dock, widget).
+    /// Nom complet (bulle du dock, widget), et le court, à côté du cercle.
     pub nom: &'static str,
+    pub court: &'static str,
     /// Texte, et température en °C si c'en est une (pour la colorer).
     pub lignes: Vec<(String, Option<f32>)>,
     /// Remplissage, de 0 à 1.
@@ -128,18 +129,19 @@ pub fn tuiles(choix: &[Mesure], p: &Perf) -> Vec<Tuile> {
         let mut lignes = Vec::new();
         lignes.extend(usage.map(|u| (format!("{u:.0} %"), None)));
         lignes.extend(temp.map(|t| (format!("{t:.0}°"), Some(t))));
+        let court = if icone == Icone::Cpu { "CPU" } else { "GPU" };
         match (usage, temp) {
-            (Some(u), _) => out.push(Tuile { icone, nom, lignes, part: u / 100.0, hist: pct(hist) }),
-            (None, Some(t)) => out.push(Tuile { icone: Icone::Thermometre, nom, lignes, part: (t - 25.0) / 75.0, hist: Vec::new() }),
+            (Some(u), _) => out.push(Tuile { icone, nom, court, lignes, part: u / 100.0, hist: pct(hist) }),
+            (None, Some(t)) => out.push(Tuile { icone: Icone::Thermometre, nom, court, lignes, part: (t - 25.0) / 75.0, hist: Vec::new() }),
             _ => {}
         }
     }
     if voulu(Mesure::Ram) {
-        out.push(Tuile { icone: Icone::Ram, nom: tr("Mémoire", "Memory"), lignes: vec![(format!("{:.0} %", p.ram), None), (gigas(p.ram_used_gb), None)], part: p.ram / 100.0, hist: pct(&p.ram_hist) });
+        out.push(Tuile { icone: Icone::Ram, nom: tr("Mémoire", "Memory"), court: "RAM", lignes: vec![(format!("{:.0} %", p.ram), None), (gigas(p.ram_used_gb), None)], part: p.ram / 100.0, hist: pct(&p.ram_hist) });
     }
     if let (true, Some(u), Some(t)) = (voulu(Mesure::Vram), p.vram_used_gb, p.vram_total_gb) {
         let part = if t > 0.0 { u / t } else { 0.0 };
-        out.push(Tuile { icone: Icone::Vram, nom: tr("Mémoire vidéo", "Video memory"), lignes: vec![(format!("{:.0} %", part * 100.0), None), (gigas(u), None)], part, hist: pct(&p.vram_hist) });
+        out.push(Tuile { icone: Icone::Vram, nom: tr("Mémoire vidéo", "Video memory"), court: "VRAM", lignes: vec![(format!("{:.0} %", part * 100.0), None), (gigas(u), None)], part, hist: pct(&p.vram_hist) });
     }
     let (r, e) = (voulu(Mesure::Reception), voulu(Mesure::Envoi));
     if r || e {
@@ -148,7 +150,7 @@ pub fn tuiles(choix: &[Mesure], p: &Perf) -> Vec<Tuile> {
         lignes.extend(e.then(|| (format!("↑ {}", vitesse(p.envoye)), None)));
         // Pas de maximum connu : le graphique s'adapte au plus haut de la minute (au moins 1 Mo/s).
         let max = p.net_hist.iter().copied().fold(1_000_000.0, f32::max);
-        out.push(Tuile { icone: Icone::Reseau(r, e), nom: tr("Réseau", "Network"), lignes, part: 0.0, hist: p.net_hist.iter().map(|v| v / max).collect() });
+        out.push(Tuile { icone: Icone::Reseau(r, e), nom: tr("Réseau", "Network"), court: "", lignes, part: 0.0, hist: p.net_hist.iter().map(|v| v / max).collect() });
     }
     for t in &mut out {
         t.part = t.part.clamp(0.0, 1.0);
@@ -191,178 +193,126 @@ impl Tuile {
     /// Largeur dans le dock, en nombre d'icônes. Fixe, pour que rien ne bouge quand les chiffres changent.
     pub fn largeur(&self) -> f32 {
         match self.icone {
-            Icone::Reseau(..) => 1.9,
-            Icone::Ram | Icone::Vram => 1.4,
-            _ => 1.28,
+            Icone::Reseau(..) => 2.12,
+            Icone::Ram | Icone::Vram => 1.62,
+            _ => 1.42,
         }
     }
 
-    /// Hauteur de la tuile dans un dock vertical (1 = une icône) : icône, puis texte dessous.
+    /// Hauteur de la tuile dans un dock vertical (1 = une icône) : cercle, puis texte dessous.
     pub fn hauteur(&self) -> f32 {
-        0.62 + self.lignes.len() as f32 * 0.3
+        0.86 + self.a_cote().len() as f32 * 0.27
+    }
+
+    /// Ce qui s'écrit au milieu du cercle : « 37 », ou « 52° ». Rien pour le réseau.
+    fn centre(&self) -> &str {
+        match self.icone {
+            Icone::Reseau(..) => "",
+            _ => self.lignes.first().map_or("", |l| l.0.trim_end_matches(" %")),
+        }
+    }
+
+    /// Ce qui s'écrit à côté : le nom, puis la deuxième valeur (ou les deux vitesses).
+    fn a_cote(&self) -> Vec<(&str, Option<f32>)> {
+        let l = self.lignes.iter().map(|l| (l.0.as_str(), l.1));
+        match self.icone {
+            Icone::Reseau(..) => l.collect(),
+            _ => std::iter::once((self.court, None)).chain(l.skip(1)).collect(),
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
 // Animation
 
-/// Position de chaque animation. Elle avance plus vite quand le composant travaille.
-#[derive(Clone, Copy, Default)]
-struct Phases {
-    cpu: f32,
-    gpu: f32,
-    ram: f32,
-    recu: f32,
-    envoye: f32,
-    /// Activité du réseau, de 0 à 1.
-    act_recu: f32,
-    act_envoye: f32,
-}
+/// Où en est chaque cercle : il glisse vers la nouvelle valeur au lieu de sauter.
+/// Processeur, carte graphique, mémoire, mémoire vidéo, température, réception, envoi.
+type Jauges = [f32; 7];
 
 thread_local! {
-    static PHASES: RefCell<(Phases, Option<Instant>)> = const { RefCell::new((Phases { cpu: 0.0, gpu: 0.0, ram: 0.0, recu: 0.0, envoye: 0.0, act_recu: 0.0, act_envoye: 0.0 }, None)) };
+    static JAUGES: RefCell<(Jauges, Option<Instant>)> = const { RefCell::new(([0.0; 7], None)) };
+    /// Un cercle n'est pas encore arrivé (à un centième de tour près).
+    static EN_ROUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Fait avancer les animations du temps écoulé (peut être appelé par plusieurs fenêtres).
-pub fn avancer(p: &Perf) {
-    PHASES.with(|c| {
-        let (ph, avant) = &mut *c.borrow_mut();
-        let dt = avant.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0).min(0.5);
-        *avant = Some(Instant::now());
-        // Échelle logarithmique : 10 Ko/s se voit à peine, 50 Mo/s est au maximum.
-        let activite = |o: f64| ((o.max(1.0).log10() as f32 - 4.0) / 3.7).clamp(0.0, 1.0);
-        let vers = |a: &mut f32, b: f32| *a += (b - *a) * (dt * 3.0).min(1.0);
-        vers(&mut ph.act_recu, activite(p.recu));
-        vers(&mut ph.act_envoye, activite(p.envoye));
-        let tour = |v: &mut f32, parsec: f32| *v = (*v + dt * parsec).fract();
-        tour(&mut ph.cpu, 0.25 + p.cpu / 100.0 * 1.2);
-        tour(&mut ph.gpu, 0.12 + p.gpu.unwrap_or(0.0) / 100.0 * 2.2);
-        tour(&mut ph.ram, 0.22);
-        let (a, b) = (ph.act_recu, ph.act_envoye);
-        tour(&mut ph.recu, 0.25 + a * 1.3);
-        tour(&mut ph.envoye, 0.25 + b * 1.3);
-    });
-}
-
-fn cadre(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, lw: f32, rgb: [u8; 3], op: f32) {
-    let r = lw * 0.9;
-    c.line(x + r, y, x + w - r, y, lw, rgb, op);
-    c.line(x + r, y + h, x + w - r, y + h, lw, rgb, op);
-    c.line(x, y + r, x, y + h - r, lw, rgb, op);
-    c.line(x + w, y + r, x + w, y + h - r, lw, rgb, op);
-}
-
-/// Dessine l'icône animée d'une tuile, centrée en (cx, cy), dans un carré de côté `t`.
-pub fn icone(c: &mut Canvas, tuile: &Tuile, cx: f32, cy: f32, t: f32, fg: [u8; 3], op: f32) {
-    use std::f32::consts::{PI, TAU};
-    let ph = PHASES.with(|p| p.borrow().0);
-    let u = t / 24.0;
-    let lw = (1.5 * u).max(1.1);
-    let coul = lisible(tuile.couleur(), fg);
-    let trait_op = 0.82 * op;
-    match tuile.icone {
-        Icone::Cpu => {
-            // Une puce : le cœur se remplit avec la charge et respire.
-            let d = 7.5 * u;
-            for k in [-3.6, 0.0, 3.6] {
-                let k = k * u;
-                for (ax, ay, bx, by) in [(k, -d - 2.6 * u, k, -d), (k, d, k, d + 2.6 * u), (-d - 2.6 * u, k, -d, k), (d, k, d + 2.6 * u, k)] {
-                    c.line(cx + ax, cy + ay, cx + bx, cy + by, lw, fg, trait_op * 0.8);
-                }
-            }
-            cadre(c, cx - d, cy - d, d * 2.0, d * 2.0, lw, fg, trait_op);
-            let k = 4.6 * u;
-            let souffle = 0.5 + 0.5 * (ph.cpu * TAU).sin();
-            let halo = k + 1.4 * u * souffle;
-            c.fill_round_rect(cx - halo, cy - halo, halo * 2.0, halo * 2.0, 2.2 * u, coul, (0.14 + 0.14 * souffle) * op);
-            let plein = k * 2.0 * tuile.part.max(0.12);
-            c.fill_round_rect(cx - k, cy + k - plein, k * 2.0, plein, 1.2 * u, coul, (0.8 + 0.2 * souffle) * op);
-        }
-        Icone::Gpu => {
-            // Une carte graphique dont le ventilateur tourne.
-            let (w, h) = (10.5 * u, 7.2 * u);
-            cadre(c, cx - w, cy - h, w * 2.0, h * 2.0, lw, fg, trait_op);
-            for x in [-5.0, -1.0, 3.0] {
-                c.line(cx + x * u, cy + h + 1.0 * u, cx + x * u, cy + h + 2.6 * u, lw, fg, trait_op * 0.8);
-            }
-            let r = 5.0 * u;
-            for k in 0..20 {
-                let (a, b) = (k as f32 / 20.0 * TAU, (k + 1) as f32 / 20.0 * TAU);
-                c.line(cx + r * a.cos(), cy + r * a.sin(), cx + r * b.cos(), cy + r * b.sin(), lw * 0.7, coul, 0.45 * op);
-            }
-            for k in 0..3 {
-                let a = (ph.gpu + k as f32 / 3.0) * TAU;
-                let (bx, by) = (cx + r * 0.78 * a.cos(), cy + r * 0.78 * a.sin());
-                let (mx, my) = (cx + r * 0.42 * (a - 0.5).cos(), cy + r * 0.42 * (a - 0.5).sin());
-                c.line(cx, cy, mx, my, 2.1 * u, coul, 0.95 * op);
-                c.line(mx, my, bx, by, 2.3 * u, coul, 0.95 * op);
-            }
-        }
-        Icone::Ram => {
-            // Une barrette : les puces s'allument avec l'occupation, un reflet les parcourt.
-            let (w, h) = (10.5 * u, 5.0 * u);
-            cadre(c, cx - w, cy - h, w * 2.0, h * 2.0, lw, fg, trait_op);
-            for k in 0..6 {
-                let x = cx - 7.5 * u + k as f32 * 3.0 * u;
-                c.line(x, cy + h + 1.0 * u, x, cy + h + 2.6 * u, lw, fg, trait_op * 0.7);
-            }
-            for k in 0..4 {
-                let allume = (tuile.part * 4.0 - k as f32).clamp(0.0, 1.0);
-                let reflet = (1.0 - (ph.ram * 7.0 - k as f32 - 1.0).abs()).max(0.0);
-                let x = cx - 8.2 * u + k as f32 * 4.4 * u;
-                c.fill_round_rect(x, cy - 2.8 * u, 3.2 * u, 5.6 * u, 0.8 * u, coul, (0.18 + 0.62 * allume + 0.2 * reflet) * op);
-            }
-        }
-        Icone::Vram => {
-            // Trois couches de mémoire, remplies de bas en haut.
-            for k in 0..3 {
-                let y = cy + (4.4 - k as f32 * 5.4) * u;
-                let plein = (tuile.part * 3.0 - k as f32).clamp(0.0, 1.0);
-                let reflet = (1.0 - (ph.ram * 5.0 - k as f32 - 1.0).abs()).max(0.0);
-                c.fill_round_rect(cx - 9.5 * u, y, 19.0 * u, 3.9 * u, 1.6 * u, fg, (0.2 + 0.12 * reflet) * op);
-                if plein > 0.02 {
-                    c.fill_round_rect(cx - 9.5 * u, y, (19.0 * u * plein).max(3.2 * u), 3.9 * u, 1.6 * u, coul, (0.8 + 0.2 * reflet) * op);
-                }
-            }
-        }
-        Icone::Thermometre => {
-            let haut = cy - 10.0 * u;
-            let bas = cy + 5.5 * u;
-            let w = 2.9 * u;
-            c.line(cx - w, haut + w, cx - w, bas - 1.5 * u, lw, fg, trait_op);
-            c.line(cx + w, haut + w, cx + w, bas - 1.5 * u, lw, fg, trait_op);
-            for k in 0..8 {
-                let (a, b) = (PI + k as f32 / 8.0 * PI, PI + (k + 1) as f32 / 8.0 * PI);
-                c.line(cx + w * a.cos(), haut + w + w * a.sin(), cx + w * b.cos(), haut + w + w * b.sin(), lw, fg, trait_op);
-            }
-            let souffle = 0.5 + 0.5 * (ph.ram * TAU).sin();
-            let boule = (4.4 + 0.5 * souffle) * u;
-            c.fill_round_rect(cx - boule, bas + 1.0 * u - boule, boule * 2.0, boule * 2.0, boule, coul, op);
-            let sommet = bas - (bas - haut - w) * tuile.part.clamp(0.08, 1.0);
-            c.line(cx, bas, cx, sommet, 2.6 * u, coul, op);
-        }
-        Icone::Reseau(r, e) => {
-            // Des chevrons glissent dans le sens du trafic.
-            let deux = r && e;
-            let fleches = [(r, 1.0, if deux { -5.2 } else { 0.0 }, ph.recu, ph.act_recu, [90, 205, 250]), (e, -1.0, if deux { 5.2 } else { 0.0 }, ph.envoye, ph.act_envoye, [150, 224, 110])];
-            for (la, sens, dx, phase, act, coul) in fleches {
-                let coul = lisible(coul, fg);
-                if !la {
-                    continue;
-                }
-                let x = cx + dx * u;
-                let l = if deux { 3.6 * u } else { 5.4 * u };
-                for k in 0..3 {
-                    let pos = (phase + k as f32 / 3.0).fract();
-                    let y = cy + sens * (pos * 2.0 - 1.0) * 8.5 * u;
-                    let a = (pos * PI).sin() * (0.35 + 0.65 * act) * op;
-                    c.line(x - l, y - sens * l * 0.45, x, y + sens * l * 0.45, 2.0 * u, coul, a);
-                    c.line(x, y + sens * l * 0.45, x + l, y - sens * l * 0.45, 2.0 * u, coul, a);
-                }
-            }
-        }
+fn rang(i: Icone) -> usize {
+    match i {
+        Icone::Cpu => 0,
+        Icone::Gpu => 1,
+        Icone::Ram => 2,
+        Icone::Vram => 3,
+        Icone::Thermometre => 4,
+        Icone::Reseau(..) => 5,
     }
 }
+
+/// Fait avancer les cercles du temps écoulé (peut être appelé par plusieurs fenêtres).
+pub fn avancer(p: &Perf) {
+    // Échelle logarithmique : 10 Ko/s se voit à peine, 50 Mo/s fait le tour.
+    let debit = |o: f64| (o.max(1.0).log10() as f32 - 4.0) / 3.7;
+    let vram = p.vram_used_gb.zip(p.vram_total_gb).map_or(0.0, |(u, t)| if t > 0.0 { u / t } else { 0.0 });
+    // (La température n'a pas de cercle à elle quand l'usage est là : voir `icone`.)
+    let buts = [p.cpu / 100.0, p.gpu.unwrap_or(0.0) / 100.0, p.ram / 100.0, vram, 0.0, debit(p.recu), debit(p.envoye)];
+    JAUGES.with(|c| {
+        let (j, avant) = &mut *c.borrow_mut();
+        // La première fois, et quand on dessine rarement : droit au but.
+        let dt = avant.map_or(1.0, |t| t.elapsed().as_secs_f32());
+        *avant = Some(Instant::now());
+        for (v, but) in j.iter_mut().zip(buts) {
+            let ecart = but.clamp(0.0, 1.0) - *v;
+            if ecart.abs() < 0.002 {
+                continue;
+            }
+            *v += ecart * (dt * 6.0).min(1.0);
+        }
+        EN_ROUTE.set(j.iter().zip(buts).any(|(v, but)| (but.clamp(0.0, 1.0) - *v).abs() > 0.01));
+    })
+}
+
+pub fn en_route() -> bool {
+    EN_ROUTE.get()
+}
+
+/// Où en sont les cercles, à un cinq-centième de tour près : pareil, rien à redessiner.
+pub fn etat() -> [u16; 7] {
+    JAUGES.with(|j| j.borrow().0.map(|v| (v * 500.0) as u16))
+}
+
+/// Dessine la jauge d'une tuile, centrée en (cx, cy), de diamètre `t` : un cercle qui se remplit,
+/// à la couleur du composant, avec sa valeur au milieu.
+#[allow(clippy::too_many_arguments)]
+pub fn icone(c: &mut Canvas, text: &mut Text, tuile: &Tuile, cx: f32, cy: f32, t: f32, fg: [u8; 3], op: f32) {
+    let j = JAUGES.with(|j| j.borrow().0);
+    let e = (t * 0.085).max(1.6);
+    let r = (t - e) / 2.0;
+    let cercle = |c: &mut Canvas, r: f32, part: f32, coul: [u8; 3]| {
+        c.arc(cx, cy, r, e, 1.0, coul, 0.2 * op);
+        // Même à zéro, un point montre d'où il part.
+        c.arc(cx, cy, r, e, part.max(0.004), coul, op);
+    };
+    if let Icone::Reseau(recoit, envoie) = tuile.icone {
+        // Deux cercles : ce qui arrive dehors, ce qui part dedans.
+        let mut rayon = r;
+        for (la, k, coul) in [(recoit, 5, RECEPTION), (envoie, 6, ENVOI)] {
+            if la {
+                cercle(c, rayon, j[k], lisible(coul, fg));
+                rayon -= e * 1.7;
+            }
+        }
+        return;
+    }
+    let part = if tuile.icone == Icone::Thermometre { tuile.part } else { j[rang(tuile.icone)] };
+    cercle(c, r, part, lisible(tuile.couleur(), fg));
+    let s = tuile.centre();
+    let fs = t * 0.4;
+    // « 100 » et « 52° » : un peu plus petits, pour ne pas toucher le cercle.
+    let fs = fs * (t * 0.6 / text.measure(s, fs).max(1.0)).min(1.0);
+    let l = text.measure(s, fs);
+    text.draw(c, cx - l / 2.0, cy - fs * 0.68, s, fs, fg, op, TOUT);
+}
+
+const RECEPTION: [u8; 3] = [90, 205, 250];
+const ENVOI: [u8; 3] = [150, 224, 110];
 
 // ---------------------------------------------------------------------------
 // Mises en page
@@ -382,52 +332,69 @@ fn lisible(rgb: [u8; 3], fg: [u8; 3]) -> [u8; 3] {
     }
 }
 
-/// Une tuile du dock : icône à gauche, une ou deux valeurs à droite. `b` : taille d'une icône du dock.
-pub fn tuile_dock(c: &mut Canvas, text: &mut Text, t: &Tuile, x: f32, mid_y: f32, b: f32, fg: [u8; 3]) {
-    let cote = b * 0.56;
-    icone(c, t, x + cote / 2.0, mid_y, cote, fg, 1.0);
-    let tx = x + cote + b * 0.1;
-    let deux = t.lignes.len() > 1;
-    let fs = b * if deux { 0.245 } else { 0.28 };
-    let pas = fs * 1.28;
-    let haut = mid_y - pas * t.lignes.len() as f32 / 2.0 - fs * 0.06;
-    for (i, (s, temp)) in t.lignes.iter().enumerate() {
-        let op = if i == 0 || temp.is_some() || matches!(t.icone, Icone::Reseau(..)) { 1.0 } else { 0.7 };
-        text.draw(c, tx, haut + pas * i as f32, s, fs, couleur_ligne(*temp, fg), op, TOUT);
+/// Couleur et force d'une ligne à côté du cercle : le nom est discret, les valeurs non.
+fn style_ligne(t: &Tuile, i: usize, temp: Option<f32>, fg: [u8; 3]) -> ([u8; 3], f32) {
+    match t.icone {
+        // Chaque vitesse a la couleur de son cercle.
+        Icone::Reseau(r, _) => (lisible(if i == 0 && r { RECEPTION } else { ENVOI }, fg), 1.0),
+        _ => (couleur_ligne(temp, fg), if i == 0 { 0.65 } else { 1.0 }),
     }
 }
 
-/// La même dans un dock vertical : le texte sous l'icône. (`cx` : milieu ; `y` : haut.)
-pub fn tuile_dock_verticale(c: &mut Canvas, text: &mut Text, t: &Tuile, cx: f32, y: f32, b: f32, fg: [u8; 3]) {
-    let cote = b * 0.52;
-    icone(c, t, cx, y + cote / 2.0, cote, fg, 1.0);
-    for (i, (s, temp)) in t.lignes.iter().enumerate() {
-        // Une vitesse peut être longue (« 112 Mo/s ») : elle doit tenir dans la largeur du dock.
-        let fs = b * 0.24;
-        let fs = fs * (b * 1.2 / text.measure(s, fs).max(1.0)).min(1.0);
-        let op = if i == 0 || temp.is_some() || matches!(t.icone, Icone::Reseau(..)) { 1.0 } else { 0.7 };
-        let l = text.measure(s, fs);
-        text.draw(c, cx - l / 2.0, y + b * (0.56 + 0.3 * i as f32), s, fs, couleur_ligne(*temp, fg), op, TOUT);
+/// Une tuile du dock : le cercle à gauche, une ou deux lignes à droite. `b` : taille d'une icône du dock.
+pub fn tuile_dock(c: &mut Canvas, text: &mut Text, t: &Tuile, x: f32, mid_y: f32, b: f32, fg: [u8; 3]) {
+    let cote = b * 0.76;
+    icone(c, text, t, x + cote / 2.0, mid_y, cote, fg, 1.0);
+    let tx = x + cote + b * 0.11;
+    let l = t.a_cote();
+    let fs = b * 0.225;
+    let pas = fs * 1.3;
+    let haut = mid_y - pas * l.len() as f32 / 2.0 - fs * 0.06;
+    for (i, (s, temp)) in l.iter().enumerate() {
+        let (coul, op) = style_ligne(t, i, *temp, fg);
+        text.draw(c, tx, haut + pas * i as f32, s, fs, coul, op, TOUT);
     }
 }
+
+/// La même dans un dock vertical : le texte sous le cercle. (`cx` : milieu ; `y` : haut.)
+pub fn tuile_dock_verticale(c: &mut Canvas, text: &mut Text, t: &Tuile, cx: f32, y: f32, b: f32, fg: [u8; 3]) {
+    let cote = b * 0.76;
+    icone(c, text, t, cx, y + cote / 2.0, cote, fg, 1.0);
+    for (i, (s, temp)) in t.a_cote().into_iter().enumerate() {
+        // Une vitesse peut être longue (« 112 Mo/s ») : elle doit tenir dans la largeur du dock.
+        let fs = b * 0.215;
+        let fs = fs * (b * 1.2 / text.measure(s, fs).max(1.0)).min(1.0);
+        let (coul, op) = style_ligne(t, i, temp, fg);
+        let l = text.measure(s, fs);
+        text.draw(c, cx - l / 2.0, y + b * (0.8 + 0.27 * i as f32), s, fs, coul, op, TOUT);
+    }
+}
+
+/// Diamètre du cercle dans la pilule, et la place qu'il prend avec son écart.
+const ROND: f32 = 24.0;
+const ROND_ECART: f32 = 29.0;
 
 /// Largeur de la version sur une ligne (pilule de l'îlot).
 pub fn largeur_ligne(text: &mut Text, tuiles: &[Tuile], k: f32) -> f32 {
     let n = tuiles.len().saturating_sub(1) as f32;
-    tuiles.iter().map(|t| 21.0 * k + text.measure(&t.texte(" "), 11.5 * k)).sum::<f32>() + n * 10.0 * k
+    let mots = |t: &Tuile| t.a_cote().iter().map(|l| l.0).collect::<Vec<_>>().join(" ");
+    tuiles.iter().map(|t| ROND_ECART * k + text.measure(&mots(t), 11.5 * k)).sum::<f32>() + n * 11.0 * k
 }
 
-/// Version sur une ligne : petites icônes et valeurs.
+/// Version sur une ligne : petits cercles et valeurs.
+#[allow(clippy::too_many_arguments)]
 pub fn ligne(c: &mut Canvas, text: &mut Text, tuiles: &[Tuile], mut x: f32, cy: f32, k: f32, fg: [u8; 3], op: f32) {
     for t in tuiles {
-        icone(c, t, x + 8.5 * k, cy, 17.0 * k, fg, op);
-        x += 21.0 * k;
-        for (i, (s, temp)) in t.lignes.iter().enumerate() {
-            let s = if i + 1 < t.lignes.len() { format!("{s} ") } else { s.clone() };
-            text.draw(c, x, cy - 11.5 * k * 0.68, &s, 11.5 * k, couleur_ligne(*temp, fg), 0.9 * op, TOUT);
+        icone(c, text, t, x + ROND / 2.0 * k, cy, ROND * k, fg, op);
+        x += ROND_ECART * k;
+        let l = t.a_cote();
+        for (i, (s, temp)) in l.iter().enumerate() {
+            let s = if i + 1 < l.len() { format!("{s} ") } else { s.to_string() };
+            let (coul, force) = style_ligne(t, i, *temp, fg);
+            text.draw(c, x, cy - 11.5 * k * 0.68, &s, 11.5 * k, coul, force * op, TOUT);
             x += text.measure(&s, 11.5 * k);
         }
-        x += 10.0 * k;
+        x += 11.0 * k;
     }
 }
 
@@ -441,22 +408,25 @@ pub fn rangees(c: &mut Canvas, text: &mut Text, bold: &mut Text, tuiles: &[Tuile
         return;
     }
     let rh = h / tuiles.len() as f32;
-    let cote = (rh * 0.72).min(30.0 * k);
+    let cote = (rh * 0.86).min(38.0 * k);
     let texte_x = x + cote + 10.0 * k;
-    let texte_w = 104.0 * k;
+    let texte_w = 96.0 * k;
     for (i, t) in tuiles.iter().enumerate() {
         let y = y0 + rh * i as f32;
         let mid = y + rh / 2.0;
-        icone(c, t, x + cote / 2.0, mid, cote, fg, op);
+        icone(c, bold, t, x + cote / 2.0, mid, cote, fg, op);
         if matches!(t.icone, Icone::Reseau(true, true)) {
             // Deux vitesses : une par ligne.
-            for (j, (s, _)) in t.lignes.iter().enumerate() {
-                bold.draw(c, texte_x, mid + (j as f32 - 1.0) * 15.5 * k, s, 12.0 * k, fg, op, TOUT);
+            for (j, (s, temp)) in t.lignes.iter().enumerate() {
+                let (coul, force) = style_ligne(t, j, *temp, fg);
+                bold.draw(c, texte_x, mid + (j as f32 - 1.0) * 15.5 * k, s, 12.0 * k, coul, force * op, TOUT);
             }
         } else {
             text.draw(c, texte_x, mid - 16.0 * k, t.nom, 11.0 * k, fg, 0.65 * op, TOUT);
             let mut lx = texte_x;
-            for (s, temp) in &t.lignes {
+            // (Ce qui est dans le cercle n'est pas répété, sauf s'il n'y a rien d'autre à dire.)
+            let deja = if t.lignes.len() > 1 { 1 } else { 0 };
+            for (s, temp) in &t.lignes[deja..] {
                 bold.draw(c, lx, mid - 1.5 * k, s, 13.0 * k, couleur_ligne(*temp, fg), op, TOUT);
                 lx += bold.measure(s, 13.0 * k) + 8.0 * k;
             }
@@ -516,6 +486,9 @@ pub(crate) mod tests {
         let t = tuiles(&MESURES, &p);
         assert_eq!(t.iter().map(|t| t.icone).collect::<Vec<_>>(), [Icone::Cpu, Icone::Gpu, Icone::Ram, Icone::Vram, Icone::Reseau(true, true)]);
         assert_eq!(t[0].lignes.len(), 2);
+        assert_eq!((t[0].centre(), t[0].a_cote()), ("37", vec![("CPU", None), ("52°", Some(52.0))]));
+        assert_eq!((t[4].centre(), t[4].a_cote().len()), ("", 2));
+        assert_eq!(tuiles(&[Mesure::CpuTemp], &p)[0].centre(), "52°");
         // Seulement la température : un thermomètre.
         assert_eq!(tuiles(&[Mesure::CpuTemp], &p)[0].icone, Icone::Thermometre);
         // Une mesure que le PC ne donne pas n'apparaît pas.
@@ -523,6 +496,18 @@ pub(crate) mod tests {
         assert!(tuiles(&[Mesure::GpuTemp], &sans).is_empty());
         assert_eq!(tuiles(&[Mesure::Gpu, Mesure::GpuTemp], &sans)[0].lignes.len(), 1);
         assert!(tuiles(&[], &p).is_empty());
+    }
+
+    #[test]
+    fn les_cercles_glissent() {
+        let p = exemple();
+        avancer(&p);
+        assert_eq!(etat()[0], 185, "droit au but la première fois");
+        let q = Perf { cpu: 90.0, ..exemple() };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        avancer(&q);
+        let v = JAUGES.with(|j| j.borrow().0[0]);
+        assert!(v > 0.37 && v < 0.9, "{v}");
     }
 
     #[test]
@@ -555,9 +540,9 @@ pub(crate) mod tests {
         }
         // En grand, pour juger du dessin.
         for (i, t) in t.iter().enumerate() {
-            icone(&mut c, t, 60.0 + i as f32 * 110.0, 225.0, 84.0, [240, 240, 245], 1.0);
+            icone(&mut c, &mut text, t, 60.0 + i as f32 * 110.0, 225.0, 84.0, [240, 240, 245], 1.0);
         }
-        ligne(&mut c, &mut text, &t, 12.0, 295.0, 1.0, [240, 240, 245], 1.0);
+        ligne(&mut c, &mut text, &t[..5], 12.0, 295.0, 1.0, [240, 240, 245], 1.0);
         rangees(&mut c, &mut text, &mut bold, &t[..5], (12.0, 315.0, 300.0, 150.0), 0.75, [240, 240, 245], 1.0);
         crate::render::enregistrer(&c, "perf");
     }

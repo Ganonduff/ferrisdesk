@@ -89,7 +89,7 @@ const P_ACCUEIL: u8 = 12;
 
 type R4 = (f32, f32, f32, f32);
 
-// Icônes (police Segoe Fluent Icons / MDL2 Assets de Windows).
+// Icônes : rangées sous leur caractère de la police de Windows, dessinées par `traits`.
 const IC_HOME: char = '\u{E8D6}';
 const IC_TIMER: char = '\u{E916}';
 const IC_SHELF: char = '\u{E8B7}';
@@ -127,6 +127,8 @@ const IC_LIEN: char = '\u{E71B}';
 const IC_IMAGE: char = '\u{E91B}';
 const IC_FICHIER: char = '\u{E8A5}';
 const IC_ACCUEIL: char = '\u{E80F}';
+const IC_MICRO: char = '\u{E720}';
+const IC_CAMERA: char = '\u{E714}';
 const IC_TOUT: char = '\u{E8FD}';
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -183,6 +185,8 @@ enum Act {
     Ville,
     /// Mesures de performances de la pilule : ouvre le Gestionnaire des tâches.
     Taches,
+    /// Micro ou caméra en cours : ouvre leurs réglages dans Windows.
+    Temoin,
     /// Mises à jour : une appli (voir `Appli::cle`), toutes, chercher, ouvrir Windows Update.
     MajUne(u32),
     MajTout,
@@ -254,6 +258,7 @@ enum Languette {
     Annonce,
     Proposee,
     Image,
+    Temoin,
 }
 
 struct Island {
@@ -326,6 +331,9 @@ struct Island {
     demande: bool,
     /// Nombre de mesures de performances qui tiennent dans l'îlot replié.
     perf_max: usize,
+    /// Les chiffres du PC montrés en dernier, et les images sautées pendant que seuls les cercles bougent.
+    perf_vu: String,
+    perf_saut: u8,
     /// Une fenêtre est maximisée sur cet écran.
     maximisee: bool,
     /// Rangé en haut de l'écran : 0 = visible, 1 = sorti de l'écran.
@@ -547,6 +555,7 @@ pub fn config_changed() {
     let chef = ilots().first().copied();
     if let Some(h) = chef {
         media::start(h, WM_ISLAND_MEDIA);
+        crate::temoin::suivre();
         notifs::start(h, WM_ISLAND_NOTIF);
         logiciels::ecouter(h, WM_ISLAND_MAJ);
         crate::sysinfo::start_perf();
@@ -716,6 +725,8 @@ impl Island {
             hidden: false,
             demande: false,
             perf_max: usize::MAX,
+            perf_vu: String::new(),
+            perf_saut: 0,
             maximisee: false,
             rentre: 0.0,
             formes: Vec::new(),
@@ -1246,6 +1257,13 @@ impl Island {
         for i in nl..self.pill_apps.len().min(40) {
             out.push((100 + i as u8, 20.0 * k));
         }
+        if cfg.ilot_temoin {
+            let u = crate::temoin::usage();
+            let n = !u.micro.is_empty() as u32 + !u.camera.is_empty() as u32;
+            if n > 0 {
+                out.push((14, (18.0 * n as f32 - 2.0) * k));
+            }
+        }
         if cfg.ilot_bureaux {
             out.push((13, 20.0 * k));
         }
@@ -1281,7 +1299,7 @@ impl Island {
             let tient = if barre {
                 // À droite de l'heure, elle-même au milieu.
                 let h = out.iter().position(|i| i.0 == 2).unwrap_or(0);
-                let droite = largeur(&out, &|c| matches!(c, 3 | 5 | 6 | 9 | 12 | 13)) + largeur(&out[h..], &|c| c >= 100);
+                let droite = largeur(&out, &|c| matches!(c, 3 | 5 | 6 | 9 | 12 | 13 | 14)) + largeur(&out[h..], &|c| c >= 100);
                 droite + out[h].1 / 2.0 + 24.0 * k < ecran / 2.0
             } else {
                 largeur(&out, &|_| true) + 100.0 * k < ecran
@@ -1326,6 +1344,13 @@ impl Island {
         if let Some(c) = self.image_copiee.filter(|a| a.0.elapsed().as_millis() < IMAGE_MS).and_then(|a| copies::une(a.1)) {
             let texte = self.bold.measure(&c.titre, 12.5 * k).max(self.text.measure(texte_image(), 11.5 * k));
             return Some((Languette::Image, 88.0 * k + texte, 56.0 * k));
+        }
+        if self.hover_act == Some(Act::Temoin) {
+            let l = lignes_temoin();
+            if !l.is_empty() {
+                let texte = l.iter().map(|t| self.text.measure(t, 12.0 * k)).fold(0.0, f32::max);
+                return Some((Languette::Temoin, (32.0 * k + texte).clamp(120.0 * k, 330.0 * k), (18.0 + 18.0 * l.len() as f32) * k));
+            }
         }
         let (_, n) = self.annonce.as_ref().filter(|a| a.0.elapsed().as_millis() < ANNONCE_MS)?;
         let texte = self.bold.measure(&n.titre, 12.5 * k).max(self.text.measure(&n.texte, 11.5 * k));
@@ -1385,6 +1410,15 @@ impl Island {
                     self.label(false, tx, cy - 0.5 * k, &texte, 11.5 * k, lk.fg, 0.8 * op);
                 }
                 self.buttons.push((r, act));
+            }
+            Languette::Temoin => {
+                let l = lignes_temoin();
+                for (i, t) in l.iter().enumerate() {
+                    let t = fit(&mut self.text, t, 12.0 * k, w - 28.0 * k);
+                    let lw = self.text.measure(&t, 12.0 * k);
+                    let y = cy + (i as f32 - l.len() as f32 / 2.0) * 18.0 * k;
+                    self.label(false, x + (w - lw) / 2.0, y - 1.0 * k, &t, 12.0 * k, lk.fg, op);
+                }
             }
             Languette::Proposee => {
                 let Some((_, id)) = self.proposee.clone() else { return };
@@ -1564,13 +1598,25 @@ impl Island {
         }
         // Le chronomètre affiche les dixièmes quand son onglet est ouvert.
         let live_chrono = self.expanded && self.page == P_MINUTEUR && self.timer.as_ref().is_some_and(|t| t.mode == Mode::Chrono && t.running);
+        let calme = !moving && !hover_moving && !flash && !annonce && !waiting && !live_chrono;
+        // Les cercles des performances glissent : une image sur trois suffit.
+        let cercles = calme && self.montre_perf() && crate::perf::en_route();
+        self.perf_saut = if cercles { (self.perf_saut + 1) % 3 } else { 0 };
+        if self.perf_saut > 0 {
+            return;
+        }
         self.draw();
-        if !moving && !hover_moving && !flash && !annonce && !waiting && !live_chrono {
+        if calme && !cercles {
             unsafe {
                 let _ = KillTimer(self.hwnd, ANIM_TIMER);
             }
             self.timer_on = false;
         }
+    }
+
+    /// Les performances se voient-elles dans l'îlot replié ?
+    fn montre_perf(&self) -> bool {
+        config::get().ilot_perf && !self.hidden && !self.line && self.rentre < 0.5 && (!self.expanded || self.style() == IlotStyle::Barre)
     }
 
     /// Appelé chaque seconde : heure, minuteur, plein écran.
@@ -1664,6 +1710,13 @@ impl Island {
         if self.expanded && self.page == P_ACCUEIL && (self.target().1 - self.h.x).abs() > 1.0 {
             self.start_anim();
         }
+        if self.montre_perf() {
+            let vu = self.tuiles_perf().iter().map(|t| t.texte(" ")).collect::<Vec<_>>().join("|");
+            if vu != self.perf_vu {
+                self.perf_vu = vu;
+                self.start_anim();
+            }
+        }
         let c = clock_text(cfg.ilot_secondes);
         if c != self.clock {
             self.clock = c;
@@ -1718,6 +1771,7 @@ impl Island {
                 }
             }
             Act::Taches => launch_app("sys:taskmgr"),
+            Act::Temoin => extras::open_uri(if crate::temoin::usage().camera.is_empty() { w!("ms-settings:privacy-microphone") } else { w!("ms-settings:privacy-webcam") }),
             Act::MajUne(c) => logiciels::installer(Some(c)),
             Act::MajTout => logiciels::installer(None),
             Act::MajChercher => logiciels::chercher(true),
@@ -2003,8 +2057,19 @@ impl Island {
         }
     }
 
-    /// Icône de la police de Windows, centrée en (cx, cy).
+    /// Icône centrée en (cx, cy), avec son trait à la couleur d'accent si elle est de la couleur
+    /// du texte (une icône déjà colorée reste d'une seule couleur).
     fn glyph(&mut self, ch: char, cx: f32, cy: f32, px: f32, rgb: [u8; 3], op: f32) {
+        let lk = look();
+        let ton = if rgb == lk.fg { crate::traits::ton(lk.accent, lk.fg) } else { rgb };
+        self.glyph_ton(ch, cx, cy, px, rgb, ton, op);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn glyph_ton(&mut self, ch: char, cx: f32, cy: f32, px: f32, rgb: [u8; 3], ton: [u8; 3], op: f32) {
+        if crate::traits::dessiner(&mut self.canvas, ch, cx, cy, px, rgb, ton, op) {
+            return;
+        }
         let s = ch.to_string();
         let w = self.icons.measure(&s, px);
         let asc = self.icons.ascent(px);
@@ -2048,7 +2113,7 @@ impl Island {
     fn icon_button(&mut self, act: Act, r: R4, ch: char, px: f32, lk: &Look, op: f32, e: f32) {
         let hot = self.hover_act == Some(act);
         self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, r.3.min(r.2) / 2.0, lk.fg, (if hot { 0.20 } else { 0.10 }) * op);
-        self.glyph(ch, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, px, lk.fg, op);
+        self.glyph_ton(ch, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, px, lk.fg, crate::traits::ton(lk.accent, lk.fg), op);
         if e > 0.9 {
             self.buttons.push((r, act));
         }
@@ -2090,7 +2155,7 @@ impl Island {
         let items = self.items();
         let cy = bar_h / 2.0;
         let cw = self.canvas.w as f32;
-        let right: Vec<(u8, f32)> = items.iter().copied().filter(|i| matches!(i.0, 3 | 5 | 6 | 9 | 12 | 13)).collect();
+        let right: Vec<(u8, f32)> = items.iter().copied().filter(|i| matches!(i.0, 3 | 5 | 6 | 9 | 12 | 13 | 14)).collect();
         let mut rx = cw - 16.0 * k - right.iter().map(|i| i.1 + 14.0 * k).sum::<f32>() + 14.0 * k;
         self.draw_row(lk, &right, &mut rx, cy, 14.0 * k, 1.0);
         for it in items.iter().filter(|i| matches!(i.0, 1 | 7)) {
@@ -2214,6 +2279,23 @@ impl Island {
                         self.label(false, *x + 20.0 * k, cy - 12.0 * k * 0.68, &nombre(n), 12.0 * k, lk.fg, 0.85 * op);
                     }
                 }
+                14 => {
+                    let u = crate::temoin::usage();
+                    if barre || self.open.x < 10.0 {
+                        let r = (*x - 6.0 * k, cy - 13.0 * k, w + 12.0 * k, 26.0 * k);
+                        if self.hover_act == Some(Act::Temoin) {
+                            self.canvas.fill_round_rect(r.0, r.1 + 1.0 * k, r.2, r.3 - 2.0 * k, 12.0 * k, lk.fg, 0.10 * op);
+                        }
+                        self.buttons.push((r, Act::Temoin));
+                    }
+                    let mut gx = *x + 8.0 * k;
+                    for (oui, ic, rgb) in [(!u.camera.is_empty(), IC_CAMERA, [48, 200, 90]), (!u.micro.is_empty(), IC_MICRO, [255, 159, 10])] {
+                        if oui {
+                            self.glyph(ic, gx, cy, 14.0 * k, rgb, op);
+                            gx += 18.0 * k;
+                        }
+                    }
+                }
                 13 => bureaux::icone(&mut self.canvas, &mut self.bold, *x, cy, k, bureaux::etat().actuel + 1, lk.fg, op),
                 n if n >= 100 => {
                     let i = (n - 100) as usize;
@@ -2283,7 +2365,9 @@ impl Island {
             if sel || hot {
                 self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 14.0 * k, lk.fg, (if sel { 0.18 } else { 0.10 }) * op);
             }
-            self.glyph(ic, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, 14.0 * k, lk.fg, op * if sel { 1.0 } else { 0.6 });
+            // Seul l'onglet ouvert (ou survolé) prend la couleur.
+            let ton = if sel || hot { crate::traits::ton(lk.accent, lk.fg) } else { lk.fg };
+            self.glyph_ton(ic, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, 14.0 * k, lk.fg, ton, op * if sel { 1.0 } else { 0.6 });
             if p == P_MAJ && logiciels::etat().compte() > 0 {
                 self.canvas.fill_round_rect(r.0 + r.2 / 2.0 + 4.5 * k, r.1 + 5.0 * k, 6.0 * k, 6.0 * k, 3.0 * k, [255, 159, 10], op);
             }
@@ -2450,7 +2534,7 @@ impl Island {
                 }
                 Resume::Rendezvous(dans, heure, titre) => {
                     self.canvas.fill_round_rect(ix, iy, s, s, 8.0 * k, reglages::accent(), op);
-                    self.glyph(IC_HEURE, ix + s / 2.0, iy + s / 2.0, 14.0 * k, [255; 3], op);
+                    self.glyph_ton(IC_HEURE, ix + s / 2.0, iy + s / 2.0, 14.0 * k, [255; 3], [255; 3], op);
                     let mut quand = match dans {
                         0 => tr("Aujourd'hui", "Today").to_string(),
                         1 => tr("Demain", "Tomorrow").to_string(),
@@ -2924,7 +3008,8 @@ impl Island {
             }
             let fg = if on { [255, 255, 255] } else { lk.fg };
             let o = if missing { 0.35 * op } else { op };
-            self.glyph(ic, r.0 + 20.0 * k, r.1 + th / 2.0, 15.0 * k, fg, o);
+            let ton = if on { fg } else { crate::traits::ton(lk.accent, lk.fg) };
+            self.glyph_ton(ic, r.0 + 20.0 * k, r.1 + th / 2.0, 15.0 * k, fg, ton, o);
             let lab = fit(&mut self.text, label, 12.0 * k, tw - 44.0 * k);
             let asc = self.text.ascent(12.0 * k);
             self.label(false, r.0 + 38.0 * k, r.1 + th / 2.0 - asc * 0.62, &lab, 12.0 * k, fg, o);
@@ -3215,13 +3300,10 @@ impl Island {
                 let (fx, fy) = (x + w - s - 4.0 * k, y + 4.0 * k);
                 let chaud = self.hover_act == Some(Act::BureauFermer(i));
                 t.fill_round_rect(fx + marge, fy, s, s, s / 2.0, if chaud { [232, 17, 35] } else { [30, 30, 36] }, 0.92);
-                let ic = IC_FERMER.to_string();
-                let iw = self.icons.measure(&ic, 8.5 * k);
-                let asc = self.icons.ascent(8.5 * k);
-                self.icons.draw(&mut t, fx + marge + (s - iw) / 2.0, fy + s / 2.0 - asc + 4.25 * k, &ic, 8.5 * k, [255; 3], 1.0, &tout);
+                crate::traits::dessiner(&mut t, IC_FERMER, fx + marge + s / 2.0, fy + s / 2.0, 8.5 * k, [255; 3], [255; 3], 1.0);
                 let mut croix = Canvas::new(s.ceil() as i32 + 1, s.ceil() as i32 + 1);
                 croix.fill_round_rect(0.0, 0.0, s, s, s / 2.0, if chaud { [232, 17, 35] } else { [30, 30, 36] }, 0.92);
-                self.icons.draw(&mut croix, (s - iw) / 2.0, s / 2.0 - asc + 4.25 * k, &ic, 8.5 * k, [255; 3], 1.0, &tout);
+                crate::traits::dessiner(&mut croix, IC_FERMER, s / 2.0, s / 2.0, 8.5 * k, [255; 3], [255; 3], 1.0);
                 direct.croix = Some((dx + fx + marge, dy + fy, croix));
                 if e > 0.9 {
                     if let Some(z) = vu((cx + fx, cy + fy, s, s)) {
@@ -3235,10 +3317,7 @@ impl Island {
         if x < cw - 4.0 * k {
             let chaud = self.hover_act == Some(Act::BureauNouveau);
             t.fill_round_rect(x + marge, y, plus, h, 7.0 * k, lk.fg, if chaud { 0.2 } else { 0.1 });
-            let ic = IC_ADD.to_string();
-            let iw = self.icons.measure(&ic, 14.0 * k);
-            let asc = self.icons.ascent(14.0 * k);
-            self.icons.draw(&mut t, x + marge + (plus - iw) / 2.0, y + h / 2.0 - asc + 7.0 * k, &ic, 14.0 * k, lk.fg, 0.9, &tout);
+            crate::traits::dessiner(&mut t, IC_ADD, x + marge + plus / 2.0, y + h / 2.0, 14.0 * k, lk.fg, lk.fg, 0.9);
             if e > 0.9 {
                 self.buttons.push(((cx + x, cy + y, plus.min(cw - x), h), Act::BureauNouveau));
             }
@@ -3361,7 +3440,9 @@ impl Island {
         if config::get().ilot_maj {
             self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, b / 2.0, reglages::accent(), 0.9 * op);
         }
-        self.icon_button(Act::EpinglerMaj, r, IC_EPINGLE, 13.0 * k, lk, op, e);
+        // Sur un fond d'accent, le trait de couleur ne se verrait pas.
+        let accent = if config::get().ilot_maj { lk.fg } else { lk.accent };
+        self.icon_button(Act::EpinglerMaj, r, IC_EPINGLE, 13.0 * k, &Look { accent, ..*lk }, op, e);
         if etat.a_faire() > 0 && !vue_masquees {
             let t = tr("Tout mettre à jour", "Update all");
             let tw = self.text.measure(t, 12.0 * k) + 24.0 * k;
@@ -3547,6 +3628,12 @@ fn charger_appli(id: &str) -> stash::Item {
         Some(a) => stash::Item { path: PathBuf::from(id), name: stash::nom_appli(a).unwrap_or_else(|| a.to_string()), icon: stash::icone_appli(a) },
         None => stash::load_item(PathBuf::from(id)),
     }
+}
+
+/// Qui se sert du micro et de la caméra.
+fn lignes_temoin() -> Vec<String> {
+    let u = crate::temoin::usage();
+    [(tr("Caméra", "Camera"), &u.camera), (tr("Micro", "Microphone"), &u.micro)].into_iter().filter(|x| !x.1.is_empty()).map(|(q, l)| tr("{} : {}", "{}: {}").replacen("{}", q, 1).replacen("{}", &l.join(", "), 1)).collect()
 }
 
 fn texte_proposee() -> &'static str {
@@ -4731,6 +4818,14 @@ mod tests {
             });
             assert!(b.iter().any(|b| b.1 == Act::Proposee && b.0 .1 > 30.0));
         }
+        // Micro et caméra en cours, selon la forme ; les noms sous la souris.
+        crate::temoin::inventer(crate::temoin::Usage { micro: vec!["Appel vidéo".into(), "Dictaphone".into()], camera: vec!["Appel vidéo".into()] });
+        for (nom, style) in [("pilule", IlotStyle::Pilule), ("encoche", IlotStyle::Encoche), ("barre", IlotStyle::Barre)] {
+            let b = faire(&format!("temoin_{nom}"), None, &|c| c.ilot_style = style, &|i| i.hover_act = Some(Act::Temoin));
+            assert!(b.iter().any(|b| b.1 == Act::Temoin));
+        }
+        assert!(!faire("temoin_sans", None, &|c| c.ilot_temoin = false, &|_| {}).iter().any(|b| b.1 == Act::Temoin));
+        crate::temoin::inventer(Default::default());
         // Accueil : sans rien, puis avec tout ; chaque ligne ouvre son onglet.
         let b = faire("accueil_vide", Some(P_ACCUEIL), &rien, &|i| i.media = Media::default());
         assert!(!b.iter().any(|b| b.1 == Act::Play));

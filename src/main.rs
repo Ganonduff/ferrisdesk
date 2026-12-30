@@ -9,6 +9,7 @@
 
 mod bulles;
 mod bureau;
+mod calcul;
 mod capture;
 mod capteurs;
 mod action_notif;
@@ -18,6 +19,7 @@ mod appmenu;
 mod arbre;
 mod appid;
 mod applis;
+mod clavier;
 mod config;
 mod copies;
 mod corbeille;
@@ -55,8 +57,10 @@ mod reprise;
 mod sauvegarde;
 mod stash;
 mod sysinfo;
+mod temoin;
 mod titre;
 mod trayhost;
+mod traits;
 mod uac;
 mod verre;
 mod bureaux;
@@ -1287,6 +1291,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             bureaux::WM_BUREAUX => {
                 ilot::bureaux_changes();
                 bureaux_vue::bureaux_changes();
+                reglages::refresh();
                 LRESULT(0)
             }
 

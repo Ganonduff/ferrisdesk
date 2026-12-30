@@ -59,7 +59,7 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 - Garde aussi des dossiers. Un clic montre ce qu'il y a dedans, à côté du dock. Dépose un fichier sur un dossier pour l'y déplacer.
 - Dépose un fichier sur une appli pour l'ouvrir avec elle. Attends dessus pour faire venir sa fenêtre et y lâcher le fichier.
 - Au premier lancement, il reprend les applis épinglées à ta barre des tâches, dans le même ordre.
-- Peut remplacer la barre des tâches de Windows. Il affiche alors la zone de notification et l'heure, et le menu Démarrer peut s'ouvrir du côté de son icône.
+- Peut remplacer la barre des tâches de Windows. Il affiche alors la zone de notification, la langue du clavier et l'heure, et le menu Démarrer peut s'ouvrir du côté de son icône.
 - Peut se cacher tout le temps, ou seulement si une fenêtre est maximisée.
 - Couleur, effet de verre (dépoli, clair, Mica), opacité et transparence au choix, comme l'îlot, les enclos et les widgets.
 
@@ -67,7 +67,7 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 
 <img src="docs/img/apps-fr.webp" width="700" alt="La vue des applis">
 
-- Le bouton Démarrer du dock montre toutes tes applis dans un grand panneau, avec une recherche. Elle trouve aussi tes fichiers, tes dossiers et les programmes absents du menu, lecteurs réseau compris. Une option rend le menu Démarrer de Windows.
+- Le bouton Démarrer du dock montre toutes tes applis dans un grand panneau, avec une recherche. Elle trouve aussi tes fichiers, tes dossiers et les programmes absents du menu, lecteurs réseau compris. Les petites fautes de frappe passent, un calcul comme `125*1,2` montre son résultat, et `Ctrl + Entrée` cherche sur le web dans ton navigateur. Une option rend le menu Démarrer de Windows.
 - Épingle tes applis préférées en haut.
 - Fais glisser une appli sur une autre pour les ranger dans un groupe, et donne-lui un nom.
 - Contient aussi l'Explorateur, les paramètres et l'alimentation (veille, redémarrer, arrêter…).
@@ -80,6 +80,7 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 - Un mode à activer si tu veux : les fenêtres ouvertes se partagent l'écran sans se recouvrir. Une nouvelle fenêtre prend la moitié de la place de celle qui est active, et les autres glissent pour lui laisser la place.
 - Tire une fenêtre par son titre pour la poser ailleurs, ou tire un bord pour changer le partage. Tout se fait aussi au clavier.
 - Avec plusieurs écrans, une appli s'ouvre sur celui où est la souris (au choix).
+- Choisis sur quels écrans et quels bureaux de Windows l'activer. Ailleurs, les fenêtres restent libres.
 - Vitesse, rebond, écart entre les fenêtres et applis à laisser libres au choix. Quand tu arrêtes le mode, les fenêtres retournent où elles étaient.
 
 ### Îlot
@@ -88,6 +89,7 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 - Un clic ouvre un résumé : la météo, ton prochain rendez-vous, le morceau en cours, la dernière notification et ta dernière copie. Clique sur une ligne pour en voir plus.
 - Des onglets pour le calendrier, la lecture et le volume de chaque appli, le minuteur et le Pomodoro, l'historique du presse-papiers, une étagère pour tes fichiers et des réglages rapides (Wi-Fi, Bluetooth, luminosité…).
 - Historique du presse-papiers (textes, images, fichiers) : cherche, épingle ce qui te sert souvent, et colle d'un clic ou avec Entrée. Une nouvelle capture d'écran attend sous l'îlot, prête à être glissée dans une discussion ou un dossier.
+- Montre un signe quand une appli se sert de ton micro ou de ta caméra. Son nom est sous la souris.
 - Peut remplacer la barre de volume et les bulles de notification de Windows.
 - Garde tes applis préférées : dans la vue des applis, clic droit → *Épingler sur l'îlot*.
 - Liste les mises à jour de tes applis (par winget) et installe celles que tu choisis dans un terminal visible.
@@ -134,7 +136,7 @@ Pendant la mosaïque :
 
 ### Performances du PC
 
-- Processeur, carte graphique, mémoire, températures et vitesse du réseau, dans le dock, l'îlot ou un widget.
+- Processeur, carte graphique, mémoire, températures et vitesse du réseau, en jauges rondes, dans le dock, l'îlot ou un widget.
 - Si Windows ne peut pas lire la température du processeur, Ferrisdesk la prend dans LibreHardwareMonitor, Core Temp, HWiNFO ou MSI Afterburner quand l'un d'eux est ouvert.
 
 ### Sauvegarde
@@ -202,10 +204,11 @@ Ferrisdesk utilise directement l'API Win32, sans bibliothèque d'interface. Les 
 |---|---|
 | `main.rs`, `capture.rs`, `stash.rs` | rabat, capture en direct, fichiers de la réserve |
 | `enclos.rs`, `enclos/onglets.rs`, `titre.rs`, `devant.rs` | enclos |
-| `dock.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs`, `ouvrir_avec.rs` | dock, zone de notification, ses panneaux et ses dossiers |
-| `lanceur.rs`, `applis.rs`, `recherche.rs`, `demarrer.rs`, `demarrer_epingler.rs` | vue des applis, menu Démarrer de Windows |
-| `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs`, `copies.rs` | îlot, notifications, volume, historique du presse-papiers |
+| `dock.rs`, `clavier.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs`, `ouvrir_avec.rs` | dock, zone de notification, ses panneaux et ses dossiers |
+| `lanceur.rs`, `calcul.rs`, `applis.rs`, `recherche.rs`, `demarrer.rs`, `demarrer_epingler.rs` | vue des applis, menu Démarrer de Windows |
+| `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs`, `copies.rs`, `temoin.rs` | îlot, notifications, volume, témoin du micro et de la caméra, historique du presse-papiers |
 | `widgets.rs`, `agenda.rs` | widgets, agenda |
+| `traits.rs` | les icônes de l'îlot |
 | `sysinfo.rs`, `capteurs.rs`, `perf.rs` | mesures du PC et météo |
 | `logiciels.rs`, `update.rs` | mises à jour des applis et de Ferrisdesk |
 | `reglages.rs`, `config.rs`, `raccourcis.rs`, `sauvegarde.rs` | réglages, raccourcis clavier, sauvegarde |

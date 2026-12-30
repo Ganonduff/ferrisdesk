@@ -795,6 +795,13 @@ impl Ui {
             c.ilot_maj,
             |c| c.ilot_maj = !c.ilot_maj,
         );
+        self.option(
+            p, x, y, w,
+            tr("Micro et caméra", "Microphone and camera"),
+            tr("Un signe quand une appli s'en sert. Son nom est sous la souris. Ferrisdesk n'écoute et ne filme jamais.", "A sign when an app is using them. Point at it for the app's name. Ferrisdesk never listens or records."),
+            c.ilot_temoin,
+            |c| c.ilot_temoin = !c.ilot_temoin,
+        );
         self.option(p, x, y, w, tr("Batterie", "Battery"), tr("Sur les portables seulement.", "Laptops only."), c.ilot_batterie, |c| c.ilot_batterie = !c.ilot_batterie);
         self.button(p, x, y, tr("Performances du PC…", "PC performance…"), Act::Tab(onglet::PERF));
 
@@ -941,6 +948,9 @@ impl Ui {
             c.dock_zone,
             |c| c.dock_zone = !c.dock_zone,
         );
+        if c.dock_zone {
+            self.option(p, x, y, w, tr("Langue du clavier", "Keyboard language"), tr("À côté du volume, si tu en as plusieurs dans Windows. Un clic pour changer.", "Next to the volume, if you have more than one in Windows. Click to switch."), c.dock_langue, |c| c.dock_langue = !c.dock_langue);
+        }
         self.option(p, x, y, w, tr("Heure", "Clock"), tr("Si le dock remplace la barre des tâches. Sinon, elle est dans l'îlot.", "If the dock replaces the taskbar. Otherwise, it is in the island."), c.dock_heure, |c| c.dock_heure = !c.dock_heure);
         self.button(p, x, y, tr("Performances du PC…", "PC performance…"), Act::Tab(onglet::PERF));
 
@@ -983,6 +993,9 @@ impl Ui {
                 |c| c.lanceur_reseau = !c.lanceur_reseau,
             );
         }
+        const MOTEURS: [config::MoteurWeb; 5] = [config::MoteurWeb::Google, config::MoteurWeb::Bing, config::MoteurWeb::DuckDuckGo, config::MoteurWeb::Qwant, config::MoteurWeb::Aucun];
+        self.choix(p, x, y, w, tr("Continuer sur le web avec", "Continue on the web with"), &["Google", "Bing", "DuckDuckGo", "Qwant", tr("Aucun", "None")], &MOTEURS, c.lanceur_web, |c, v| c.lanceur_web = v);
+        self.note(p, x, y, w, tr("Ctrl + Entrée, ou le bouton sous les résultats. Rien n'est envoyé avant.", "Ctrl + Enter, or the button below the results. Nothing is sent before that."));
         self.section(p, x, y, tr("Apparence", "Appearance"));
         self.couleurs(p, x, y, w, Some(c.lanceur_couleur), "", |_, v| Act::Set(Box::new(move |c| c.lanceur_couleur = v)));
         self.effet(p, x, y, w, c.lanceur_effet, |c, v| c.lanceur_effet = v);
@@ -1024,38 +1037,72 @@ impl Ui {
         }
     }
 
+    /// Des cases à choisir, trois par ligne : les noms sont longs.
+    fn grille(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, titre: &str, cases: Vec<(String, bool, Act)>) {
+        let s = self.scale;
+        *y += 6.0 * s;
+        self.label(x, *y, titre, 14.0, p.text);
+        *y += 26.0 * s;
+        let gap = 6.0 * s;
+        let n = cases.len().clamp(1, 3);
+        let bw = (w - gap * (n as f32 - 1.0)) / n as f32;
+        let lignes = cases.len().div_ceil(n);
+        for (i, (nom, choisi, act)) in cases.into_iter().enumerate() {
+            let nom = crate::apercu::raccourcir(&mut self.text, &nom, 13.0 * s, bw - 16.0 * s);
+            let r = (x + (i % n) as f32 * (bw + gap), *y + (i / n) as f32 * (38.0 * s + gap), bw, 38.0 * s);
+            self.case(p, r, &nom, 13.0, choisi, act);
+        }
+        *y += lignes as f32 * (38.0 * s + gap) + 4.0 * s;
+    }
+
+    /// Les écrans et les bureaux de Windows où ranger les fenêtres, s'il y a le choix.
+    fn lieux_mosaique(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
+        fn basculer(l: &mut Vec<String>, cle: &String) {
+            match l.iter().position(|v| v == cle) {
+                Some(i) => drop(l.remove(i)),
+                None => l.push(cle.clone()),
+            }
+        }
+        let ecrans: Vec<_> = ecrans_nommes().into_iter().map(|(nom, e)| (nom, e.cle)).collect();
+        let bureaux: Vec<_> = crate::bureaux::etat().liste.into_iter().map(|b| (b.nom, crate::bureaux::cle(b.id.to_u128()))).collect();
+        // (Un seul, mais sans mosaïque : on doit pouvoir la remettre.)
+        let voir = |l: &[(String, String)], sans: &[String]| l.len() > 1 || l.iter().any(|v| sans.contains(&v.1));
+        let (ve, vb) = (voir(&ecrans, &c.mosaique_sans_ecrans), voir(&bureaux, &c.mosaique_sans_bureaux));
+        if !ve && !vb {
+            return;
+        }
+        self.section(p, x, y, tr("Où ranger", "Where to tile"));
+        self.note(p, x, y, w, tr("Clique pour choisir ou retirer. Ailleurs, les fenêtres restent libres.", "Click to choose or remove. Elsewhere, windows are left alone."));
+        let rien = |l: &[(String, String)], sans: &[String]| l.iter().all(|v| sans.contains(&v.1));
+        let vide = rien(&ecrans, &c.mosaique_sans_ecrans) || rien(&bureaux, &c.mosaique_sans_bureaux);
+        if ve {
+            let cases = ecrans.into_iter().map(|(nom, cle)| (nom, !c.mosaique_sans_ecrans.contains(&cle), Act::Set(Box::new(move |c: &mut Config| basculer(&mut c.mosaique_sans_ecrans, &cle))))).collect();
+            self.grille(p, x, y, w, tr("Écrans", "Screens"), cases);
+        }
+        if vb {
+            let cases = bureaux.into_iter().map(|(nom, cle)| (nom, !c.mosaique_sans_bureaux.contains(&cle), Act::Set(Box::new(move |c: &mut Config| basculer(&mut c.mosaique_sans_bureaux, &cle))))).collect();
+            self.grille(p, x, y, w, tr("Bureaux de Windows", "Windows desktops"), cases);
+        }
+        if vide {
+            self.note(p, x, y, w, tr("Rien n'est choisi : aucune fenêtre n'est rangée.", "Nothing is chosen: no window is tiled."));
+        }
+    }
+
     /// Sur quel écran montrer les bureaux, s'il y en a plusieurs.
     fn choix_ecran(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
-        let mut ecs = crate::ecrans::tous();
+        let ecs = ecrans_nommes();
         if ecs.len() < 2 {
             return;
         }
-        // Dans l'ordre où ils sont posés, de gauche à droite.
-        ecs.sort_by_key(|e| (e.rect.left, e.rect.top));
         let s = self.scale;
-        let debranche = !c.bureaux_ecran.is_empty() && c.bureaux_ecran != "*" && !ecs.iter().any(|e| e.cle == c.bureaux_ecran);
+        let debranche = !c.bureaux_ecran.is_empty() && c.bureaux_ecran != "*" && !ecs.iter().any(|e| e.1.cle == c.bureaux_ecran);
         let mut cases = vec![(tr("Tous", "All").to_string(), c.bureaux_ecran == "*", "*".to_string())];
-        for (i, e) in ecs.iter().enumerate() {
-            let taille = format!("{} × {}", e.rect.right - e.rect.left, e.rect.bottom - e.rect.top);
-            let nom = if e.principal { format!("{} ({taille})", tr("Principal", "Main")) } else { format!("{} {} ({taille})", tr("Écran", "Screen"), i + 1) };
+        for (nom, e) in ecs {
             let choisi = c.bureaux_ecran == e.cle || (e.principal && (c.bureaux_ecran.is_empty() || debranche));
-            cases.push((nom, choisi, if e.principal { String::new() } else { e.cle.clone() }));
+            cases.push((nom, choisi, if e.principal { String::new() } else { e.cle }));
         }
-        *y += 6.0 * s;
-        self.label(x, *y, tr("Écran", "Screen"), 14.0, p.text);
-        *y += 26.0 * s;
-        // Trois par ligne : les noms sont longs.
-        let gap = 6.0 * s;
-        let n = cases.len().min(3);
-        let bw = (w - gap * (n as f32 - 1.0)) / n as f32;
-        for ligne in cases.chunks(n) {
-            for (i, (nom, choisi, cle)) in ligne.iter().enumerate() {
-                let cle = cle.clone();
-                self.case(p, (x + i as f32 * (bw + gap), *y, bw, 38.0 * s), nom, 13.0, *choisi, Act::Set(Box::new(move |c| c.bureaux_ecran = cle.clone())));
-            }
-            *y += 38.0 * s + gap;
-        }
-        *y += 4.0 * s;
+        let cases = cases.into_iter().map(|(nom, choisi, cle)| (nom, choisi, Act::Set(Box::new(move |c| c.bureaux_ecran = cle.clone())))).collect();
+        self.grille(p, x, y, w, tr("Écran", "Screen"), cases);
         self.note(p, x, y, w, tr("Chaque écran montre ses propres fenêtres.", "Each screen shows its own windows."));
         *y += 8.0 * s;
     }
@@ -1070,6 +1117,7 @@ impl Ui {
         );
         self.note(p, x, y, w, tr("Tire une fenêtre par son titre pour la poser ailleurs, ou tire un bord pour changer le partage.", "Drag a window by its title to put it elsewhere, or drag an edge to change how the space is shared."));
         self.option(p, x, y, w, tr("Ouvrir les applis sur l'écran de la souris", "Open apps on the mouse's screen"), tr("Sinon, une appli s'ouvre sur l'écran où tu l'as fermée la dernière fois.", "Otherwise, an app opens on the screen where you last closed it."), c.mosaique_souris, |c| c.mosaique_souris = !c.mosaique_souris);
+        self.lieux_mosaique(p, x, y, w, c);
         self.section(p, x, y, tr("Mouvement", "Motion"));
         self.choix(p, x, y, w, tr("Vitesse", "Speed"), &[tr("Aucun", "None"), tr("Vif", "Fast"), "Normal", tr("Doux", "Slow")], &[0, 170, 280, 450], c.mosaique_duree, |c, v| c.mosaique_duree = v);
         if c.mosaique_duree > 0 {
@@ -1101,7 +1149,7 @@ impl Ui {
         crate::sysinfo::start_perf();
         let s = self.scale;
         self.section(p, x, y, tr("Où les afficher", "Where to show it"));
-        self.option(p, x, y, w, tr("Dans le dock", "In the dock"), tr("Des icônes animées, avant la zone de notification.", "Animated icons, before the notification area."), c.dock_perf, |c| c.dock_perf = !c.dock_perf);
+        self.option(p, x, y, w, tr("Dans le dock", "In the dock"), tr("Des jauges en cercle, avant la zone de notification.", "Ring gauges, before the notification area."), c.dock_perf, |c| c.dock_perf = !c.dock_perf);
         self.option(p, x, y, w, tr("Dans l'îlot", "In the island"), tr("À côté de l'heure. Un clic ouvre le Gestionnaire des tâches.", "Next to the time. Click it to open Task Manager."), c.ilot_perf, |c| c.ilot_perf = !c.ilot_perf);
         self.button(p, x, y, tr("+ Widget Performances", "+ Performance widget"), Act::Widget(3));
         self.section(p, x, y, tr("Quoi afficher", "What to show"));
@@ -2095,6 +2143,18 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
 }
 
 const WM_MOUSELEAVE_: u32 = 0x02A3;
+
+/// Les écrans et leur nom, dans l'ordre où ils sont posés, de gauche à droite.
+fn ecrans_nommes() -> Vec<(String, crate::ecrans::Ecran)> {
+    let mut ecs = crate::ecrans::tous();
+    ecs.sort_by_key(|e| (e.rect.left, e.rect.top));
+    let nommer = |(i, e): (usize, crate::ecrans::Ecran)| {
+        let taille = format!("{} × {}", e.rect.right - e.rect.left, e.rect.bottom - e.rect.top);
+        let nom = if e.principal { format!("{} ({taille})", tr("Principal", "Main")) } else { format!("{} {} ({taille})", tr("Écran", "Screen"), i + 1) };
+        (nom, e)
+    };
+    ecs.into_iter().enumerate().map(nommer).collect()
+}
 
 #[cfg(test)]
 mod tests {
