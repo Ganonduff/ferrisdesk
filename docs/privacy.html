@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferrisdesk: privacy</title>
+<meta name="description" content="What Ferrisdesk keeps on your PC, and when it goes online.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.ico" sizes="any">
+<meta name="theme-color" content="#1c1c24">
+<style>
+  :root{--bg:#14141a;--panel:#1c1c24;--panel2:#24242f;--line:#2f2f3d;--text:#ececf3;--dim:#b4b4c6;--rust:#e6501f;--rust2:#f47a45}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:16px/1.65 system-ui,"Segoe UI",Roboto,sans-serif}
+  a{color:var(--rust2);text-decoration:none} a:hover{text-decoration:underline}
+  .wrap{max-width:760px;margin:0 auto;padding:0 24px 64px}
+  header{display:flex;align-items:center;justify-content:space-between;padding:20px 0}
+  .brand{display:flex;align-items:center;gap:12px;font-weight:700;font-size:20px;color:var(--text)} .brand img{width:36px;height:36px}
+  .lang{background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:4px 10px;font:inherit;font-size:14px;cursor:pointer} .lang:hover{border-color:var(--rust)}
+  h1{font-size:clamp(32px,5vw,44px);line-height:1.15;margin:36px 0 4px;letter-spacing:-.02em}
+  h2{font-size:23px;margin:44px 0 8px;letter-spacing:-.01em}
+  p,li{color:var(--dim)} li{margin:10px 0} ul{padding-left:22px;margin:0} b{color:var(--text)}
+  .date{margin:0 0 24px;font-size:14px}
+  .court{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 22px;color:var(--dim)}
+  .tab{display:grid;gap:12px} .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 20px}
+  .card h3{margin:0 0 6px;font-size:17px} .card p{margin:4px 0;font-size:15px}
+  code{background:var(--panel2);padding:1px 6px;border-radius:5px;font:14px ui-monospace,Consolas,monospace;color:#f3d9cf;overflow-wrap:anywhere}
+  [data-l]{display:none} html[lang=en] [data-l=en], html[lang=fr] [data-l=fr]{display:revert}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a class="brand" href="./"><img src="favicon.svg" alt="">Ferrisdesk</a>
+    <button class="lang" id="lang" type="button" aria-label="Language">FR</button>
+  </header>
+  <h1><span data-l="en">Privacy</span><span data-l="fr">Confidentialité</span></h1>
+  <p class="date"><span data-l="en">Ferrisdesk for Windows · December 30, 2026</span><span data-l="fr">Ferrisdesk pour Windows · 30 décembre 2026</span></p>
+  <div class="court"><span data-l="en"><b>In short:</b> I collect nothing about you. Ferrisdesk has no account, no ads and no usage tracking. What it needs stays on your PC, and it goes online only in the cases listed below.</span><span data-l="fr"><b>En bref :</b> je ne collecte rien sur toi. Ferrisdesk n'a ni compte, ni publicité, ni suivi d'utilisation. Ce dont il a besoin reste sur ton PC, et il va en ligne seulement dans les cas listés plus bas.</span></div>
+  <h2><span data-l="en">What stays on your PC</span><span data-l="fr">Ce qui reste sur ton PC</span></h2>
+  <ul>
+    <li><span data-l="en"><b>Your settings</b>, pens, widgets, memos and shelf. If you add them, this includes your weather city and your calendar link.</span><span data-l="fr"><b>Tes réglages</b>, tes enclos, tes widgets, tes mémos et ton étagère. Si tu les ajoutes, cela comprend la ville de ta météo et le lien de ton agenda.</span></li>
+    <li><span data-l="en"><b>Your files.</b> The ones you put in a pen or under the flap are moved to Ferrisdesk's folder on your PC. When Ferrisdesk closes, the files of your pens go back to the desktop.</span><span data-l="fr"><b>Tes fichiers.</b> Ceux que tu mets dans un enclos ou sous le rabat sont déplacés dans le dossier de Ferrisdesk, sur ton PC. Quand Ferrisdesk se ferme, les fichiers de tes enclos reviennent sur le bureau.</span></li>
+    <li><span data-l="en"><b>Clipboard history</b>, off until you turn it on. Copies stay in memory only. What you pin is saved to disk, encrypted for your Windows account. So is the whole history if you choose to keep it after a restart. It can contain passwords you copy, but it skips what password managers mark as private.</span><span data-l="fr"><b>L'historique du presse-papiers</b>, désactivé tant que tu ne l'actives pas. Les copies restent en mémoire seulement. Ce que tu épingles est enregistré sur le disque, chiffré pour ton compte Windows. Tout l'historique l'est aussi si tu choisis de le garder après un redémarrage. Il peut contenir des mots de passe que tu copies, mais il ignore ce que les gestionnaires de mots de passe marquent comme privé.</span></li>
+    <li><span data-l="en"><b>A copy of your calendar</b>, if you add one, so that it works offline.</span><span data-l="fr"><b>Une copie de ton agenda</b>, si tu en ajoutes un, pour qu'il marche hors ligne.</span></li>
+    <li><span data-l="en"><b>A small technical log</b>: starts, errors and crashes, sometimes with the name of an app. It is never sent.</span><span data-l="fr"><b>Un petit journal technique</b> : démarrages, erreurs et plantages, parfois avec le nom d'une appli. Il n'est jamais envoyé.</span></li>
+  </ul>
+  <h2><span data-l="en">What Ferrisdesk reads, without saving it</span><span data-l="fr">Ce que Ferrisdesk lit, sans l'enregistrer</span></h2>
+  <ul>
+    <li><span data-l="en"><b>Your notifications</b>, to show them in the island, if Windows allows it.</span><span data-l="fr"><b>Tes notifications</b>, pour les montrer dans l'îlot, si Windows l'autorise.</span></li>
+    <li><span data-l="en"><b>The screen</b>, to show your wallpaper on the flap and live previews of your windows.</span><span data-l="fr"><b>L'écran</b>, pour montrer ton fond d'écran sur le rabat et l'aperçu en direct de tes fenêtres.</span></li>
+    <li><span data-l="en"><b>File names</b>, when you search. The content of your files is not read.</span><span data-l="fr"><b>Le nom de tes fichiers</b>, quand tu fais une recherche. Leur contenu n'est pas lu.</span></li>
+    <li><span data-l="en"><b>The song being played</b>, your open windows and how busy your PC is.</span><span data-l="fr"><b>Le morceau en cours</b>, tes fenêtres ouvertes et l'activité de ton PC.</span></li>
+    <li><span data-l="en"><b>Which apps use the microphone or camera</b>, from the list Windows keeps. Ferrisdesk never opens them itself.</span><span data-l="fr"><b>Les applis qui utilisent le micro ou la caméra</b>, d'après la liste que Windows tient à jour. Ferrisdesk ne les ouvre jamais lui-même.</span></li>
+    <li><span data-l="en"><b>Keyboard shortcuts.</b> If you let the Windows key open the app view, Ferrisdesk only checks whether that key is pressed alone. It does not record what you type.</span><span data-l="fr"><b>Les raccourcis clavier.</b> Si tu laisses la touche Windows ouvrir la vue des applis, Ferrisdesk regarde seulement si cette touche est appuyée seule. Il n'enregistre pas ce que tu tapes.</span></li>
+  </ul>
+  <h2><span data-l="en">When Ferrisdesk goes online</span><span data-l="fr">Quand Ferrisdesk va en ligne</span></h2>
+  <p><span data-l="en">Like any website, the services below see your IP address. Their own privacy rules apply.</span><span data-l="fr">Comme tout site web, les services ci-dessous voient ton adresse IP. Leurs propres règles de confidentialité s'appliquent.</span></p>
+  <div class="tab">
+    <div class="card"><h3><span data-l="en">Weather</span><span data-l="fr">Météo</span></h3><p><span data-l="en"><b>When:</b> Only if you turn it on.</span><span data-l="fr"><b>Quand :</b> Seulement si tu l'actives.</span></p><p><span data-l="en"><b>What is sent:</b> The city you type, then its position, to <a href="https://open-meteo.com/en/terms">Open-Meteo</a>. Ferrisdesk does not use your PC's location.</span><span data-l="fr"><b>Ce qui est envoyé :</b> La ville que tu écris, puis sa position, à <a href="https://open-meteo.com/en/terms">Open-Meteo</a>. Ferrisdesk n'utilise pas la position de ton PC.</span></p></div>
+    <div class="card"><h3><span data-l="en">Calendar</span><span data-l="fr">Agenda</span></h3><p><span data-l="en"><b>When:</b> Only if you add a link. It is read again every 30 minutes.</span><span data-l="fr"><b>Quand :</b> Seulement si tu ajoutes un lien. Il est relu toutes les 30 minutes.</span></p><p><span data-l="en"><b>What is sent:</b> A request to the address you gave.</span><span data-l="fr"><b>Ce qui est envoyé :</b> Une demande à l'adresse que tu as donnée.</span></p></div>
+    <div class="card"><h3><span data-l="en">Web search</span><span data-l="fr">Recherche web</span></h3><p><span data-l="en"><b>When:</b> Only when you ask for it.</span><span data-l="fr"><b>Quand :</b> Seulement quand tu le demandes.</span></p><p><span data-l="en"><b>What is sent:</b> What you typed, opened in your browser with the search engine you chose.</span><span data-l="fr"><b>Ce qui est envoyé :</b> Ce que tu as tapé, ouvert dans ton navigateur avec le moteur de recherche que tu as choisi.</span></p></div>
+    <div class="card"><h3><span data-l="en">App updates</span><span data-l="fr">Mises à jour de tes applis</span></h3><p><span data-l="en"><b>When:</b> GitHub version only, when you open that tab, or every 3 hours if you turn on the count.</span><span data-l="fr"><b>Quand :</b> Version GitHub seulement, quand tu ouvres cet onglet, ou toutes les 3 heures si tu actives leur nombre.</span></p><p><span data-l="en"><b>What is sent:</b> Windows' own tools, winget and Windows Update, contact their services.</span><span data-l="fr"><b>Ce qui est envoyé :</b> Les outils de Windows, winget et Windows Update, contactent leurs services.</span></p></div>
+    <div class="card"><h3><span data-l="en">Ferrisdesk updates</span><span data-l="fr">Mises à jour de Ferrisdesk</span></h3><p><span data-l="en"><b>When:</b> GitHub version: at startup, then every 6 hours. You can turn this off in Settings → About.</span><span data-l="fr"><b>Quand :</b> Version GitHub : au démarrage, puis toutes les 6 heures. Tu peux couper cette recherche dans Réglages → À propos.</span></p><p><span data-l="en"><b>What is sent:</b> The version number of Ferrisdesk, to GitHub. For the Microsoft Store version, the Store takes care of updates.</span><span data-l="fr"><b>Ce qui est envoyé :</b> Le numéro de version de Ferrisdesk, à GitHub. Pour la version du Microsoft Store, c'est le Store qui s'en charge.</span></p></div>
+  </div>
+  <h2><span data-l="en">What I receive</span><span data-l="fr">Ce que je reçois</span></h2>
+  <p><span data-l="en">Nothing from the app itself. GitHub and the Microsoft Store give me overall figures, such as the number of downloads. The Store can also give me crash reports if Windows is set to send them, without your name.</span><span data-l="fr">Rien de l'appli elle-même. GitHub et le Microsoft Store me donnent des chiffres d'ensemble, comme le nombre de téléchargements. Le Store peut aussi me donner des rapports de plantage si Windows est réglé pour les envoyer, sans ton nom.</span></p>
+  <h2><span data-l="en">Erasing everything</span><span data-l="fr">Tout effacer</span></h2>
+  <ul>
+    <li><span data-l="en">First take back the files you keep under the flap, and quit Ferrisdesk from its icon near the clock.</span><span data-l="fr">Reprends d'abord les fichiers que tu gardes sous le rabat, puis quitte Ferrisdesk depuis son icône près de l'horloge.</span></li>
+    <li><span data-l="en">Then delete its folder. GitHub version: <code>%LOCALAPPDATA%\Ferrisdesk</code>. Microsoft Store version: <code>%USERPROFILE%\Ferrisdesk</code>. Uninstalling the Store version leaves this folder in place, so that you do not lose your files.</span><span data-l="fr">Supprime ensuite son dossier. Version GitHub : <code>%LOCALAPPDATA%\Ferrisdesk</code>. Version du Microsoft Store : <code>%USERPROFILE%\Ferrisdesk</code>. Désinstaller la version du Store laisse ce dossier en place, pour que tu ne perdes pas tes fichiers.</span></li>
+    <li><span data-l="en">Backups you saved yourself are wherever you put them. They are not encrypted.</span><span data-l="fr">Les sauvegardes que tu as enregistrées toi-même sont là où tu les as mises. Elles ne sont pas chiffrées.</span></li>
+  </ul>
+  <h2><span data-l="en">This website</span><span data-l="fr">Ce site</span></h2>
+  <p><span data-l="en">It is hosted by GitHub Pages, which sees your IP address. It has no ads or visit tracking. It only remembers your language, in your browser.</span><span data-l="fr">Il est hébergé par GitHub Pages, qui voit ton adresse IP. Il n'a ni publicité ni suivi des visites. Il retient seulement ta langue, dans ton navigateur.</span></p>
+  <h2><span data-l="en">Changes and contact</span><span data-l="fr">Changements et contact</span></h2>
+  <p><span data-l="en">If Ferrisdesk starts handling data differently, this page will change first, with a new date at the top.</span><span data-l="fr">Si Ferrisdesk se met à traiter des données autrement, cette page changera d'abord, avec une nouvelle date en haut.</span></p>
+  <!-- CONTACT -->
+  <p><span data-l="en">Ferrisdesk is published by minm.cc. A question? <a href="https://github.com/Ganonduff/ferrisdesk/issues">Write on GitHub</a>. Messages there are public: do not put anything private in them.</span><span data-l="fr">Ferrisdesk est publié par minm.cc. Une question ? <a href="https://github.com/Ganonduff/ferrisdesk/issues">Écris sur GitHub</a>. Les messages y sont publics : n'y mets rien de privé.</span></p>
+</div>
+<script>
+  (function(){
+    // ?lang=fr or ?lang=en in the address, then the saved choice, then the browser's language.
+    var lang = (/[?&]lang=(fr|en)/.exec(location.search) || [])[1];
+    try { lang = lang || localStorage.getItem('ferrisdesk-lang'); } catch(e) {}
+    lang = lang || ((navigator.language || 'en').toLowerCase().indexOf('fr') === 0 ? 'fr' : 'en');
+    var btn = document.getElementById('lang');
+    function apply(l){
+      document.documentElement.lang = l;
+      document.title = l === 'fr' ? 'Ferrisdesk : confidentialité' : 'Ferrisdesk: privacy';
+      btn.textContent = l === 'fr' ? 'EN' : 'FR';
+    }
+    btn.addEventListener('click', function(){
+      apply(document.documentElement.lang === 'fr' ? 'en' : 'fr');
+      try { localStorage.setItem('ferrisdesk-lang', document.documentElement.lang); } catch(e) {}
+    });
+    apply(lang);
+  })();
+</script>
+</body>
+</html>
