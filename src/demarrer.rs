@@ -113,7 +113,8 @@ const ABSENTE: u32 = 100;
 /// Windows 10 n'a qu'une place pour le menu.
 pub fn deux_places() -> bool {
     static OUI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OUI.get_or_init(|| unsafe {
+    // (La version du Store ne peut pas changer ce réglage de Windows.)
+    *OUI.get_or_init(|| !crate::magasin::oui() && unsafe {
         let mut b = [0u16; 16];
         let mut n = std::mem::size_of_val(&b) as u32;
         let r = RegGetValueW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as *mut c_void), Some(&mut n));

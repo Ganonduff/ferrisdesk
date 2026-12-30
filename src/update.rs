@@ -180,7 +180,8 @@ fn prevenir(h: isize, wp: usize) {
 /// Cherche une nouvelle version. `auto` : recherche de fond (espacée de 6 h, et la
 /// nouvelle version est annoncée) ; sinon l'utilisateur a cliqué.
 pub fn verifier(notify: HWND, auto: bool) {
-    if matches!(etat(), Etat::Verification | Etat::Telechargement) {
+    // Le Store s'en charge.
+    if crate::magasin::oui() || matches!(etat(), Etat::Verification | Etat::Telechargement) {
         return;
     }
     if let Ok(mut d) = DERNIERE.lock() {

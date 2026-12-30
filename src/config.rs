@@ -729,6 +729,7 @@ pub const APPLIS_SYSTEME: [&str; 7] = ["sys:calc", "sys:taskmgr", "sys:desktop",
 
 impl Config {
     fn clamped(mut self) -> Self {
+        self.ilot_maj &= !crate::magasin::oui();
         self.taille_ouvert = self.taille_ouvert.clamp(OUVERT_MIN, OUVERT_MAX);
         self.taille_ferme = self.taille_ferme.clamp(FERME_MIN, FERME_MAX);
         self.enclos_opacite = self.enclos_opacite.min(100);

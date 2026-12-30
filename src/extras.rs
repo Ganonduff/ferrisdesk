@@ -357,6 +357,9 @@ pub fn dark_mode() -> bool {
 
 /// Bascule Windows entre mode clair et mode sombre.
 pub fn toggle_dark_mode() {
+    if crate::magasin::oui() {
+        return open_uri(w!("ms-settings:colors")); // ce choix se fait dans Windows
+    }
     let light: u32 = if dark_mode() { 1 } else { 0 };
     unsafe {
         let mut key = HKEY::default();

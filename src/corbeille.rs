@@ -127,6 +127,9 @@ pub fn icone_bureau_cachee() -> bool {
 
 /// Cache ou montre l'icône de la Corbeille sur le bureau, tout de suite.
 pub fn cacher_icone_bureau(cacher: bool) {
+    if crate::magasin::oui() {
+        return; // l'Explorateur ne le verrait pas
+    }
     unsafe {
         for cle in CLE_CACHEES {
             let mut hk = HKEY::default();

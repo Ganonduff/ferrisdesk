@@ -15,6 +15,7 @@ use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::magasin;
 use crate::render::Image;
 
 pub struct Item {
@@ -29,11 +30,17 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 
 /// Dossier de données : %LOCALAPPDATA%\Ferrisdesk. La première fois, on y reprend
 /// les données de l'ancienne version (dossier « Rabat », enclos appelés « Fences »).
+/// Version du Store : %USERPROFILE%\Ferrisdesk, car Windows effacerait l'autre avec l'appli.
 pub fn app_dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let base = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into()));
         let dir = base.join("Ferrisdesk");
+        if let (true, Ok(profil)) = (magasin::oui(), std::env::var("USERPROFILE")) {
+            let store = PathBuf::from(profil).join("Ferrisdesk");
+            copier_une_fois(&dir, &store);
+            return store;
+        }
         migrer_anciennes_donnees(&base.join("Rabat"), &dir);
         dir
     })
@@ -52,6 +59,19 @@ fn copier_dossier(de: &std::path::Path, vers: &std::path::Path) -> std::io::Resu
         }
     }
     Ok(())
+}
+
+/// Reprend les données de la version de GitHub, sans y toucher. En cas d'échec, rien ne reste
+/// à moitié : on part de zéro, et les originaux sont toujours là.
+pub(crate) fn copier_une_fois(de: &std::path::Path, vers: &std::path::Path) {
+    if vers.exists() || !de.exists() {
+        return;
+    }
+    let essai = vers.with_extension("copie");
+    let _ = std::fs::remove_dir_all(&essai);
+    if copier_dossier(de, &essai).and_then(|_| std::fs::rename(&essai, vers)).is_err() {
+        let _ = std::fs::remove_dir_all(&essai);
+    }
 }
 
 fn migrer_anciennes_donnees(ancien: &std::path::Path, nouveau: &std::path::Path) {
@@ -563,6 +583,9 @@ fn with_run_key<R>(f: impl FnOnce(HKEY) -> R) -> Option<R> {
 /// L'ancienne version se lançait avec Windows sous le nom « Rabat » : si c'est le
 /// cas, on remplace cette entrée par celle de Ferrisdesk (même choix de l'utilisateur).
 pub fn migrer_demarrage() {
+    if magasin::oui() {
+        return;
+    }
     with_run_key(|hk| unsafe {
         let ancien = w!("Rabat");
         if RegQueryValueExW(hk, ancien, None, None, None, None) == ERROR_SUCCESS {
@@ -576,12 +599,18 @@ pub fn migrer_demarrage() {
 }
 
 pub fn autostart_enabled() -> bool {
+    if magasin::oui() {
+        return magasin::demarrage();
+    }
     with_run_key(|hk| unsafe { RegQueryValueExW(hk, VALUE, None, None, None, None) == ERROR_SUCCESS }).unwrap_or(false)
 }
 
 /// Ferrisdesk se lancera vraiment avec Windows : l'entrée existe, et elle n'a pas été
 /// désactivée dans le Gestionnaire des tâches (premier octet impair).
 pub fn autostart_actif() -> bool {
+    if magasin::oui() {
+        return magasin::demarrage();
+    }
     let mut b = [0u8; 12];
     let mut n = b.len() as u32;
     let cle = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
@@ -590,6 +619,9 @@ pub fn autostart_actif() -> bool {
 }
 
 pub fn set_autostart(on: bool) {
+    if magasin::oui() {
+        return magasin::choisir_demarrage(on);
+    }
     with_run_key(|hk| unsafe {
         if on {
             let exe = std::env::current_exe().unwrap_or_default();
@@ -610,6 +642,10 @@ const CLE_BUREAU: &str = "Software\\Classes\\DesktopBackground\\Shell\\Ferrisdes
 /// Ajoute « Réglages de Ferrisdesk » au menu du bureau, ou l'enlève. Réécrit à chaque
 /// démarrage, car le programme a pu changer de dossier et l'utilisateur de langue.
 pub fn menu_bureau(on: bool) {
+    // (L'Explorateur ne verrait pas ce que la version du Store écrit dans le registre.)
+    if magasin::oui() {
+        return;
+    }
     static FAIT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let exe = std::env::current_exe().unwrap_or_default().display().to_string();
     let texte = crate::i18n::tr("Réglages de Ferrisdesk", "Ferrisdesk settings");

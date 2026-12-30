@@ -24,6 +24,7 @@ use crate::enclos;
 use crate::i18n::tr;
 use crate::raccourcis::{self, Action, Touches};
 use crate::render::{Canvas, Text};
+use crate::magasin;
 use crate::sauvegarde::{self, Sauvegarde};
 use crate::{reprise, stash, Surface};
 
@@ -209,6 +210,7 @@ enum Act {
     MajVerifier,
     MajInstaller,
     MajPage,
+    MajStore,
     PageCapteurs,
     /// Choisir un dossier à garder dans le dock.
     DossierDock,
@@ -552,13 +554,15 @@ impl Ui {
         self.section(p, x, y, "Windows");
         let auto = stash::autostart_enabled();
         self.toggle(p, x, y, w, tr("Démarrer avec Windows", "Start with Windows"), tr("Ferrisdesk se lance à l'ouverture de session.", "Ferrisdesk starts when you sign in."), auto, Act::Autostart(!auto));
-        self.option(
-            p, x, y, w,
-            tr("Menu clic droit du bureau", "Desktop right-click menu"),
-            tr("Ajoute « Réglages de Ferrisdesk ». Sous Windows 11, il est dans « Afficher plus d'options ».", "Adds “Ferrisdesk settings”. On Windows 11, it is under “Show more options”."),
-            c.menu_bureau,
-            |c| c.menu_bureau = !c.menu_bureau,
-        );
+        if !magasin::oui() {
+            self.option(
+                p, x, y, w,
+                tr("Menu clic droit du bureau", "Desktop right-click menu"),
+                tr("Ajoute « Réglages de Ferrisdesk ». Sous Windows 11, il est dans « Afficher plus d'options ».", "Adds “Ferrisdesk settings”. On Windows 11, it is under “Show more options”."),
+                c.menu_bureau,
+                |c| c.menu_bureau = !c.menu_bureau,
+            );
+        }
         self.option(
             p, x, y, w,
             tr("Menus en verre dépoli", "Frosted glass menus"),
@@ -792,13 +796,15 @@ impl Ui {
         }
         self.option(p, x, y, w, tr("Cloche des notifications", "Notification bell"), tr("Et leur liste dans l'îlot ouvert.", "And their list in the open island."), c.ilot_notifs, |c| c.ilot_notifs = !c.ilot_notifs);
         self.option(p, x, y, w, tr("Morceau en cours", "Now playing"), tr("Titre et pochette. L'onglet Lecture est là dans tous les cas.", "Title and cover. The Player tab is there either way."), c.ilot_media, |c| c.ilot_media = !c.ilot_media);
-        self.option(
-            p, x, y, w,
-            tr("Mises à jour des applis", "App updates"),
-            tr("Leur nombre. Ferrisdesk cherche alors toutes les 3 heures.", "How many there are. Ferrisdesk then checks every 3 hours."),
-            c.ilot_maj,
-            |c| c.ilot_maj = !c.ilot_maj,
-        );
+        if !magasin::oui() {
+            self.option(
+                p, x, y, w,
+                tr("Mises à jour des applis", "App updates"),
+                tr("Leur nombre. Ferrisdesk cherche alors toutes les 3 heures.", "How many there are. Ferrisdesk then checks every 3 hours."),
+                c.ilot_maj,
+                |c| c.ilot_maj = !c.ilot_maj,
+            );
+        }
         self.option(
             p, x, y, w,
             tr("Micro et caméra", "Microphone and camera"),
@@ -1327,6 +1333,23 @@ impl Ui {
         self.label(x, *y, concat!("Ferrisdesk ", env!("CARGO_PKG_VERSION")), 16.0, p.text);
         *y += 28.0 * s;
         self.note(p, x, y, w, tr("Range et personnalise le bureau de Windows. Écrit en Rust.", "Organizes and customizes the Windows desktop. Written in Rust."));
+        if magasin::oui() {
+            self.note(
+                p, x, y, w,
+                tr(
+                    "Ferrisdesk va en ligne seulement si tu t'en sers, pour la météo, ton agenda ou une recherche web. Le Microsoft Store s'occupe de ses mises à jour.",
+                    "Ferrisdesk goes online only if you use them: the weather, your calendar or a web search. The Microsoft Store takes care of its updates.",
+                ),
+            );
+            self.note(
+                p, x, y, w,
+                tr(
+                    "Tes fichiers des enclos et du rabat sont dans le dossier « Ferrisdesk » de ton dossier personnel. Ils y restent si tu désinstalles l'appli.",
+                    "The files in your pens and under the flap are in the “Ferrisdesk” folder of your user folder. They stay there if you uninstall the app.",
+                ),
+            );
+            return self.button(p, x, y, tr("Chercher dans le Microsoft Store", "Check in the Microsoft Store"), Act::MajStore);
+        }
         self.note(
             p, x, y, w,
             tr(
@@ -1893,6 +1916,10 @@ impl Ui {
             Act::MajInstaller => {
                 let h = HWND(MAIN.load(Ordering::Relaxed) as *mut c_void);
                 crate::update::installer(h);
+                false
+            }
+            Act::MajStore => {
+                crate::extras::open_uri(w!("ms-windows-store://downloadsandupdates"));
                 false
             }
             Act::MajPage => {

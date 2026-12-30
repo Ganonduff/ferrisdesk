@@ -2352,8 +2352,10 @@ fn menu(hwnd: HWND, i: usize) {
                 m.push(Entry::Off(vider));
                 m.push(Entry::Off(restaurer));
             }
-            m.push(Entry::Sep);
-            m.push(Entry::Item(4, tr("Cacher l'icône du bureau", "Hide the desktop icon"), cachee));
+            if !crate::magasin::oui() {
+                m.push(Entry::Sep);
+                m.push(Entry::Item(4, tr("Cacher l'icône du bureau", "Hide the desktop icon"), cachee));
+            }
             m.push(Entry::Sep);
             m.push(Entry::Item(9, tr("Réglages du dock…", "Dock settings…"), false));
             match show_menu_bas(hwnd, &m) {

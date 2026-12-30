@@ -21,7 +21,7 @@ use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_COPY_ALLOWED};
 use windows::Win32::System::JobObjects::IsProcessInJob;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEDIR, SHCNF_PATHW};
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetSystemMetrics, SM_SHUTTINGDOWN};
 
 use crate::{bureau, config, corbeille, demarrer, dock, enclos, journal, stash};
 
@@ -288,8 +288,9 @@ const DETACHE: &str = "--detache";
 /// met à jour). Dans ce cas, Ferrisdesk se fait relancer par l'Explorateur, hors de ce job.
 /// Vrai si un autre Ferrisdesk prend la suite. (COM n'a pas besoin d'être initialisé avant.)
 pub fn se_detacher(args: &[String]) -> bool {
-    // En administrateur, l'Explorateur nous relancerait sans ces droits.
-    if args.iter().any(|a| a == DETACHE) || !dans_un_job() || parent_explorateur() || instance_ouverte() || administrateur() {
+    // En administrateur, l'Explorateur nous relancerait sans ces droits ; et, venu du Store,
+    // hors de son paquet.
+    if crate::magasin::oui() || args.iter().any(|a| a == DETACHE) || !dans_un_job() || parent_explorateur() || instance_ouverte() || administrateur() {
         return false;
     }
     let Ok(exe) = std::env::current_exe() else { return false };
@@ -352,6 +353,24 @@ pub fn instance_ouverte() -> bool {
     unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, INSTANCE).map(|h| CloseHandle(h)).is_ok() }
 }
 
+/// Un autre Ferrisdesk a-t-il pris la suite ? Le verrou ne suffit pas : un ancien, resté bloqué
+/// en quittant, le garde ouvert sans rien ranger. Un vrai montre sa fenêtre, mais il peut
+/// d'abord attendre 8 s que l'ancien réponde (voir `main`).
+fn suite_prise() -> bool {
+    let debut = Instant::now();
+    while instance_ouverte() && debut.elapsed() < Duration::from_secs(15) {
+        if fenetre_ouverte() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+fn fenetre_ouverte() -> bool {
+    unsafe { FindWindowW(w!("FerrisdeskWindow"), PCWSTR::null()).is_ok() }
+}
+
 /// À appeler tout au début de `main` : vrai si ce processus était un gardien (et a fini).
 pub fn role(args: &[String]) -> bool {
     let pid = args.get(2).and_then(|p| p.parse::<u32>().ok());
@@ -382,9 +401,12 @@ fn garder(pid: u32) {
             std::thread::sleep(Duration::from_millis(100));
         }
         let _ = windows::Win32::System::Ole::OleInitialize(None);
-        let _v = Verrou::prendre();
         // Relancé entre-temps : c'est lui qui s'occupe du bureau.
-        if instance_ouverte() {
+        if suite_prise() {
+            return;
+        }
+        let _v = Verrou::prendre();
+        if fenetre_ouverte() {
             return;
         }
         if code != 0 {

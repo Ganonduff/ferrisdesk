@@ -38,6 +38,7 @@ mod ilot;
 mod journal;
 mod lanceur;
 mod logiciels;
+mod magasin;
 mod media;
 mod menu;
 mod menu_shell;
@@ -1484,6 +1485,7 @@ fn main() {
         }
 
         journal::install();
+        magasin::relance_apres_maj();
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // OLE (et pas seulement COM) : nécessaire pour le glisser-déposer des enclos.
         let _ = OleInitialize(None);

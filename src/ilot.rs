@@ -1020,7 +1020,10 @@ impl Island {
         if trayhost::running() && !(cfg.dock && cfg.dock_zone) {
             v.push((P_CACHEES, IC_CACHEES));
         }
-        v.push((P_MAJ, IC_MAJ));
+        // (Le Store ne veut pas d'une appli qui en installe d'autres.)
+        if !crate::magasin::oui() {
+            v.push((P_MAJ, IC_MAJ));
+        }
         v.push((P_CONTROLES, IC_CTRL));
         v
     }
