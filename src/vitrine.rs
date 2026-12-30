@@ -63,7 +63,7 @@ fn crete(c: &Crete, x: f32, y: f32) -> Option<Rgb> {
     let dev = (x - px) / (y - py).max(1.0);
     let arete = 0.25 * (alea(graine + i as u32 + 7) - 0.5) + 0.16 * (((y - py) / 58.0).fract() - 0.5).abs();
     let lumiere = if dev < arete { 0.85 } else { 0.22 };
-    let facette = alea(graine * 77 + i as u32 * 13 + (dev * 2.6 + 9.0) as u32 * 31) * 0.2;
+    let facette = alea((graine * 77 + i as u32 * 13).wrapping_add(((dev * 2.6 + 9.0) as u32).wrapping_mul(31))) * 0.2;
     Some(melange(sombre, clair, lumiere - 0.11 + facette))
 }
 

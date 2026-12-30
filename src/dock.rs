@@ -2749,9 +2749,10 @@ pub(crate) mod tests {
         let n = d.items.iter().position(|i| matches!(i.kind, Kind::App { pinned: false, .. })).unwrap_or(d.items.len());
         d.items.insert(n, Item::new(Kind::Downloads, "Downloads", None));
         d.items.insert(n + 1, Item::new(Kind::Trash, "Recycle Bin", None));
+        perf::avancer(mesures);
         d.tuiles = perf::tuiles(&config::get().perf_mesures, mesures);
         d.items.extend(d.tuiles.iter().enumerate().map(|(i, t)| Item::new(Kind::Perf(i, t.largeur()), t.bulle(), None)));
-        for k in [Kind::TrayChevron, Kind::TrayNet, Kind::TrayVol, Kind::TrayLangue("FRA".into()), Kind::ShowDesktop] {
+        for k in [Kind::TrayChevron, Kind::TrayNet, Kind::TrayVol, Kind::TrayLangue(tr("FRA", "ENG").into()), Kind::ShowDesktop] {
             d.items.push(Item::new(k, "", None));
         }
         d.draw();
