@@ -107,6 +107,7 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 
 - Replie un coin du bureau pour garder des fichiers dessous. Dépose des fichiers sur le coin pour les y mettre.
 - Le dos du rabat montre ton fond d'écran en direct, même animé.
+- Il peut rester au-dessus de tes fenêtres, et se cacher pendant les jeux et vidéos en plein écran.
 
 ### Raccourcis clavier
 

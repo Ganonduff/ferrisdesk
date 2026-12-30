@@ -105,6 +105,8 @@ const TIMER_ID: usize = 1;
 const POLL_TIMER: usize = 2;
 /// Recherche de mise à jour : 20 s après le démarrage, puis toutes les 6 heures.
 const MAJ_TIMER: usize = 3;
+/// Le rabat est au-dessus des fenêtres : une appli est-elle passée en plein écran ?
+const PLEIN_TIMER: usize = 4;
 const CELL: f32 = 80.0; // taille d'une case d'élément (px à 100 %)
 const PAD: f32 = 14.0;
 
@@ -116,6 +118,8 @@ fn flips() -> (bool, bool) {
 
 /// Ouvert par un raccourci, le rabat passe devant les fenêtres jusqu'à ce qu'il se referme.
 static RABAT_DEVANT: AtomicBool = AtomicBool::new(false);
+/// Une appli est en plein écran : le rabat s'efface.
+static RABAT_CACHE: AtomicBool = AtomicBool::new(false);
 
 fn topmost() -> bool {
     config::get().au_dessus || RABAT_DEVANT.load(Ordering::Relaxed)
@@ -275,6 +279,13 @@ impl App {
     }
 
     /// Calcule la taille et la position selon le moniteur principal et sa mise à l'échelle.
+    /// L'écran du rabat, en entier.
+    fn ecran(&self) -> RECT {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = unsafe { GetMonitorInfoW(self.monitor, &mut mi) };
+        mi.rcMonitor
+    }
+
     fn relayout(&mut self) {
         unsafe {
             let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
@@ -684,12 +695,33 @@ fn move_and_refresh(hwnd: HWND, items: &[PathBuf], dest: &std::path::Path) {
 
 /// Affiche le rabat, ou le cache s'il est désactivé.
 fn montrer_rabat(hwnd: HWND) {
-    let on = config::get().rabat;
+    let c = config::get();
+    let suivre = c.rabat && c.au_dessus && c.rabat_plein_ecran;
+    if !suivre {
+        RABAT_CACHE.store(false, Ordering::Relaxed);
+    }
+    let on = c.rabat && !RABAT_CACHE.load(Ordering::Relaxed);
     if !on {
         with_app(|a| a.set_open(false));
     }
     unsafe {
+        if suivre {
+            SetTimer(hwnd, PLEIN_TIMER, 1000, None);
+        } else {
+            let _ = KillTimer(hwnd, PLEIN_TIMER);
+        }
         let _ = ShowWindow(hwnd, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+}
+
+/// Cache le rabat pendant un jeu ou une vidéo en plein écran sur son écran, puis le remet.
+fn suivre_plein_ecran(hwnd: HWND) {
+    // Demandé par son raccourci, ou un fichier en route vers une fenêtre : il reste.
+    let plein = with_app(|a| !RABAT_DEVANT.load(Ordering::Relaxed) && a.glisse.is_none() && ilot::fullscreen_app(&a.ecran()));
+    if let Some(plein) = plein {
+        if RABAT_CACHE.swap(plein, Ordering::Relaxed) != plein {
+            montrer_rabat(hwnd);
+        }
     }
 }
 
@@ -751,6 +783,9 @@ fn raccourci_rabat(hwnd: HWND) {
             with_app(|a| a.set_open(false));
         } else {
             RABAT_DEVANT.store(true, Ordering::Relaxed);
+            if RABAT_CACHE.swap(false, Ordering::Relaxed) {
+                montrer_rabat(hwnd);
+            }
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             with_app(|a| a.set_open(true));
         }
@@ -941,6 +976,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     if config::get().maj_auto || update_immediate(&std::env::args().collect::<Vec<_>>()) {
                         update::verifier(hwnd, true);
                     }
+                } else if wp.0 == PLEIN_TIMER {
+                    suivre_plein_ecran(hwnd);
                 } else if wp.0 == POLL_TIMER {
                     enclos::poll();
                     // Un fichier a pu entrer dans la réserve ou en sortir sans passer par nous.
@@ -1533,6 +1570,72 @@ mod tests {
 
     extern "system" fn inerte(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         unsafe { DefWindowProcW(h, m, wp, lp) }
+    }
+
+    /// Le rabat s'efface devant une appli en plein écran, puis revient. Sur un bureau à part,
+    /// invisible : `cargo test rabat_plein_ecran_reel -- --ignored`
+    #[test]
+    #[ignore]
+    fn rabat_plein_ecran_reel() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateDesktopW(nom: PCWSTR, a: *const c_void, b: *const c_void, c: u32, acces: u32, d: *const c_void) -> isize;
+            fn SetThreadDesktop(h: isize) -> i32;
+        }
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        std::thread::spawn(|| unsafe {
+            let b = CreateDesktopW(w!("FerrisdeskEssai"), std::ptr::null(), std::ptr::null(), 0, 0x1000_0000, std::ptr::null());
+            assert!(b != 0 && SetThreadDesktop(b) != 0);
+            config::update(|c| {
+                *c = config::Config::default();
+                (c.rabat, c.au_dessus) = (true, true);
+            });
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            RegisterClassExW(&WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(inerte), hInstance: hinst, lpszClassName: w!("EssaiPlein"), ..Default::default() });
+            let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let h = CreateWindowExW(ex, w!("EssaiPlein"), w!(""), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None).unwrap();
+            let app = App::new(h);
+            APP.with(|a| *a.borrow_mut() = Some(app));
+            montrer_rabat(h);
+            let vu = || {
+                std::thread::sleep(std::time::Duration::from_millis(300)); // la liste des fenêtres sert 250 ms
+                suivre_plein_ecran(h);
+                IsWindowVisible(h).as_bool()
+            };
+            let e = with_app(|a| a.ecran()).unwrap();
+            assert!(vu(), "rien en plein écran");
+            let fenetre = |haut: i32| {
+                let f = CreateWindowExW(WS_EX_APPWINDOW, w!("EssaiPlein"), w!("Jeu"), WS_POPUP | WS_VISIBLE, e.left, e.top, e.right - e.left, haut, HWND::default(), HMENU::default(), hinst, None).unwrap();
+                let _ = SetForegroundWindow(f);
+                f
+            };
+            let petite = fenetre((e.bottom - e.top) / 2);
+            assert!(vu(), "une fenêtre ordinaire ne le cache pas");
+            let _ = DestroyWindow(petite);
+            with_app(|a| a.set_open(true));
+            let jeu = fenetre(e.bottom - e.top);
+            assert!(!vu(), "caché pendant le jeu");
+            assert!(!with_app(|a| a.open).unwrap(), "et refermé");
+            montrer_rabat(h);
+            assert!(!IsWindowVisible(h).as_bool(), "un réglage changé ne le ramène pas");
+            raccourci_rabat(h);
+            assert!(vu() && with_app(|a| a.open).unwrap(), "son raccourci le montre quand même");
+            with_app(|a| a.set_open(false));
+            RABAT_DEVANT.store(false, Ordering::Relaxed);
+            assert!(!vu());
+            config::update(|c| c.rabat_plein_ecran = false);
+            montrer_rabat(h);
+            assert!(IsWindowVisible(h).as_bool(), "option coupée");
+            config::update(|c| c.rabat_plein_ecran = true);
+            assert!(!vu());
+            let _ = DestroyWindow(jeu);
+            assert!(vu(), "le jeu est fermé");
+            APP.with(|a| *a.borrow_mut() = None);
+            let _ = DestroyWindow(h);
+        })
+        .join()
+        .unwrap();
     }
 
     /// Le vrai rabat, ouvert devant les fenêtres par son raccourci, puis refermé (visible 3 s,

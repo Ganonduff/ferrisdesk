@@ -612,13 +612,6 @@ impl Ui {
         if !c.rabat {
             return self.note(p, x, y, w, tr("Active-le pour voir ses réglages.", "Turn it on to see its settings."));
         }
-        self.section(p, x, y, tr("Apparence", "Appearance"));
-        self.choix(p, x, y, w, tr("Couleur de la réserve", "Stash color"), &[tr("Noir", "Black"), "Graphite", tr("Bleu nuit", "Midnight"), tr("Accent Windows", "Windows accent")], &FONDS, c.couleur_reserve, |c, v| c.couleur_reserve = v);
-        self.choix(p, x, y, w, tr("Dos du rabat", "Back of the flap"), &[tr("Fond d'écran en direct", "Live wallpaper"), tr("Papier", "Paper")], &[DosRabat::FondEcran, DosRabat::Papier], c.dos_rabat, |c, v| c.dos_rabat = v);
-        self.slider(p, x, y, w, tr("Taille ouvert", "Size when open"), c.taille_ouvert, config::OUVERT_MIN, config::OUVERT_MAX, "px", |c, v| c.taille_ouvert = v);
-        self.slider(p, x, y, w, tr("Taille replié", "Size when folded"), c.taille_ferme, config::FERME_MIN, config::FERME_MAX, "px", |c, v| c.taille_ferme = v);
-        self.section(p, x, y, tr("Emplacement", "Placement"));
-        self.choix(p, x, y, w, tr("Coin de l'écran", "Screen corner"), &[tr("Haut gauche", "Top left"), tr("Haut droite", "Top right"), tr("Bas gauche", "Bottom left"), tr("Bas droite", "Bottom right")], &COINS, c.coin, |c, v| c.coin = v);
         self.option(
             p, x, y, w,
             tr("Toujours au-dessus des fenêtres", "Always on top of windows"),
@@ -626,6 +619,17 @@ impl Ui {
             c.au_dessus,
             |c| c.au_dessus = !c.au_dessus,
         );
+        // (Sous les fenêtres, un jeu en plein écran le recouvre déjà.)
+        if c.au_dessus {
+            self.option(p, x, y, w, tr("Cacher en plein écran", "Hide in full screen"), tr("Pendant les jeux, les vidéos et les présentations.", "During games, videos and presentations."), c.rabat_plein_ecran, |c| c.rabat_plein_ecran = !c.rabat_plein_ecran);
+        }
+        self.section(p, x, y, tr("Apparence", "Appearance"));
+        self.choix(p, x, y, w, tr("Couleur de la réserve", "Stash color"), &[tr("Noir", "Black"), "Graphite", tr("Bleu nuit", "Midnight"), tr("Accent Windows", "Windows accent")], &FONDS, c.couleur_reserve, |c, v| c.couleur_reserve = v);
+        self.choix(p, x, y, w, tr("Dos du rabat", "Back of the flap"), &[tr("Fond d'écran en direct", "Live wallpaper"), tr("Papier", "Paper")], &[DosRabat::FondEcran, DosRabat::Papier], c.dos_rabat, |c, v| c.dos_rabat = v);
+        self.slider(p, x, y, w, tr("Taille ouvert", "Size when open"), c.taille_ouvert, config::OUVERT_MIN, config::OUVERT_MAX, "px", |c, v| c.taille_ouvert = v);
+        self.slider(p, x, y, w, tr("Taille replié", "Size when folded"), c.taille_ferme, config::FERME_MIN, config::FERME_MAX, "px", |c, v| c.taille_ferme = v);
+        self.section(p, x, y, tr("Emplacement", "Placement"));
+        self.choix(p, x, y, w, tr("Coin de l'écran", "Screen corner"), &[tr("Haut gauche", "Top left"), tr("Haut droite", "Top right"), tr("Bas gauche", "Bottom left"), tr("Bas droite", "Bottom right")], &COINS, c.coin, |c, v| c.coin = v);
         self.button(p, x, y, tr("Ouvrir le dossier de la réserve", "Open the stash folder"), Act::OpenStash);
     }
 
@@ -2192,7 +2196,7 @@ mod tests {
         crate::sysinfo::start_perf();
         std::thread::sleep(std::time::Duration::from_millis(1500));
         for tab in onglet::ORDRE.into_iter().chain([ACCUEIL]) {
-            config::update(|c| (c.bureaux_apercus, c.bureaux_ecran) = (true, "*".into()));
+            config::update(|c| (c.bureaux_apercus, c.bureaux_ecran, c.au_dessus) = (true, "*".into(), true));
             let mut u = essai(tab);
             if tab == onglet::GENERAL {
                 (u.retour, u.avis) = (Some("22/12/2026 à 12:10".into()), Some(tr("C'est fait : la sauvegarde est restaurée.", "Done: the backup is restored.").into()));

@@ -20,6 +20,29 @@ pub struct Image {
     pub px: Vec<u32>,
 }
 
+impl Image {
+    /// La même image dans une autre couleur : ses ombres et ses reflets restent.
+    pub fn teinte(&self, c: [u8; 3]) -> Image {
+        let lum = |p: u32| ((p >> 16) & 255) as f32 * 0.3 + ((p >> 8) & 255) as f32 * 0.59 + (p & 255) as f32 * 0.11;
+        let somme: f32 = self.px.iter().map(|p| (p >> 24) as f32).sum();
+        // La luminosité moyenne de l'image (de 0 à 1) devient la couleur demandée.
+        let m = (self.px.iter().map(|p| lum(*p)).sum::<f32>() / somme.max(1.0)).clamp(0.05, 0.95);
+        let px = self.px.iter().map(|p| {
+            let a = (p >> 24) as f32 / 255.0;
+            if a <= 0.0 {
+                return 0;
+            }
+            let l = (lum(*p) / 255.0 / a).min(1.0);
+            let [r, g, b] = c.map(|v| {
+                let v = v as f32;
+                (if l < m { v * l / m } else { v + (255.0 - v) * (l - m) / (1.0 - m) }) * a
+            });
+            pack(r, g, b, a)
+        });
+        Image { w: self.w, h: self.h, px: px.collect() }
+    }
+}
+
 #[inline]
 fn pack(r: f32, g: f32, b: f32, a: f32) -> u32 {
     let c = |v: f32| v.clamp(0.0, 255.0) as u32;

@@ -289,6 +289,8 @@ struct Dock {
     hover_t: f32,
     hide_t: f32,
     hidden_fs: bool,
+    /// L'icône du dossier Téléchargements, et la couleur de Windows qu'elle a prise.
+    telechargements: Option<([u8; 3], Option<Arc<Image>>)>,
     rects: Vec<(f32, f32, f32, f32)>,
     left_at: Option<Instant>,
     timer_on: bool,
@@ -1001,6 +1003,7 @@ impl Dock {
             hover_t: 0.0,
             hide_t: 0.0,
             hidden_fs: false,
+            telechargements: None,
             rects: Vec::new(),
             left_at: None,
             timer_on: false,
@@ -1182,7 +1185,12 @@ impl Dock {
         let pleine = pastilles::corbeille_pleine();
         let icone_corbeille = self.icon_cache.entry(if pleine { "corbeille:pleine" } else { "corbeille:vide" }.to_string()).or_insert_with(|| corbeille::icone(pleine).map(Arc::new)).clone();
         if let Some(dossier) = stash::telechargements_dir().filter(|_| cfg.dock_telechargements) {
-            let icone = self.icon_cache.entry("dossier:telechargements".to_string()).or_insert_with(|| stash::load_item(dossier).icon.map(Arc::new)).clone();
+            // À la couleur de Windows, comme le bouton Démarrer.
+            let accent = reglages::accent();
+            if self.telechargements.as_ref().map(|t| t.0) != Some(accent) {
+                self.telechargements = Some((accent, stash::load_item(dossier).icon.map(|i| Arc::new(i.teinte(accent)))));
+            }
+            let icone = self.telechargements.as_ref().and_then(|t| t.1.clone());
             items.push(Item::new(Kind::Downloads, tr("Téléchargements", "Downloads"), icone));
         }
         items.push(Item::new(Kind::Trash, tr("Corbeille", "Recycle Bin"), icone_corbeille));
@@ -2986,6 +2994,27 @@ pub(crate) mod tests {
                 let _ = DestroyWindow(d.hwnd);
             }
             let _ = DestroyWindow(fond);
+        }
+    }
+
+    /// Le vrai dossier Téléchargements de Windows, tel quel puis dans plusieurs couleurs.
+    #[test]
+    #[ignore]
+    fn rendu_telechargements() {
+        let icone = stash::load_item(stash::telechargements_dir().unwrap()).icon.unwrap();
+        let couleurs = [reglages::accent(), [0, 120, 215], [232, 17, 35], [16, 124, 16], [255, 185, 0], [136, 23, 152], [40, 40, 44]];
+        let (t, n) = (96, couleurs.len() as i32 + 1);
+        for (nom, fond) in [("sombre", [28, 28, 34]), ("clair", [240, 240, 244])] {
+            let mut c = Canvas::new(n * (t + 16), t + 16);
+            c.fill_round_rect(0.0, 0.0, c.w as f32, c.h as f32, 0.0, fond, 1.0);
+            for i in 0..n {
+                let x = i * (t + 16) + 8;
+                match couleurs.get((i - 1) as usize) {
+                    Some(k) => c.draw_image(&icone.teinte(*k), x, 8, t, 1.0, &|_, _| true),
+                    None => c.draw_image(&icone, x, 8, t, 1.0, &|_, _| true),
+                }
+            }
+            crate::render::enregistrer(&c, &format!("telechargements_{nom}"));
         }
     }
 

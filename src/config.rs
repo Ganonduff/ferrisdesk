@@ -217,6 +217,8 @@ impl DockCote {
 pub struct Config {
     pub langue: Langue,
     pub au_dessus: bool,
+    /// Au-dessus des fenêtres, le rabat se cache quand même pendant les jeux et vidéos en plein écran.
+    pub rabat_plein_ecran: bool,
     /// Le coin replié du bureau est affiché.
     pub rabat: bool,
     /// La fenêtre d'accueil a été vue. (Absent d'un fichier d'avant son arrivée : utilisateur
@@ -499,6 +501,7 @@ impl Default for Config {
         Self {
             langue: Langue::Auto,
             au_dessus: false,
+            rabat_plein_ecran: true,
             rabat: true,
             accueil_fait: false,
             coin: Coin::HautDroite,

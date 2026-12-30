@@ -106,6 +106,7 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 
 - Fold back a corner of the desktop to keep files under it. Drop files on the corner to put them there.
 - The back of the flap shows your wallpaper live, even an animated one.
+- It can stay on top of your windows, and hide during full-screen games and videos.
 
 ### Keyboard shortcuts
 
