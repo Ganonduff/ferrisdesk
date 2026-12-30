@@ -11,14 +11,14 @@
 
 <p align="center">
   <a href="https://github.com/Ganonduff/ferrisdesk/releases/latest"><b>Télécharger</b></a> ·
-  <a href="https://ganonduff.github.io/ferrisdesk/">Site web</a> ·
+  <a href="https://ferrisdesk.minm.cc/">Site web</a> ·
   <a href="https://buymeacoffee.com/ferrisdesk">☕ Offrir un café</a> ·
   <a href="README.md">English</a>
 </p>
 
 <p align="center">
-  <a href="https://ganonduff.github.io/ferrisdesk/#video"><img src="docs/img/demo-fr.webp" width="800" alt="Ferrisdesk en action : l’îlot, le rabat, la vue des applis et la mosaïque"></a>
-  <br><b><a href="https://ganonduff.github.io/ferrisdesk/#video">▶ Voir la vidéo (36 s)</a></b>
+  <a href="https://ferrisdesk.minm.cc/#video"><img src="docs/img/demo-fr.webp" width="800" alt="Ferrisdesk en action : l’îlot, le rabat, la vue des applis et la mosaïque"></a>
+  <br><b><a href="https://ferrisdesk.minm.cc/#video">▶ Voir la vidéo (36 s)</a></b>
   <br><sub>Le vrai dessin de Ferrisdesk, sur un bureau inventé. Les fenêtres d'applis sont fictives.</sub>
 </p>
 

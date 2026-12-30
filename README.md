@@ -11,14 +11,14 @@
 
 <p align="center">
   <a href="https://github.com/Ganonduff/ferrisdesk/releases/latest"><b>Download</b></a> ·
-  <a href="https://ganonduff.github.io/ferrisdesk/">Website</a> ·
+  <a href="https://ferrisdesk.minm.cc/">Website</a> ·
   <a href="https://buymeacoffee.com/ferrisdesk">☕ Buy me a coffee</a> ·
   <a href="README.fr.md">Français</a>
 </p>
 
 <p align="center">
-  <a href="https://ganonduff.github.io/ferrisdesk/#video"><img src="docs/img/demo-en.webp" width="800" alt="Ferrisdesk in action: the island, the flap, the app view and tiling"></a>
-  <br><b><a href="https://ganonduff.github.io/ferrisdesk/#video">▶ Watch the video (36 s)</a></b>
+  <a href="https://ferrisdesk.minm.cc/#video"><img src="docs/img/demo-en.webp" width="800" alt="Ferrisdesk in action: the island, the flap, the app view and tiling"></a>
+  <br><b><a href="https://ferrisdesk.minm.cc/#video">▶ Watch the video (36 s)</a></b>
   <br><sub>Ferrisdesk's own drawing code, on a made-up desktop. The app windows are invented.</sub>
 </p>
 
