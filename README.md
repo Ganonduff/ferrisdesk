@@ -57,6 +57,7 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 - Shows the apps you keep and the open ones, on each screen, with window previews and unread badges.
 - Sits at the bottom, top, left or right of the screen.
 - Keeps folders too. A click shows what is inside, next to the dock. Drop a file on a folder to move it there.
+- Drop a file on an app to open it with that app. Hold it there to bring the app's window forward and drop the file inside.
 - On the first launch, it takes over the apps pinned to your taskbar, in the same order.
 - Can replace the Windows taskbar. It then shows the notification area and the clock, and the Start menu can open on the side of its icon.
 - Can hide all the time, or only when a window is maximized.
@@ -84,7 +85,9 @@ the open flap and choose *Put everything back on the desktop*. Then quit from th
 ### Island
 
 - A small bar at the top of the screen with the time, notifications, the current song and, if you want, the weather.
-- Click it for the calendar, media controls and volume for each app, timer and Pomodoro, clipboard history, a shelf for files, and quick settings (Wi-Fi, Bluetooth, brightness…).
+- Click it for a summary: the weather, your next event, the song that plays, the latest notification and the last thing you copied. Click a line to see more.
+- Tabs for the calendar, media controls and volume for each app, timer and Pomodoro, clipboard history, a shelf for files, and quick settings (Wi-Fi, Bluetooth, brightness…).
+- Clipboard history (texts, pictures, files): search it, pin what you use often, and paste with a click or Enter. A new screenshot waits below the island, ready to be dragged into a chat or a folder.
 - Can replace the Windows volume bar and notification pop-ups.
 - Lists the updates of your installed apps (through winget) and installs the ones you choose in a visible terminal.
 
@@ -113,7 +116,7 @@ They work from any app, and you can change or remove each one in Settings → Sh
 | `Win + Alt + C` | Opens or closes the flap, in front of your windows. |
 | `Win + Alt + I` | Opens the island. |
 | `Win + Alt + A` | Opens the notifications in the island. |
-| `Win + Alt + V` | Opens the clipboard history in the island. |
+| `Win + Alt + V` | Opens the clipboard history in the island: type to search, Enter to paste. |
 | `Win + Alt + S` | Opens the app view. |
 | `Win + Alt + O` | Opens the settings. |
 | `Win + Alt + Space` | Turns tiling on or off. |
@@ -152,6 +155,8 @@ The whole app is in English and French.
 - Ctrl+Z in File Explorer undoes a move. A file with the same name is renamed, never overwritten.
 
 If Ferrisdesk closes by itself, `%LOCALAPPDATA%\Ferrisdesk\ferrisdesk.log` says why.
+
+**Clipboard history:** kept in memory only, except the items you pin, which are encrypted for your Windows account in `%LOCALAPPDATA%\Ferrisdesk\Copies`. An option keeps the rest there too. Copies that password managers mark as private are ignored. A picture you drag out or open becomes an ordinary file in its `Images` folder, deleted at a later start once it is a day old.
 
 ## What goes online
 
@@ -196,9 +201,9 @@ Ferrisdesk uses the Win32 API directly, without a UI framework. Comments and nam
 |---|---|
 | `main.rs`, `capture.rs`, `stash.rs` | flap, live capture, stashed files |
 | `enclos.rs`, `enclos/onglets.rs`, `titre.rs`, `devant.rs` | pens |
-| `dock.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs` | dock, notification area, its panels and folders |
+| `dock.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs`, `ouvrir_avec.rs` | dock, notification area, its panels and folders |
 | `lanceur.rs`, `applis.rs`, `recherche.rs`, `demarrer.rs`, `demarrer_epingler.rs` | app view, Windows Start menu |
-| `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs` | island, notifications, volume |
+| `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs`, `copies.rs` | island, notifications, volume, clipboard history |
 | `widgets.rs`, `agenda.rs` | widgets, calendar |
 | `sysinfo.rs`, `capteurs.rs`, `perf.rs` | PC readings and weather |
 | `logiciels.rs`, `update.rs` | app updates, Ferrisdesk updates |

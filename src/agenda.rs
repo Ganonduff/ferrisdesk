@@ -237,6 +237,19 @@ pub fn events(from: i64, to: i64) -> Vec<Event> {
     raws().lock().map(|r| expand(&r, from, to)).unwrap_or_default()
 }
 
+/// Un rendez-vous inventé demain, pour les rendus.
+#[cfg(test)]
+pub(crate) fn exemple() {
+    let (_, m, j) = civil_from_days(today().0 + 1);
+    let a = civil_from_days(today().0 + 1).0;
+    *raws().lock().unwrap() = parse(&format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART:{a:04}{m:02}{j:02}T143000\nSUMMARY:Dentiste\nEND:VEVENT\nEND:VCALENDAR"));
+}
+
+#[cfg(test)]
+pub(crate) fn vider() {
+    raws().lock().unwrap().clear();
+}
+
 /// Relit la source si elle est vieille de plus de 30 minutes (ou si `force`).
 /// `notify` reçoit `msg` quand c'est fait.
 pub fn refresh(force: bool, notify: HWND, msg: u32) {

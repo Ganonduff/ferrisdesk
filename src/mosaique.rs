@@ -75,7 +75,7 @@ struct Suivie {
     origine: WINDOWPLACEMENT,
     /// Sa place dans la mosaïque.
     but: Zone,
-    /// Ouverte à l'instant et amenée sur l'écran de la souris : l'appli peut encore vouloir
+    /// Ouverte ou remontée à l'instant, et rangée sur l'écran qu'on a choisi : l'appli peut encore vouloir
     /// retourner où elle était la dernière fois.
     amenee: Option<Instant>,
     /// Combien de fois elle n'est pas restée à sa place.
@@ -107,6 +107,9 @@ struct Etat {
     libres: HashSet<isize>,
     /// Toutes les fenêtres d'applis déjà vues, sur tous les bureaux : les autres viennent de s'ouvrir.
     connues: HashSet<isize>,
+    /// L'écran des fenêtres réduites ou cachées, et depuis quand celles-ci le sont : certaines
+    /// applis (Steam) reviennent où elles veulent.
+    parties: HashMap<isize, (String, Option<Instant>)>,
     active: isize,
     /// La fenêtre qui a tout l'espace.
     grande: Option<isize>,
@@ -268,7 +271,7 @@ fn plein_ecran(h: isize) -> bool {
 }
 
 /// Le nom du programme d'une fenêtre, en minuscules.
-fn programme(h: isize) -> String {
+pub(crate) fn programme(h: isize) -> String {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd(h), Some(&mut pid));
@@ -438,6 +441,7 @@ impl Etat {
             suivies: HashMap::new(),
             libres: HashSet::new(),
             connues: HashSet::new(),
+            parties: HashMap::new(),
             active: 0,
             grande: None,
             anims: HashMap::new(),
@@ -500,7 +504,33 @@ impl Etat {
         toutes.retain(|h| !cachee_par_windows(*h) || ailleurs(*h));
         // (Celles qui n'existent plus s'oublient : Windows réutilise leurs numéros.)
         self.connues.retain(|h| unsafe { IsWindow(hwnd(*h)).as_bool() });
+        self.parties.retain(|h, _| unsafe { IsWindow(hwnd(*h)).as_bool() });
+        for h in &toutes {
+            // Déjà réduite quand on l'a trouvée : Windows sait encore sur quel écran elle était.
+            if unsafe { IsIconic(hwnd(*h)).as_bool() } && !self.parties.contains_key(h) {
+                if let Some(l) = self.lieu(*h) {
+                    self.parties.insert(*h, (l.0, None));
+                }
+            }
+        }
         self.connues.extend(toutes);
+    }
+
+    /// Où ranger une fenêtre qui apparaît, si ce n'est pas là où elle est. Réduite puis remontée :
+    /// sur l'écran qu'elle avait. Neuve, ou rouverte après avoir été fermée dans la zone de
+    /// notification : là où est la souris.
+    fn accueil(&mut self, h: isize, souris: bool) -> Option<Lieu> {
+        let partie = self.parties.remove(&h);
+        let rouverte = partie.as_ref().is_some_and(|p| p.1.is_some_and(|t| t.elapsed().as_secs() >= 1));
+        if self.geste.is_some() {
+            return None;
+        }
+        if rouverte || !self.connues.contains(&h) {
+            return if souris { self.lieu_souris(h) } else { None };
+        }
+        let (cle, _) = partie?;
+        self.ecrans.iter().any(|e| e.cle == cle).then_some(())?;
+        Some((cle, self.lieu(h)?.1))
     }
 
     fn espace(&self, l: &Lieu, c: &Config) -> Option<(Zone, f32)> {
@@ -569,6 +599,10 @@ impl Etat {
             .collect();
         let change = !parties.is_empty();
         for h in parties {
+            if let Some(s) = self.suivies.get(&h).filter(|_| unsafe { IsWindow(hwnd(h)).as_bool() }) {
+                let cachee = unsafe { !IsWindowVisible(hwnd(h)).as_bool() };
+                self.parties.insert(h, (s.lieu.0.clone(), cachee.then(Instant::now)));
+            }
             self.oublier(h);
         }
         self.libres.retain(|h| unsafe { IsWindow(hwnd(*h)).as_bool() });
@@ -577,8 +611,7 @@ impl Etat {
         deplacees.into_iter().for_each(|h| self.demenager(h));
         let neuves: Vec<isize> = visibles.into_iter().filter(|h| !self.suivies.contains_key(h) && !self.libres.contains(h) && rangeable(*h, &c)).collect();
         for h in &neuves {
-            // Vient de s'ouvrir (et pas remontée, ni revenue d'un autre bureau) : là où est la souris.
-            let ici = if c.mosaique_souris && self.geste.is_none() && !self.connues.contains(h) { self.lieu_souris(*h) } else { None };
+            let ici = self.accueil(*h, c.mosaique_souris);
             let amenee = ici.is_some();
             self.adopter(*h, ici);
             if let Some(s) = self.suivies.get_mut(h).filter(|_| amenee) {
@@ -700,7 +733,7 @@ impl Etat {
         }
         // Envoyée sur un autre écran (Win + Maj + flèche) : elle rejoint sa mosaïque.
         // (Sauf si on vient de l'amener ici : c'est l'appli qui insiste, on la ramène plus bas.)
-        let ailleurs = |h: &isize, l: &Lieu| !self.anims.contains_key(h) && !self.suivies[h].amenee.is_some_and(|t| t.elapsed().as_secs() < 2) && !cachee_par_windows(*h) && self.lieu(*h).is_some_and(|v| v.0 != l.0);
+        let ailleurs = |h: &isize, l: &Lieu| !self.anims.contains_key(h) && !self.suivies[h].amenee.is_some_and(|t| t.elapsed().as_secs() < 2) && !cachee_par_windows(*h) && !unsafe { IsIconic(hwnd(*h)).as_bool() } && self.lieu(*h).is_some_and(|v| v.0 != l.0);
         let parties: Vec<isize> = self.suivies.iter().filter(|(h, s)| ailleurs(h, &s.lieu)).map(|x| *x.0).collect();
         if !parties.is_empty() {
             parties.into_iter().for_each(|h| self.demenager(h));
@@ -708,7 +741,11 @@ impl Etat {
         }
         let mut perdues = Vec::new();
         for (h, s) in &mut self.suivies {
-            if self.anims.contains_key(h) || agrandie(*h) || plein_ecran(*h) || cachee_par_windows(*h) || unsafe { IsIconic(hwnd(*h)).as_bool() } {
+            if unsafe { IsIconic(hwnd(*h)).as_bool() } {
+                self.relire = Some(Instant::now()); // réduite sans qu'on l'ait vu
+                continue;
+            }
+            if self.anims.contains_key(h) || agrandie(*h) || plein_ecran(*h) || cachee_par_windows(*h) {
                 continue;
             }
             let ici = sans_cadre(&rect(*h), &cadre(*h));
@@ -1335,6 +1372,34 @@ mod tests {
                 }
                 e.synchroniser();
                 assert_eq!(e.suivies[&n].lieu.0, ecs[0].cle);
+                finir(&mut e);
+                // Comme Steam : en remontant, l'appli file sur l'autre écran, et insiste.
+                let la_bas = RECT { left: r2.left + 50, top: r2.top + 50, right: r2.left + 650, bottom: r2.top + 450 };
+                unsafe {
+                    let _ = ShowWindow(hwnd(n), SW_MINIMIZE);
+                    e.synchroniser();
+                    let _ = ShowWindow(hwnd(n), SW_RESTORE);
+                }
+                for _ in 0..2 {
+                    poser(n, &la_bas);
+                    std::thread::sleep(Duration::from_millis(60));
+                    assert!(ecrans::de_fenetre(hwnd(n)) == ecs[1].hmon);
+                    e.synchroniser();
+                    e.verifier_places();
+                    finir(&mut e);
+                    assert_eq!(e.suivies[&n].lieu.0, ecs[0].cle);
+                    assert!(place(n, e.suivies[&n].but) && ecrans::de_fenetre(hwnd(n)) == ecs[0].hmon, "remontée : {:?}", vue(n));
+                }
+                // Fermée dans la zone de notification puis rouverte : là où est la souris.
+                unsafe {
+                    let _ = ShowWindow(hwnd(n), SW_HIDE);
+                    e.synchroniser();
+                    std::thread::sleep(Duration::from_millis(1100));
+                    let _ = ShowWindow(hwnd(n), SW_SHOWNOACTIVATE);
+                }
+                e.synchroniser();
+                assert_eq!(e.suivies[&n].lieu.0, ecs[1].cle);
+                finir(&mut e);
                 config::update(|c| c.mosaique_souris = false);
                 let m = ap.ouvrir(7);
                 e.synchroniser();

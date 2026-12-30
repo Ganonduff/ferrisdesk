@@ -103,6 +103,10 @@ impl Canvas {
             return;
         }
         let i = (y * self.w + x) as usize;
+        if sa == 255.0 && op == 1.0 {
+            self.px[i] = s; // opaque : rien ne reste du fond
+            return;
+        }
         let d = self.px[i];
         let inv = 1.0 - sa / 255.0;
         let ch = |sh: u32| ((s >> sh) & 255) as f32 * op + ((d >> sh) & 255) as f32 * inv;
@@ -126,8 +130,25 @@ impl Canvas {
     /// Rectangle aux coins arrondis, antialiasé.
     pub fn fill_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, rgb: [u8; 3], a: f32) {
         let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+        let (debut, fin) = ((x.floor() as i32).max(0), ((x + w).ceil() as i32).min(self.w));
+        // Entre les coins, toute une ligne a la même couverture : elle se remplit d'un coup.
+        let marge = r.max(0.5);
+        let (d0, d1) = (((x + marge).ceil() as i32 + 1).max(debut), ((x + w - marge).floor() as i32 - 1).min(fin));
         for yy in (y.floor() as i32).max(0)..((y + h).ceil() as i32).min(self.h) {
-            for xx in (x.floor() as i32).max(0)..((x + w).ceil() as i32).min(self.w) {
+            let mut xx = debut;
+            while xx < fin {
+                if xx == d0 && d1 > d0 {
+                    let py = yy as f32 + 0.5;
+                    let mut cov = (py - y + 0.5).min(y + h - py + 0.5).clamp(0.0, 1.0);
+                    if r >= 0.5 {
+                        cov = cov.min((r - (py - py.max(y + r).min(y + h - r)).abs() + 0.5).clamp(0.0, 1.0));
+                    }
+                    if cov > 0.0 {
+                        self.blend_ligne(xx, d1, yy, rgb, a * cov);
+                    }
+                    xx = d1;
+                    continue;
+                }
                 let (px, py) = (xx as f32 + 0.5, yy as f32 + 0.5);
                 let cov_x = (px - x + 0.5).min(x + w - px + 0.5).clamp(0.0, 1.0);
                 let cov_y = (py - y + 0.5).min(y + h - py + 0.5).clamp(0.0, 1.0);
@@ -140,6 +161,24 @@ impl Canvas {
                 }
                 if cov > 0.0 {
                     self.blend(xx, yy, rgb, a * cov);
+                }
+                xx += 1;
+            }
+        }
+    }
+
+    /// `blend` de `x0` à `x1` (exclu) sur une ligne. Les pixels voisins sont souvent pareils :
+    /// le mélange n'est refait que quand le fond change.
+    fn blend_ligne(&mut self, x0: i32, x1: i32, y: i32, rgb: [u8; 3], a: f32) {
+        let mut vu: Option<(u32, u32)> = None;
+        for x in x0..x1 {
+            let i = (y * self.w + x) as usize;
+            match vu {
+                Some((avant, apres)) if avant == self.px[i] => self.px[i] = apres,
+                _ => {
+                    let avant = self.px[i];
+                    self.blend(x, y, rgb, a);
+                    vu = Some((avant, self.px[i]));
                 }
             }
         }
@@ -176,8 +215,11 @@ impl Canvas {
                 let (px, py) = (xx as f32 + 0.5, yy as f32 + 0.5);
                 let t = (((px - x0) * dx + (py - y0) * dy) / len2).clamp(0.0, 1.0);
                 let (qx, qy) = (x0 + t * dx, y0 + t * dy);
-                let d = ((px - qx).powi(2) + (py - qy).powi(2)).sqrt();
-                let cov = (r - d + 0.5).clamp(0.0, 1.0);
+                let d2 = (px - qx).powi(2) + (py - qy).powi(2);
+                if d2 > (r + 0.5) * (r + 0.5) {
+                    continue;
+                }
+                let cov = (r - d2.sqrt() + 0.5).clamp(0.0, 1.0);
                 if cov > 0.0 {
                     self.blend(xx, yy, rgb, a * cov);
                 }
@@ -206,10 +248,18 @@ impl Canvas {
                 let y1 = (y0 + 1).min(img.h - 1);
                 let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
                 let p = |xx: i32, yy: i32| img.px[(yy * img.w + xx) as usize];
+                // Quatre points pareils (fond transparent, aplat) : rien à mélanger.
+                let (a, b, c_, d) = (p(x0, y0), p(x1, y0), p(x0, y1), p(x1, y1));
+                if a == b && a == c_ && a == d {
+                    if a != 0 {
+                        self.blend_premul(px, py, a, op);
+                    }
+                    continue;
+                }
                 let mix = |sh: u32| {
                     let c = |v: u32| ((v >> sh) & 255) as f32;
-                    let top = c(p(x0, y0)) * (1.0 - tx) + c(p(x1, y0)) * tx;
-                    let bot = c(p(x0, y1)) * (1.0 - tx) + c(p(x1, y1)) * tx;
+                    let top = c(a) * (1.0 - tx) + c(b) * tx;
+                    let bot = c(c_) * (1.0 - tx) + c(d) * tx;
                     (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u32
                 };
                 let s = mix(24) << 24 | mix(16) << 16 | mix(8) << 8 | mix(0);
@@ -525,5 +575,50 @@ mod tests_memoire {
             println!("   deuxieme fois : {:.1} Mo", prive() - b);
             drop((t, t2));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Les raccourcis de calcul donnent exactement la même image que le calcul point par point.
+    #[test]
+    fn memes_pixels() {
+        let mut g = 7u32;
+        let mut hasard = |n: u32| {
+            g = g.wrapping_mul(1664525).wrapping_add(1013904223);
+            (g >> 8) % n
+        };
+        let fond = |c: &mut Canvas, n: u32| c.px.iter_mut().enumerate().for_each(|(i, p)| *p = if n == 0 { 0 } else { [0x80402010, 0xFF336699, 0][(i / 37 + n as usize) % 3] });
+        for tour in 0..400u32 {
+            let (mut a, mut b) = (Canvas::new(120, 70), Canvas::new(120, 70));
+            fond(&mut a, tour % 4);
+            fond(&mut b, tour % 4);
+            let mut f = |n: u32| hasard(n * 8) as f32 / 8.0;
+            let (x, y, w, h, r) = (f(130) - 10.0, f(80) - 10.0, f(130), f(80), f(40));
+            let op = 0.2 + f(1) * 0.9;
+            a.fill_round_rect(x, y, w, h, r, [200, 90, 30], op);
+            let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+            for yy in (y.floor() as i32).max(0)..((y + h).ceil() as i32).min(70) {
+                for xx in (x.floor() as i32).max(0)..((x + w).ceil() as i32).min(120) {
+                    let (px, py) = (xx as f32 + 0.5, yy as f32 + 0.5);
+                    let mut cov = (px - x + 0.5).min(x + w - px + 0.5).clamp(0.0, 1.0).min((py - y + 0.5).min(y + h - py + 0.5).clamp(0.0, 1.0));
+                    if r >= 0.5 {
+                        let (cx, cy) = (px.max(x + r).min(x + w - r), py.max(y + r).min(y + h - r));
+                        cov = cov.min((r - ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() + 0.5).clamp(0.0, 1.0));
+                    }
+                    if cov > 0.0 {
+                        b.blend(xx, yy, [200, 90, 30], op * cov);
+                    }
+                }
+            }
+            assert!(a.px == b.px, "rectangle {x} {y} {w} {h} {r} {op}");
+        }
+        // Une image à sa taille, opaque ou transparente : recopiée telle quelle.
+        let img = Image { w: 8, h: 8, px: (0..64u32).map(|i| if i % 3 == 0 { 0 } else { 0xFF000000 | i * 0x030201 }).collect() };
+        let mut c = Canvas::new(8, 8);
+        c.draw_image(&img, 0, 0, 8, 1.0, &|_, _| true);
+        assert!(c.px == img.px);
     }
 }

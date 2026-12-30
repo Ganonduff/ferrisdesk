@@ -6,7 +6,7 @@
 //! - Notifications de Windows : les lire, ouvrir leur appli, les effacer (notifs.rs) ;
 //! - Minuteur : compte à rebours, Pomodoro, chronomètre ;
 //! - Étagère : fichiers déposés sur l'îlot, à rouvrir ou à glisser ailleurs ;
-//! - Presse-papiers : les derniers textes copiés ;
+//! - Presse-papiers : ce qui a été copié (copies.rs), à chercher, coller, épingler ou glisser ;
 //! - Contrôles : Wi-Fi, Bluetooth, mode sombre, luminosité, capture, verrouillage.
 //!
 //! Comme le rabat, c'est une fenêtre transparente dessinée à la main
@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::bureaux;
+use crate::copies::{self, Contenu, Copie, Filtre};
 use crate::config::{self, Effet, Couleur, DockCote, IlotPosition, IlotStyle};
 use crate::extras::{self, Controls, Mode, Timer, TimerEvent};
 use crate::i18n::{langue, tr};
@@ -53,17 +54,23 @@ const WM_ISLAND_VILLE: u32 = WM_APP + 12;
 const WM_ISLAND_REGLAGES: u32 = WM_APP + 13;
 /// L'état des mises à jour a changé.
 const WM_ISLAND_MAJ: u32 = WM_APP + 14;
+/// L'historique du presse-papiers a changé ; wparam = la nouvelle copie, ou 0.
+const WM_ISLAND_COPIE: u32 = WM_APP + 15;
 const WM_ISLAND_CLOSE: u32 = WM_APP + 20;
 /// Nouvelles de l'Explorateur sur la place réservée par la barre.
 const WM_ISLAND_PLACE: u32 = WM_APP + 21;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const ANIM_TIMER: usize = 1;
 const CLOCK_TIMER: usize = 2;
+/// Attend que la fenêtre d'avant ait repris le clavier, pour y coller.
+const COLLER_TIMER: usize = 3;
 const SHELF_MAX: usize = 30;
 /// Durée de l'annonce d'une nouvelle notification dans la pilule.
 const ANNONCE_MS: u128 = 6000;
 /// Durée de la proposition d'épingler une appli du menu Démarrer.
 const PROPOSEE_MS: u128 = 8000;
+/// Durée d'une image copiée sous l'îlot.
+const IMAGE_MS: u128 = 7000;
 
 // Numéros des onglets.
 const P_LECTURE: u8 = 0;
@@ -78,6 +85,7 @@ pub const P_NOTIFS: u8 = 8;
 const P_CACHEES: u8 = 9;
 const P_HEURE: u8 = 10;
 const P_BUREAUX: u8 = 11;
+const P_ACCUEIL: u8 = 12;
 
 type R4 = (f32, f32, f32, f32);
 
@@ -113,6 +121,13 @@ const IC_BUREAUX: char = '\u{E7C4}';
 const IC_EPINGLE: char = '\u{E718}';
 const IC_MASQUER: char = '\u{ED1A}';
 const IC_FERMER: char = '\u{E711}';
+const IC_LOUPE: char = '\u{E721}';
+const IC_TEXTE: char = '\u{E8D2}';
+const IC_LIEN: char = '\u{E71B}';
+const IC_IMAGE: char = '\u{E91B}';
+const IC_FICHIER: char = '\u{E8A5}';
+const IC_ACCUEIL: char = '\u{E80F}';
+const IC_TOUT: char = '\u{E8FD}';
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
@@ -130,8 +145,15 @@ enum Act {
     Restart,
     ShelfItem(usize),
     ShelfClear,
-    Clip(usize),
-    ClipClear,
+    /// Une copie de l'historique : la coller, l'épingler, la retirer.
+    Copie(u64),
+    CopieEpingler(u64),
+    CopieRetirer(u64),
+    CopieFiltre(Filtre),
+    CopieChercher,
+    CopiesVider,
+    /// L'image qui vient d'être copiée, sous l'îlot.
+    ImageCopiee(u64),
     Wifi,
     Bt,
     Dark,
@@ -177,6 +199,24 @@ enum Act {
     Proposee,
 }
 
+/// Un seul mot qui mélange au moins trois sortes de caractères.
+fn ressemble_mot_de_passe(t: &str) -> bool {
+    let t = t.trim();
+    let n = t.chars().count();
+    let sortes = [t.chars().any(char::is_lowercase), t.chars().any(char::is_uppercase), t.chars().any(|c| c.is_ascii_digit()), t.chars().any(|c| c.is_ascii_punctuation())];
+    (6..=128).contains(&n) && !t.contains(char::is_whitespace) && sortes.into_iter().filter(|s| *s).count() >= 3
+}
+
+/// Une ligne de l'accueil.
+enum Resume {
+    Minuteur,
+    Lecture,
+    /// Dans combien de jours, l'heure, le titre.
+    Rendezvous(i64, Option<(u32, u32)>, String),
+    Notification(Notif),
+    Copie(copies::Copie),
+}
+
 /// Valeur animée par un ressort (léger rebond à l'arrivée).
 #[derive(Clone, Copy, Default)]
 struct Spring {
@@ -213,6 +253,7 @@ enum Languette {
     Volume,
     Annonce,
     Proposee,
+    Image,
 }
 
 struct Island {
@@ -244,6 +285,19 @@ struct Island {
     left_at: Option<Instant>,
     vol_flash: Option<Instant>,
     clip_flash: Option<Instant>,
+    /// Image qui vient d'être copiée, et depuis quand.
+    image_copiee: Option<(Instant, u64)>,
+    /// Onglet Presse-papiers : ce qu'on cherche, le genre montré, la ligne choisie au clavier,
+    /// la première ligne visible.
+    cherche: String,
+    filtre: Filtre,
+    presse_choix: usize,
+    presse_defil: usize,
+    /// L'îlot a pris le clavier ; à qui le rendre.
+    saisie: bool,
+    avant: isize,
+    /// Fenêtre où coller, dès qu'elle est prête.
+    coller: Option<(isize, Instant)>,
     /// Notification annoncée dans la pilule, et depuis quand.
     annonce: Option<(Instant, Notif)>,
     /// Appli du menu Démarrer de Windows qu'on propose d'épingler (son identifiant).
@@ -407,9 +461,10 @@ pub fn ouvrir(page: Option<u8>, bascule: bool) -> bool {
         let _ = GetCursorPos(&mut p);
     }
     let ici = IL.with(|s| s.try_borrow().ok().and_then(|g| g.iter().find(|i| unsafe { PtInRect(&i.mon, p) }.as_bool()).map(|i| i.hwnd)));
-    let _p = pour(ici.unwrap_or(tous[0]));
-    with(|i| {
-        let page = page.unwrap_or(i.page);
+    let h = ici.unwrap_or(tous[0]);
+    let _p = pour(h);
+    let ouvert = with(|i| {
+        let page = page.unwrap_or(if i.expanded { i.page } else { i.page_ouverture() });
         if !i.pages().iter().any(|x| x.0 == page) {
             return false;
         }
@@ -427,7 +482,11 @@ pub fn ouvrir(page: Option<u8>, bascule: bool) -> bool {
         i.slow_tick(); // il était peut-être caché par une appli en plein écran
         true
     })
-    .unwrap_or(false)
+    .unwrap_or(false);
+    if with(|i| i.expanded && i.page == P_PRESSE) == Some(true) {
+        prendre_clavier(h); // pour chercher et choisir sans la souris
+    }
+    ouvert
 }
 
 /// Repasse devant les autres fenêtres « toujours visibles ».
@@ -632,6 +691,14 @@ impl Island {
             left_at: Some(Instant::now()),
             vol_flash: None,
             clip_flash: None,
+            image_copiee: None,
+            cherche: String::new(),
+            filtre: Filtre::Tout,
+            presse_choix: 0,
+            presse_defil: 0,
+            saisie: false,
+            avant: 0,
+            coller: None,
             annonce: None,
             proposee: None,
             notif_defil: 0,
@@ -815,7 +882,7 @@ pub(crate) fn fullscreen_app(mon: &RECT) -> bool {
         }
         // (Sans les surcouches transparentes : NVIDIA, Discord…)
         let surcouche = WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0;
-        crate::dock::app_windows()
+        crate::dock::app_windows_recentes()
             .into_iter()
             .find(|h| !IsIconic(*h).as_bool() && GetWindowLongW(*h, GWL_EXSTYLE) as u32 & surcouche == 0 && ici(*h))
             .is_some_and(|h| couvre(h, mon))
@@ -897,14 +964,18 @@ impl Island {
     fn update_clip_listener(&mut self) {
         let garder = config::get().ilot_presse;
         let want = garder && self.chef;
+        if want {
+            copies::reglages();
+        }
         unsafe {
             if want && !self.clip_listening {
                 self.clip_listening = AddClipboardFormatListener(self.hwnd).is_ok();
+                copies::charger(self.hwnd, WM_ISLAND_COPIE);
             } else if !want && self.clip_listening {
                 let _ = RemoveClipboardFormatListener(self.hwnd);
                 self.clip_listening = false;
                 if !garder {
-                    extras::clip_clear();
+                    copies::arreter();
                 }
             }
         }
@@ -915,6 +986,9 @@ impl Island {
         let cfg = config::get();
         // Les plus consultés d'abord.
         let mut v = Vec::new();
+        if cfg.ilot_accueil {
+            v.push((P_ACCUEIL, IC_ACCUEIL));
+        }
         if cfg.ilot_notifs {
             v.push((P_NOTIFS, IC_NOTIF));
         }
@@ -938,6 +1012,11 @@ impl Island {
         v.push((P_MAJ, IC_MAJ));
         v.push((P_CONTROLES, IC_CTRL));
         v
+    }
+
+    /// L'onglet montré quand on ouvre l'îlot sans rien viser.
+    fn page_ouverture(&self) -> u8 {
+        if config::get().ilot_accueil { P_ACCUEIL } else { self.page }
     }
 
     /// Calcule l'écran, l'échelle et la place de la fenêtre.
@@ -1032,21 +1111,23 @@ impl Island {
 
     /// Windows a-t-il vraiment réduit l'espace de travail ? Sinon, le journal le dit.
     fn verifier_place(&mut self) {
-        let (Some(b), Some(e)) = (self.reserve, ecrans::par_cle(&self.ecran)) else { return };
+        let Some(b) = self.reserve else { return };
+        let travail = ecrans::place_libre(&self.mon).1;
         self.essais = self.essais.saturating_add(1);
         // (Au deuxième passage : Windows a eu le temps de finir.)
-        if self.essais == 2 && e.travail.top < b.bottom {
-            crate::journal::log(&format!("Barre : Windows n'a pas gardé la place (haut de l'espace : {}, barre jusqu'à {})", e.travail.top, b.bottom));
+        if self.essais == 2 && travail.top < b.bottom {
+            crate::journal::log(&format!("Barre : Windows n'a pas gardé la place (haut de l'espace : {}, barre jusqu'à {})", travail.top, b.bottom));
         }
     }
 
     /// Sort cette fenêtre de sous la barre : sa barre de titre serait impossible à attraper.
     unsafe fn degager(&mut self, h: HWND) {
-        let (Some(b), Some(e)) = (self.reserve, ecrans::par_cle(&self.ecran)) else { return };
+        let Some(b) = self.reserve else { return };
+        let (hmon, travail) = ecrans::place_libre(&self.mon);
         let style = GetWindowLongW(h, GWL_STYLE) as u32;
         // (Sans barre de titre : un jeu, une incrustation… à laisser où elle est.)
         let agrandie = IsZoomed(h).as_bool();
-        if (style & WS_CAPTION.0 != WS_CAPTION.0 && !agrandie) || IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() || ecrans::de_fenetre(h) != e.hmon {
+        if (style & WS_CAPTION.0 != WS_CAPTION.0 && !agrandie) || IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() || ecrans::de_fenetre(h) != hmon {
             return;
         }
         let mut r = RECT::default();
@@ -1062,7 +1143,7 @@ impl Island {
         } else if couvre(&r) {
             None
         } else {
-            descendre(&r, b.bottom, e.travail.bottom, style & WS_THICKFRAME.0 != 0)
+            descendre(&r, b.bottom, travail.bottom, style & WS_THICKFRAME.0 != 0)
         };
         let Some(n) = n else { return };
         // Une appli qui remonte aussitôt d'elle-même est laissée tranquille un moment.
@@ -1080,7 +1161,16 @@ impl Island {
     /// Replié, l'îlot peut être plus large que le panneau (beaucoup de mesures, d'applis
     /// épinglées…) : la fenêtre s'agrandit, sinon ses bords arrondis seraient coupés.
     fn elargir(&mut self) {
-        if self.style() == IlotStyle::Barre {
+        let barre = self.style() == IlotStyle::Barre;
+        // Un onglet plus haut que les autres : la fenêtre s'agrandit le temps de le montrer.
+        let base = (if barre { 356.0 } else { 326.0 } * self.k) as i32;
+        let page = ((self.expanded_size().1 + if barre { 56.0 } else { 26.0 } * self.k) as i32).max(base);
+        if self.expanded && self.canvas.h < page {
+            self.placer(self.canvas.w, page);
+        } else if !self.expanded && self.open.x < 1.0 && self.h.x < 60.0 * self.k && self.canvas.h > base {
+            self.placer(self.canvas.w, base);
+        }
+        if barre {
             return;
         }
         let marge = 28.0 * self.k; // congés de l'encoche et rebond du ressort
@@ -1112,7 +1202,10 @@ impl Island {
 
     fn expanded_size(&self) -> (f32, f32) {
         // Le calendrier et la liste des notifications demandent plus de hauteur.
-        let h = if matches!(self.page, P_HEURE | P_NOTIFS | P_MAJ) { 300.0 } else if self.page == P_BUREAUX { 192.0 } else { 236.0 };
+        let h = if self.page == P_ACCUEIL {
+            let n = self.lignes_accueil().len() as f32;
+            66.0 + 60.0 + n * 52.0
+        } else if self.page == P_PRESSE { 392.0 } else if matches!(self.page, P_HEURE | P_NOTIFS | P_MAJ) { 300.0 } else if self.page == P_BUREAUX { 192.0 } else { 236.0 };
         (440.0 * self.k, h * self.k)
     }
 
@@ -1230,6 +1323,10 @@ impl Island {
             let texte = self.bold.measure(&texte, 12.5 * k).max(self.text.measure(texte_proposee(), 11.5 * k));
             return Some((Languette::Proposee, (66.0 * k + texte).clamp(170.0 * k, 330.0 * k), 46.0 * k));
         }
+        if let Some(c) = self.image_copiee.filter(|a| a.0.elapsed().as_millis() < IMAGE_MS).and_then(|a| copies::une(a.1)) {
+            let texte = self.bold.measure(&c.titre, 12.5 * k).max(self.text.measure(texte_image(), 11.5 * k));
+            return Some((Languette::Image, 88.0 * k + texte, 56.0 * k));
+        }
         let (_, n) = self.annonce.as_ref().filter(|a| a.0.elapsed().as_millis() < ANNONCE_MS)?;
         let texte = self.bold.measure(&n.titre, 12.5 * k).max(self.text.measure(&n.texte, 11.5 * k));
         let h = if n.texte.is_empty() { 36.0 } else { 46.0 };
@@ -1302,6 +1399,19 @@ impl Island {
                 self.label(true, tx, cy - 16.5 * k, &nom, 12.5 * k, lk.fg, op);
                 self.label(false, tx, cy - 0.5 * k, texte_proposee(), 11.5 * k, lk.fg, 0.8 * op);
                 self.buttons.push((r, Act::Proposee));
+            }
+            Languette::Image => {
+                let Some(c) = self.image_copiee.and_then(|a| copies::une(a.1)) else { return };
+                let r = (x + 4.0 * k, bas, w - 8.0 * k, h - 4.0 * k);
+                let act = Act::ImageCopiee(c.id);
+                if self.hover_act == Some(act) {
+                    self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 12.0 * k, lk.fg, 0.09 * op);
+                }
+                self.tuile_copie(&c, x + 14.0 * k, cy - 22.0 * k, 42.0 * k, op, lk);
+                let tx = x + 68.0 * k;
+                self.label(true, tx, cy - 16.5 * k, &c.titre, 12.5 * k, lk.fg, op);
+                self.label(false, tx, cy - 0.5 * k, texte_image(), 11.5 * k, lk.fg, 0.8 * op);
+                self.buttons.push((r, act));
             }
         }
     }
@@ -1405,7 +1515,7 @@ impl Island {
         // Replier le panneau peu après que la souris le quitte.
         if let Some(t) = self.left_at.filter(|_| !occupe) {
             let ms = Instant::now().saturating_duration_since(t).as_millis();
-            let busy = self.drag_vol || self.drag_bright;
+            let busy = self.drag_vol || self.drag_bright || self.saisie;
             if self.expanded && !busy && ms > 650 {
                 self.expanded = false;
             }
@@ -1435,7 +1545,8 @@ impl Island {
         self.langue_h.x = self.langue_h.x.max(0.0);
         let flash = self.vol_flash.is_some_and(|t| t.elapsed().as_millis() < 1600) || self.clip_flash.is_some_and(|t| t.elapsed().as_millis() < 1600);
         let annonce = self.annonce.as_ref().is_some_and(|a| a.0.elapsed().as_millis() < ANNONCE_MS + 100)
-            || self.proposee.as_ref().is_some_and(|p| p.0.elapsed().as_millis() < PROPOSEE_MS + 100);
+            || self.proposee.as_ref().is_some_and(|p| p.0.elapsed().as_millis() < PROPOSEE_MS + 100)
+            || self.image_copiee.is_some_and(|p| p.0.elapsed().as_millis() < IMAGE_MS + 100);
         let depuis = self.left_at.map(|t| Instant::now().saturating_duration_since(t).as_millis());
         let waiting = depuis.is_some_and(|ms| ms < 1400) && (self.expanded || cfg.ilot_ligne || cfg.ilot_auto);
         // Rangé en haut de l'écran, sauf s'il a quelque chose à montrer.
@@ -1549,6 +1660,10 @@ impl Island {
         if self.expanded && self.page == P_BUREAUX && self.lire_bureaux() {
             self.start_anim();
         }
+        // Une ligne de l'accueil a pu arriver ou partir : il change de hauteur.
+        if self.expanded && self.page == P_ACCUEIL && (self.target().1 - self.h.x).abs() > 1.0 {
+            self.start_anim();
+        }
         let c = clock_text(cfg.ilot_secondes);
         if c != self.clock {
             self.clock = c;
@@ -1565,6 +1680,8 @@ impl Island {
         self.notif_defil = 0;
         self.maj_defil = 0;
         self.applis_defil = 0;
+        self.cherche.clear();
+        (self.filtre, self.presse_choix, self.presse_defil) = (Filtre::Tout, 0, 0);
         if self.page == P_BUREAUX {
             // Le bureau où l'on est, bien en vue.
             self.bureaux_but = bureaux::etat().actuel as f32 - 1.0;
@@ -1577,7 +1694,7 @@ impl Island {
         match self.page {
             P_CONTROLES => extras::controls_refresh(self.hwnd, WM_ISLAND_CTRL),
             P_MAJ => logiciels::chercher(false),
-            P_HEURE => crate::agenda::refresh(false, self.hwnd, WM_ISLAND_MEDIA),
+            P_HEURE | P_ACCUEIL => crate::agenda::refresh(false, self.hwnd, WM_ISLAND_MEDIA),
             _ => {}
         }
     }
@@ -1692,11 +1809,10 @@ impl Island {
                 self.shelf_items.clear();
                 extras::shelf_save(&self.shelf);
             }
-            Act::Clip(i) => {
-                extras::clip_copy(self.hwnd, i);
-                self.clip_flash = Some(Instant::now());
-            }
-            Act::ClipClear => extras::clip_clear(),
+            Act::CopieEpingler(id) => copies::epingler(id),
+            Act::CopieRetirer(id) => copies::retirer(id),
+            Act::CopiesVider => copies::vider(),
+            Act::CopieFiltre(f) => (self.filtre, self.presse_choix, self.presse_defil) = (f, 0, 0),
             Act::Wifi => extras::toggle_radio(true, self.hwnd, WM_ISLAND_CTRL),
             Act::Bt => extras::toggle_radio(false, self.hwnd, WM_ISLAND_CTRL),
             Act::Dark => extras::toggle_dark_mode(),
@@ -1722,7 +1838,7 @@ impl Island {
                     launch_app(&id);
                 }
             }
-            Act::AppAdd | Act::ShelfItem(_) | Act::Notif(_) | Act::Proposee => {}
+            Act::AppAdd | Act::ShelfItem(_) | Act::Notif(_) | Act::Proposee | Act::Copie(_) | Act::ImageCopiee(_) | Act::CopieChercher => {}
         }
         self.start_anim();
     }
@@ -2189,6 +2305,7 @@ impl Island {
             P_NOTIFS => self.page_notifs(lk, content, op, e),
             P_CACHEES => self.page_cachees(lk, content, op, e),
             P_BUREAUX => self.page_bureaux(lk, content, op, e),
+            P_ACCUEIL => self.page_accueil(lk, content, op, e),
             _ => self.page_heure(lk, content, op, e),
         }
     }
@@ -2216,6 +2333,166 @@ impl Island {
         self.canvas.fill_round_rect(x, y - 2.5 * k, w * v, 5.0 * k, 2.5 * k, lk.fg, op);
         let kr = 6.5 * k;
         self.canvas.fill_round_rect(x + w * v - kr, y - kr, kr * 2.0, kr * 2.0, kr, lk.fg, op);
+    }
+
+    /// Ce que l'accueil a à montrer sous l'heure, dans l'ordre. Rien de vide : une ligne absente
+    /// laisse sa place.
+    fn lignes_accueil(&self) -> Vec<Resume> {
+        let cfg = config::get();
+        let mut v = Vec::new();
+        if self.timer.is_some() {
+            v.push(Resume::Minuteur);
+        }
+        if self.media.present() {
+            v.push(Resume::Lecture);
+        }
+        let (jour, _, _) = crate::agenda::today();
+        if let Some(ev) = crate::agenda::events(jour, jour + 7).into_iter().next() {
+            v.push(Resume::Rendezvous(ev.day - jour, ev.time.map(|t| (t.0 as u32, t.1 as u32)), ev.title.clone()));
+        }
+        if cfg.ilot_notifs {
+            if let Some(n) = notifs::liste().into_iter().next() {
+                v.push(Resume::Notification(n));
+            }
+        }
+        if cfg.ilot_presse {
+            // La plus récente, et non la première épinglée.
+            if let Some(c) = copies::liste(Filtre::Tout, "").into_iter().max_by_key(|c| c.quand) {
+                v.push(Resume::Copie(c));
+            }
+        }
+        v
+    }
+
+    /// L'accueil : l'heure et la météo, puis une ligne par chose en cours. Un clic sur une
+    /// ligne ouvre son onglet.
+    fn page_accueil(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
+        let k = self.k;
+        let (cx, cy, cw, _) = c;
+        let meteo = if config::get().ilot_meteo { crate::sysinfo::meteo() } else { None };
+        // En haut : l'heure et la date, puis la météo à droite.
+        let mw = match &meteo {
+            Some(m) => (self.text.measure(crate::sysinfo::describe(m.code), 11.5 * k) + 56.0 * k).clamp(96.0 * k, 160.0 * k),
+            None => 0.0,
+        };
+        let survol = |s: &Self, p: u8| s.hover_act == Some(Act::Tab(p));
+        let rh = (cx - 6.0 * k, cy - 4.0 * k, cw - mw + 6.0 * k, 54.0 * k);
+        if survol(self, P_HEURE) {
+            self.canvas.fill_round_rect(rh.0, rh.1, rh.2, rh.3, 12.0 * k, lk.fg, 0.08 * op);
+        }
+        let clock = self.clock.clone();
+        let px = if clock.len() > 5 { 30.0 } else { 38.0 } * k;
+        self.label(true, cx + 2.0 * k, cy + 23.0 * k - px * 0.68, &clock, px, lk.fg, op);
+        let tx = cx + 14.0 * k + self.bold.measure(&clock, px);
+        let date = long_date();
+        let lignes = self.text.wrap2(&date, 13.0 * k, (cx + cw - mw - tx).max(40.0 * k));
+        let y0 = cy + 23.0 * k - lignes.len() as f32 * 8.5 * k;
+        for (i, l) in lignes.iter().enumerate() {
+            self.label(false, tx, y0 + i as f32 * 17.0 * k, l, 13.0 * k, lk.fg, 0.7 * op);
+        }
+        if let Some(m) = &meteo {
+            let r = (cx + cw - mw, rh.1, mw + 6.0 * k, rh.3);
+            if survol(self, P_METEO) {
+                self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 12.0 * k, lk.fg, 0.08 * op);
+            }
+            weather_icon(&mut self.canvas, r.0 + 24.0 * k, cy + 23.0 * k, 32.0 * k, m.code, m.day, lk.fg, op);
+            let (x, large) = (r.0 + 48.0 * k, mw - 50.0 * k);
+            self.label(true, x, cy + 4.0 * k, &format!("{:.0}°", m.temp), 18.0 * k, lk.fg, op);
+            let d = fit(&mut self.text, crate::sysinfo::describe(m.code), 11.5 * k, large);
+            self.label(false, x, cy + 27.0 * k, &d, 11.5 * k, lk.fg, 0.65 * op);
+            if e > 0.9 {
+                self.buttons.push((r, Act::Tab(P_METEO)));
+            }
+        }
+        if e > 0.9 {
+            self.buttons.push((rh, Act::Tab(P_HEURE)));
+        }
+
+        for (i, ligne) in self.lignes_accueil().into_iter().enumerate() {
+            let r = (cx, cy + (60.0 + i as f32 * 52.0) * k, cw, 46.0 * k);
+            let page = match &ligne {
+                Resume::Minuteur => P_MINUTEUR,
+                Resume::Lecture => P_LECTURE,
+                Resume::Rendezvous(..) => P_HEURE,
+                Resume::Notification(_) => P_NOTIFS,
+                Resume::Copie(_) => P_PRESSE,
+            };
+            self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 11.0 * k, lk.fg, if survol(self, page) { 0.14 } else { 0.07 } * op);
+            if e > 0.9 {
+                self.buttons.push((r, Act::Tab(page)));
+            }
+            let (ix, iy, s) = (r.0 + 7.0 * k, r.1 + 7.0 * k, 32.0 * k);
+            let mut droite = 10.0 * k;
+            let (titre, detail) = match &ligne {
+                Resume::Minuteur => {
+                    let t = self.timer.clone().unwrap();
+                    let col = timer_color(&t);
+                    let frac = if t.mode == Mode::Chrono { t.progress() } else { 1.0 - t.progress() };
+                    self.ring(ix + s / 2.0, iy + s / 2.0, 13.0 * k, 3.0 * k, frac, col, lk.fg, op);
+                    let quoi = match t.mode {
+                        Mode::Pomodoro if t.focus => tr("Concentration", "Focus"),
+                        Mode::Pomodoro => tr("Pause", "Break"),
+                        Mode::Minuteur if self.timer_done.is_some() => tr("Terminé !", "Done!"),
+                        Mode::Minuteur => tr("Minuteur", "Timer"),
+                        Mode::Chrono => tr("Chronomètre", "Stopwatch"),
+                    };
+                    (t.text(false), quoi.to_string())
+                }
+                Resume::Lecture => {
+                    self.art(ix, iy, s, 7.0 * k, op, lk);
+                    let play = if self.media.playing { IC_PAUSE } else { IC_PLAY };
+                    for (n, (act, ic)) in [(Act::Next, IC_NEXT), (Act::Play, play), (Act::Prev, IC_PREV)].into_iter().enumerate() {
+                        let b = 30.0 * k;
+                        self.icon_button(act, (r.0 + r.2 - 8.0 * k - b - n as f32 * (b + 6.0 * k), r.1 + 8.0 * k, b, b), ic, 12.0 * k, lk, op, e);
+                    }
+                    droite = 120.0 * k;
+                    (self.media.title.clone(), self.media.artist.clone())
+                }
+                Resume::Rendezvous(dans, heure, titre) => {
+                    self.canvas.fill_round_rect(ix, iy, s, s, 8.0 * k, reglages::accent(), op);
+                    self.glyph(IC_HEURE, ix + s / 2.0, iy + s / 2.0, 14.0 * k, [255; 3], op);
+                    let mut quand = match dans {
+                        0 => tr("Aujourd'hui", "Today").to_string(),
+                        1 => tr("Demain", "Tomorrow").to_string(),
+                        n if langue() == config::Langue::Fr => format!("Dans {n} jours"),
+                        n => format!("In {n} days"),
+                    };
+                    if let Some((h, m)) = heure {
+                        quand += &format!(" · {h:02}:{m:02}");
+                    }
+                    (titre.clone(), quand)
+                }
+                Resume::Notification(n) => {
+                    self.icone_notif(n, ix + 2.0 * k, iy + 2.0 * k, 28.0 * k, op, lk);
+                    let heure = n.heure();
+                    let hw = self.text.measure(&heure, 11.0 * k);
+                    self.label(false, r.0 + r.2 - 10.0 * k - hw, r.1 + 8.0 * k, &heure, 11.0 * k, lk.fg, 0.55 * op);
+                    droite = hw + 18.0 * k;
+                    let autres = notifs::compte().0.saturating_sub(1);
+                    let d = [n.appli.as_str(), n.texte.as_str()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
+                    if autres > 0 {
+                        // Combien d'autres attendent, sous l'heure.
+                        let t = format!("+{}", nombre(autres));
+                        let w = self.text.measure(&t, 11.0 * k);
+                        self.label(false, r.0 + r.2 - 10.0 * k - w, r.1 + 24.0 * k, &t, 11.0 * k, lk.fg, 0.55 * op);
+                    }
+                    (n.titre.clone(), d)
+                }
+                Resume::Copie(c) => {
+                    self.tuile_copie(c, ix, iy, s, op, lk);
+                    // L'accueil s'ouvre à tout moment, devant n'importe qui : pas de mot de passe ici.
+                    let secret = matches!(&c.contenu, Contenu::Texte(t) if c.lien().is_none() && ressemble_mot_de_passe(t));
+                    let titre = if secret { "••••••••".to_string() } else { c.titre.to_string() };
+                    (titre, format!("{} · {}", tr("Dernière copie", "Last copy"), c.detail()))
+                }
+            };
+            let tx = ix + s + 10.0 * k;
+            let large = r.0 + r.2 - droite - tx;
+            let titre = fit(&mut self.bold, &titre, 12.5 * k, large);
+            let detail = fit(&mut self.text, &detail, 11.5 * k, large);
+            self.label(true, tx, r.1 + 6.0 * k, &titre, 12.5 * k, lk.fg, op);
+            self.label(false, tx, r.1 + 24.0 * k, &detail, 11.5 * k, lk.fg, 0.62 * op);
+        }
     }
 
     /// Grande heure, date et prochains événements à gauche ; calendrier à droite.
@@ -2446,37 +2723,175 @@ impl Island {
         }
     }
 
+    /// Le carré à gauche d'une copie : l'image, l'icône du fichier, la couleur…
+    fn tuile_copie(&mut self, c: &Copie, x: f32, y: f32, s: f32, op: f32, lk: &Look) {
+        let r = 7.0 * self.k;
+        let image = matches!(c.contenu, Contenu::Image(..));
+        if let Some(v) = c.vignette.clone() {
+            let clip = move |px: i32, py: i32| {
+                let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                let (cx, cy) = (fx.max(x + r).min(x + s - r), fy.max(y + r).min(y + s - r));
+                !image || (fx - cx).powi(2) + (fy - cy).powi(2) <= r * r
+            };
+            let m = if image { 0.0 } else { s * 0.12 };
+            return self.canvas.draw_image(&v, (x + m) as i32, (y + m) as i32, (s - 2.0 * m) as i32, op, &clip);
+        }
+        if let Some(rgb) = c.couleur() {
+            self.canvas.fill_round_rect(x, y, s, s, r, lk.fg, 0.35 * op);
+            return self.canvas.fill_round_rect(x + 1.0, y + 1.0, s - 2.0, s - 2.0, r - 1.0, rgb, op);
+        }
+        self.canvas.fill_round_rect(x, y, s, s, r, lk.fg, 0.10 * op);
+        let ch = match c.contenu {
+            Contenu::Image(..) => IC_IMAGE,
+            Contenu::Fichiers(_) => IC_FICHIER,
+            _ if c.lien().is_some() => IC_LIEN,
+            _ => IC_TEXTE,
+        };
+        self.glyph(ch, x + s / 2.0, y + s / 2.0, s * 0.45, lk.fg, 0.85 * op);
+    }
+
+    fn copies_visibles(&self) -> Vec<Copie> {
+        copies::liste(self.filtre, &self.cherche)
+    }
+
     fn page_clip(&mut self, lk: &Look, c: R4, op: f32, e: f32) {
         let k = self.k;
         let (cx, cy, cw, ch) = c;
-        let list = extras::clip_list();
-        if list.is_empty() {
-            let l = tr("Rien de copié pour l'instant.", "Nothing copied yet.");
-            let w = self.text.measure(l, 13.0 * k);
-            self.label(false, cx + (cw - w) / 2.0, cy + ch / 2.0 - 4.0 * k, l, 13.0 * k, lk.fg, 0.6 * op);
-            self.glyph(IC_CLIP, cx + cw / 2.0, cy + ch / 2.0 - 28.0 * k, 22.0 * k, lk.fg, 0.35 * op);
-            return;
+        let accent = reglages::accent();
+        // La recherche, puis les genres.
+        let genres = [(Filtre::Tout, IC_TOUT), (Filtre::Textes, IC_TEXTE), (Filtre::Images, IC_IMAGE), (Filtre::Fichiers, IC_FICHIER)];
+        let gw = 34.0 * k;
+        let champ = (cx, cy - 4.0 * k, cw - gw * genres.len() as f32 - 6.0 * k, 30.0 * k);
+        if self.saisie {
+            self.canvas.fill_round_rect(champ.0 - 1.5 * k, champ.1 - 1.5 * k, champ.2 + 3.0 * k, champ.3 + 3.0 * k, 10.5 * k, accent, 0.9 * op);
+            self.canvas.fill_round_rect(champ.0, champ.1, champ.2, champ.3, 9.0 * k, lk.bg, op);
         }
-        let note = tr("Clic = recopier · gardé en mémoire seulement", "Click = copy again · kept in memory only");
-        self.label(false, cx, cy + 2.0 * k, note, 11.0 * k, lk.fg, 0.55 * op);
-        let cl = tr("Effacer", "Clear");
-        let clw = self.text.measure(cl, 12.0 * k) + 22.0 * k;
-        self.chip(Act::ClipClear, (cx + cw - clw, cy - 4.0 * k, clw, 24.0 * k), cl, lk, op, e, None);
-        let row_h = 27.0 * k;
-        let top = cy + 26.0 * k;
-        let max_rows = (((ch - 26.0 * k) / row_h).floor() as usize).max(1);
-        for (i, t) in list.iter().take(max_rows).enumerate() {
-            let r = (cx, top + i as f32 * row_h, cw, row_h - 3.0 * k);
-            let act = Act::Clip(i);
-            let hot = self.hover_act == Some(act);
-            self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 7.0 * k, lk.fg, (if hot { 0.16 } else { 0.06 }) * op);
-            let one_line: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
-            let s = fit(&mut self.text, &one_line, 12.0 * k, cw - 20.0 * k);
-            let asc = self.text.ascent(12.0 * k);
-            self.label(false, r.0 + 10.0 * k, r.1 + r.3 / 2.0 - asc * 0.62, &s, 12.0 * k, lk.fg, 0.92 * op);
+        let dessus = self.hover_act == Some(Act::CopieChercher);
+        self.canvas.fill_round_rect(champ.0, champ.1, champ.2, champ.3, 9.0 * k, lk.fg, if dessus { 0.14 } else { 0.09 } * op);
+        let my = champ.1 + champ.3 / 2.0;
+        self.glyph(IC_LOUPE, champ.0 + 16.0 * k, my, 12.0 * k, lk.fg, 0.7 * op);
+        let (tx, ty) = (champ.0 + 30.0 * k, my - self.text.ascent(12.5 * k) * 0.62);
+        if self.cherche.is_empty() {
+            let t = fit(&mut self.text, tr("Chercher dans ce que tu as copié", "Search what you copied"), 12.5 * k, champ.2 - 40.0 * k);
+            self.label(false, tx, ty, &t, 12.5 * k, lk.fg, 0.5 * op);
+        } else {
+            // La fin reste visible.
+            let mut t = self.cherche.as_str();
+            while self.text.measure(t, 12.5 * k) > champ.2 - 42.0 * k {
+                t = &t[t.chars().next().map_or(0, char::len_utf8)..];
+            }
+            let t = t.to_string();
+            self.label(false, tx, ty, &t, 12.5 * k, lk.fg, op);
+            if self.saisie {
+                let fin = tx + self.text.measure(&t, 12.5 * k) + 1.0 * k;
+                self.canvas.fill_round_rect(fin, my - 8.0 * k, 1.5 * k, 16.0 * k, 0.7 * k, accent, op);
+            }
+        }
+        if e > 0.9 {
+            self.buttons.push((champ, Act::CopieChercher));
+        }
+        for (n, (f, ic)) in genres.into_iter().enumerate() {
+            let r = (cx + cw - gw * (genres.len() - n) as f32 + 2.0 * k, champ.1, gw - 4.0 * k, champ.3);
+            let act = Act::CopieFiltre(f);
+            let (choisi, dessus) = (self.filtre == f, self.hover_act == Some(act));
+            if choisi || dessus {
+                self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 9.0 * k, lk.fg, if choisi { 0.18 } else { 0.10 } * op);
+            }
+            self.glyph(ic, r.0 + r.2 / 2.0, my, 13.0 * k, lk.fg, if choisi { 1.0 } else { 0.6 } * op);
             if e > 0.9 {
                 self.buttons.push((r, act));
             }
+        }
+
+        let liste = self.copies_visibles();
+        let (haut, bas) = (cy + 34.0 * k, cy + ch - 20.0 * k);
+        if liste.is_empty() {
+            let rien = self.cherche.is_empty() && self.filtre == Filtre::Tout;
+            let l = if rien { tr("Rien de copié pour l'instant.", "Nothing copied yet.") } else { tr("Aucune copie ne correspond.", "Nothing matches.") };
+            let w = self.text.measure(l, 13.0 * k);
+            let m = (haut + bas) / 2.0;
+            self.glyph(IC_CLIP, cx + cw / 2.0, m - 18.0 * k, 22.0 * k, lk.fg, 0.35 * op);
+            return self.label(false, cx + (cw - w) / 2.0, m + 4.0 * k, l, 13.0 * k, lk.fg, 0.6 * op);
+        }
+        let pas = 45.0 * k;
+        let visibles = (((bas - haut + 4.0 * k) / pas) as usize).max(1);
+        let reste = liste.len().saturating_sub(visibles);
+        self.presse_choix = self.presse_choix.min(liste.len() - 1);
+        self.presse_defil = self.presse_defil.min(reste);
+        for (n, c) in liste.iter().enumerate().skip(self.presse_defil).take(visibles) {
+            let r = (cx, haut + (n - self.presse_defil) as f32 * pas, cw - if reste > 0 { 8.0 * k } else { 0.0 }, pas - 4.0 * k);
+            let (prendre, epingler, retirer) = (Act::Copie(c.id), Act::CopieEpingler(c.id), Act::CopieRetirer(c.id));
+            let dessus = [prendre, epingler, retirer].iter().any(|a| self.hover_act == Some(*a));
+            let choisie = self.saisie && n == self.presse_choix;
+            if choisie {
+                self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 10.0 * k, accent, 0.32 * op);
+            }
+            self.canvas.fill_round_rect(r.0, r.1, r.2, r.3, 10.0 * k, lk.fg, if dessus { 0.14 } else { 0.06 } * op);
+            let s = r.3 - 10.0 * k;
+            self.tuile_copie(c, r.0 + 6.0 * k, r.1 + 5.0 * k, s, op, lk);
+            // À droite, sous la souris : l'épingle et la croix.
+            let carre = |i: f32| (r.0 + r.2 - 32.0 * k * i, r.1 + 6.0 * k, 28.0 * k, r.3 - 12.0 * k);
+            let mut boutons = Vec::new();
+            if dessus || choisie {
+                boutons.push((carre(1.0), retirer, IC_FERMER, 1.0));
+            }
+            if dessus || choisie || c.epinglee {
+                boutons.push((carre(if dessus || choisie { 2.0 } else { 1.0 }), epingler, IC_EPINGLE, if c.epinglee { 1.0 } else { 0.6 }));
+            }
+            let tx = r.0 + s + 16.0 * k;
+            let large = r.0 + r.2 - 32.0 * k * boutons.len() as f32 - 8.0 * k - tx;
+            let titre = fit(&mut self.text, &c.titre, 12.5 * k, large);
+            self.label(false, tx, r.1 + 5.0 * k, &titre, 12.5 * k, lk.fg, op);
+            let detail = fit(&mut self.text, &c.detail(), 11.0 * k, large);
+            self.label(false, tx, r.1 + 22.0 * k, &detail, 11.0 * k, lk.fg, 0.58 * op);
+            if e > 0.9 {
+                self.buttons.push((r, prendre));
+            }
+            for (b, act, ic, force) in boutons {
+                if self.hover_act == Some(act) {
+                    self.canvas.fill_round_rect(b.0, b.1, b.2, b.3, 8.0 * k, lk.fg, 0.16 * op);
+                }
+                let rgb = if act == epingler && c.epinglee && !choisie { accent } else { lk.fg };
+                self.glyph(ic, b.0 + b.2 / 2.0, b.1 + b.3 / 2.0, 11.5 * k, rgb, force * op);
+                if e > 0.9 {
+                    self.buttons.push((b, act));
+                }
+            }
+        }
+        if reste > 0 {
+            // Petit ascenseur (molette).
+            let h = visibles as f32 * pas - 4.0 * k;
+            let t = h * visibles as f32 / liste.len() as f32;
+            let y = haut + (h - t) * self.presse_defil as f32 / reste as f32;
+            self.canvas.fill_round_rect(cx + cw - 3.0 * k, haut, 3.0 * k, h, 1.5 * k, lk.fg, 0.08 * op);
+            self.canvas.fill_round_rect(cx + cw - 3.0 * k, y, 3.0 * k, t, 1.5 * k, lk.fg, 0.40 * op);
+        }
+        // En bas : le mode d'emploi, et tout effacer.
+        let cl = tr("Effacer", "Clear");
+        let clw = self.text.measure(cl, 12.0 * k) + 20.0 * k;
+        self.chip(Act::CopiesVider, (cx + cw - clw, bas + 1.0 * k, clw, 23.0 * k), cl, lk, op, e, None);
+        let colle = config::get().presse_coller;
+        let aide = match (self.saisie, colle) {
+            (true, true) => tr("Entrée : coller · Ctrl + P : épingler · Suppr : retirer", "Enter: paste · Ctrl + P: pin · Del: remove"),
+            (true, false) => tr("Entrée : copier · Ctrl + P : épingler · Suppr : retirer", "Enter: copy · Ctrl + P: pin · Del: remove"),
+            (false, true) => tr("Clic : coller · Ctrl + clic : copier · Glisse les images", "Click: paste · Ctrl + click: copy · Drag pictures"),
+            (false, false) => tr("Clic : copier · Glisse les images et les fichiers", "Click: copy · Drag pictures and files"),
+        };
+        let aide = fit(&mut self.text, aide, 11.0 * k, cw - clw - 12.0 * k);
+        self.label(false, cx, bas + 5.0 * k, &aide, 11.0 * k, lk.fg, 0.55 * op);
+    }
+
+    /// Où coller : la fenêtre qui avait le clavier. Ni le bureau, ni une fenêtre de Ferrisdesk.
+    fn cible(&self) -> Option<HWND> {
+        unsafe {
+            let devant = GetForegroundWindow();
+            let h = if devant == self.hwnd { HWND(self.avant as *mut c_void) } else { devant };
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let mut b = [0u16; 32];
+            let n = GetClassNameW(h, &mut b) as usize;
+            let bureau = ["Progman", "WorkerW", "Shell_TrayWnd"].contains(&String::from_utf16_lossy(&b[..n]).as_str());
+            (IsWindow(h).as_bool() && pid != std::process::id() && !bureau).then_some(h)
         }
     }
 
@@ -3396,6 +3811,179 @@ fn app_menu(hwnd: HWND, id: &str) {
     }
 }
 
+/// Sous l'image qui vient d'être copiée.
+fn texte_image() -> &'static str {
+    tr("Glisse-la où tu veux", "Drag it anywhere")
+}
+
+/// L'îlot ne prend jamais le clavier de lui-même : seulement pour chercher une copie.
+/// (Hors d'un `with` : Windows nous envoie des messages pendant l'appel.)
+fn prendre_clavier(hwnd: HWND) {
+    let avant = unsafe { GetForegroundWindow() };
+    if avant != hwnd {
+        crate::dock::activate(hwnd);
+        with(|i| i.avant = avant.0 as isize);
+    }
+    let pris = unsafe { GetForegroundWindow() } == hwnd;
+    with(|i| {
+        i.saisie = pris;
+        i.start_anim();
+    });
+}
+
+/// Rend le clavier à la fenêtre d'avant, si nous l'avons encore.
+fn rendre_clavier(hwnd: HWND) {
+    let avant = with(|i| {
+        i.saisie = false;
+        i.avant
+    });
+    let h = HWND(avant.unwrap_or(0) as *mut c_void);
+    unsafe {
+        if GetForegroundWindow() == hwnd && IsWindow(h).as_bool() {
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
+
+/// Remet une copie dans le presse-papiers, puis la colle dans la fenêtre d'avant.
+fn reprendre(hwnd: HWND, id: u64, coller: bool) {
+    let cible = with(|i| i.cible()).flatten();
+    if !copies::remettre(hwnd, id) {
+        return;
+    }
+    let coller = coller && config::get().presse_coller && cible.is_some();
+    let clavier = with(|i| {
+        i.clip_flash = Some(Instant::now());
+        if coller || i.saisie {
+            i.expanded = false;
+            i.left_at = Some(Instant::now());
+        }
+        i.coller = cible.filter(|_| coller).map(|h| (h.0 as isize, Instant::now()));
+        i.start_anim();
+        i.saisie
+    });
+    if clavier == Some(true) || unsafe { GetForegroundWindow() } == hwnd {
+        rendre_clavier(hwnd);
+    }
+    if coller {
+        unsafe { SetTimer(hwnd, COLLER_TIMER, 25, None) };
+    }
+}
+
+/// Appuie sur Ctrl + V dès que la fenêtre a le clavier et que tout est relâché : une touche
+/// encore tenue (Entrée, Ctrl…) changerait ce qu'elle reçoit.
+fn coller(hwnd: HWND) {
+    let Some((cible, depuis)) = with(|i| i.coller).flatten() else {
+        unsafe {
+            let _ = KillTimer(hwnd, COLLER_TIMER);
+        }
+        return;
+    };
+    let tenue = [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_RETURN, VK_LBUTTON].iter().any(|v| unsafe { GetAsyncKeyState(v.0 as i32) } < 0);
+    let prete = !tenue && unsafe { GetForegroundWindow() }.0 as isize == cible && depuis.elapsed().as_millis() > 60;
+    if prete || depuis.elapsed().as_millis() > 1500 {
+        with(|i| i.coller = None);
+        if prete {
+            extras::keys(&[VK_CONTROL.0, b'V' as u16]);
+        }
+    }
+}
+
+/// Une touche, pendant qu'on cherche. Vrai si elle a servi.
+fn touche_presse(hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    let choisie = with(|i| i.copies_visibles().get(i.presse_choix).map(|c| c.id)).flatten();
+    match vk {
+        VK_RETURN => {
+            if let Some(id) = choisie {
+                reprendre(hwnd, id, !ctrl);
+            }
+            return true;
+        }
+        VK_ESCAPE => {
+            with(|i| {
+                if i.cherche.is_empty() {
+                    i.expanded = false;
+                    i.left_at = Some(Instant::now());
+                } else {
+                    i.cherche.clear();
+                }
+                i.start_anim();
+            });
+            return true;
+        }
+        _ => {}
+    }
+    with(|i| {
+        let mut n = i.presse_choix as isize;
+        match vk {
+            VK_UP => n -= 1,
+            VK_DOWN => n += 1,
+            VK_PRIOR => n -= 6,
+            VK_NEXT => n += 6,
+            VK_TAB => {
+                let g = [Filtre::Tout, Filtre::Textes, Filtre::Images, Filtre::Fichiers];
+                let p = g.iter().position(|f| *f == i.filtre).unwrap_or(0);
+                let arriere = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                i.filtre = g[(p + if arriere { 3 } else { 1 }) % 4];
+                n = 0;
+            }
+            VK_DELETE => choisie.into_iter().for_each(copies::retirer),
+            VK_P if ctrl => {
+                choisie.into_iter().for_each(copies::epingler);
+                // Elle a changé de place dans la liste : on la suit.
+                n = i.copies_visibles().iter().position(|c| Some(c.id) == choisie).unwrap_or(0) as isize;
+            }
+            _ => return false,
+        }
+        let dernier = i.copies_visibles().len() as isize - 1;
+        i.presse_choix = n.clamp(0, dernier.max(0)) as usize;
+        // La ligne choisie reste visible (six lignes à la fois).
+        i.presse_defil = i.presse_defil.clamp((i.presse_choix + 1).saturating_sub(6), i.presse_choix);
+        i.start_anim();
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Clic droit sur une copie.
+fn copie_menu(hwnd: HWND, id: u64) {
+    let Some(c) = copies::une(id) else { return };
+    let devant = unsafe { GetForegroundWindow() };
+    if devant != hwnd {
+        with(|i| i.avant = devant.0 as isize); // le menu nous donne le clavier
+    }
+    let mut e = vec![(1, tr("Coller", "Paste").to_string(), false), (2, tr("Copier", "Copy").to_string(), false)];
+    if c.lien().is_some() || !matches!(c.contenu, Contenu::Texte(_)) {
+        e.push((3, tr("Ouvrir", "Open").to_string(), false));
+    }
+    if !matches!(c.contenu, Contenu::Texte(_)) {
+        e.push((4, tr("Afficher dans l'Explorateur", "Show in File Explorer").to_string(), false));
+    }
+    e.push((0, String::new(), false));
+    e.push((5, tr("Épingler", "Pin").to_string(), c.epinglee));
+    e.push((6, tr("Retirer", "Remove").to_string(), false));
+    let fichier = || copies::fichiers(id).and_then(|v| v.into_iter().next());
+    match popup(hwnd, &e) {
+        n @ 1..=2 => {
+            if n == 1 || with(|i| i.saisie) != Some(true) {
+                rendre_clavier(hwnd);
+            }
+            // (Demandé en toutes lettres : même si un simple clic ne fait que copier.)
+            reprendre(hwnd, id, n == 1);
+        }
+        3 => match c.lien() {
+            Some(l) => extras::run(l),
+            None => fichier().into_iter().for_each(|p| stash::open(&p)),
+        },
+        4 => fichier().into_iter().for_each(|p| stash::reveal(&p)),
+        5 => copies::epingler(id),
+        6 => copies::retirer(id),
+        _ => {}
+    }
+    chacun(|i| i.start_anim());
+}
+
 /// Clic droit sur un fichier de l'étagère.
 fn shelf_menu(hwnd: HWND, n: usize, path: &std::path::Path) {
     let e = vec![
@@ -3515,7 +4103,16 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_TIMER => {
                 if wp.0 == ANIM_TIMER {
-                    with(|i| i.tick());
+                    // Refermé alors qu'il avait le clavier : la fenêtre d'avant le retrouve.
+                    let fini = with(|i| {
+                        i.tick();
+                        i.saisie && !(i.expanded && i.page == P_PRESSE)
+                    });
+                    if fini == Some(true) {
+                        rendre_clavier(hwnd);
+                    }
+                } else if wp.0 == COLLER_TIMER {
+                    coller(hwnd);
                 } else {
                     with(|i| i.slow_tick());
                 }
@@ -3564,19 +4161,72 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 LRESULT(0)
             }
             WM_CLIPBOARDUPDATE => {
-                if extras::clip_changed(hwnd) {
-                    chacun(|i| {
-                        if config::get().ilot_bulle_copie {
-                            i.clip_flash = Some(Instant::now());
-                            i.signaler(1500);
+                copies::lire(hwnd, WM_ISLAND_COPIE);
+                LRESULT(0)
+            }
+            WM_ISLAND_COPIE => {
+                let c = config::get();
+                let id = wp.0 as u64;
+                let image = c.presse_images && copies::une(id).is_some_and(|c| matches!(c.contenu, Contenu::Image(..)));
+                chacun(|i| {
+                    if image && !(i.expanded && i.page == P_PRESSE) {
+                        i.image_copiee = Some((Instant::now(), id));
+                        i.signaler(IMAGE_MS as u64);
+                    } else if id != 0 && c.ilot_bulle_copie {
+                        i.clip_flash = Some(Instant::now());
+                        i.signaler(1500);
+                    }
+                    i.start_anim();
+                });
+                LRESULT(0)
+            }
+            WM_KEYDOWN if with(|i| i.saisie) == Some(true) && touche_presse(hwnd, VIRTUAL_KEY(wp.0 as u16)) => LRESULT(0),
+            WM_CHAR if with(|i| i.saisie) == Some(true) => {
+                with(|i| {
+                    match wp.0 as u32 {
+                        8 => {
+                            i.cherche.pop();
+                        }
+                        c @ 32.. if c != 127 && i.cherche.len() < 100 => i.cherche.extend(char::from_u32(c)),
+                        _ => return,
+                    }
+                    (i.presse_choix, i.presse_defil) = (0, 0);
+                    i.start_anim();
+                });
+                LRESULT(0)
+            }
+            // Une autre fenêtre a pris le clavier : l'îlot se replie.
+            WM_KILLFOCUS => {
+                with(|i| {
+                    if i.saisie {
+                        i.saisie = false;
+                        if !i.hover {
+                            i.left_at = Some(Instant::now());
                         }
                         i.start_anim();
-                    });
-                }
+                    }
+                });
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let (x, y) = pt(lp);
+                // Une image ou des fichiers copiés : pareil.
+                let copie = with(|i| match i.press {
+                    Some((Act::Copie(id) | Act::ImageCopiee(id), sx, sy)) if (wp.0 & 1) != 0 && (x - sx).abs() + (y - sy).abs() > 6.0 => {
+                        i.press = None;
+                        Some(id)
+                    }
+                    _ => None,
+                })
+                .flatten();
+                if let Some(f) = copie.and_then(copies::fichiers) {
+                    stash::drag_out(hwnd, &f);
+                    with(|i| {
+                        i.image_copiee = None;
+                        i.start_anim();
+                    });
+                    return LRESULT(0);
+                }
                 // Glisser un fichier hors de l'étagère : vrai glisser-déposer Windows.
                 let drag = with(|i| {
                     if let Some((Act::ShelfItem(n), sx, sy)) = i.press {
@@ -3650,6 +4300,10 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     clic_notif(n, false);
                     return LRESULT(0);
                 }
+                if with(|i| i.button_at(x, y) == Some(Act::CopieChercher)) == Some(true) {
+                    prendre_clavier(hwnd);
+                    return LRESULT(0);
+                }
                 if with(|i| i.button_at(x, y) == Some(Act::Proposee)) == Some(true) {
                     choisir_place(hwnd);
                     return LRESULT(0);
@@ -3667,7 +4321,7 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 with(|i| {
                     let k = i.k;
                     if let Some(a) = i.button_at(x, y) {
-                        if matches!(a, Act::ShelfItem(_)) {
+                        if matches!(a, Act::ShelfItem(_) | Act::Copie(_) | Act::ImageCopiee(_)) {
                             i.press = Some((a, x, y));
                         } else {
                             i.perform(a);
@@ -3687,6 +4341,7 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         i.expanded = !i.expanded;
                         i.line = false;
                         if i.expanded {
+                            i.page = i.page_ouverture();
                             i.preparer();
                         }
                     }
@@ -3700,6 +4355,25 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     let _ = ReleaseCapture();
                     media::prevenir(); // les îlots des autres écrans suivent
                     return LRESULT(0);
+                }
+                // Une copie : on la colle. L'image sous l'îlot : on ouvre l'historique.
+                let copie = with(|i| match i.press {
+                    Some((a @ (Act::Copie(_) | Act::ImageCopiee(_)), ..)) => {
+                        i.press = None;
+                        Some(a).filter(|_| i.button_at(x, y) == Some(a))
+                    }
+                    _ => None,
+                })
+                .flatten();
+                match copie {
+                    Some(Act::Copie(id)) => reprendre(hwnd, id, wp.0 & 0x0008 == 0),
+                    Some(_) => {
+                        with(|i| {
+                            i.image_copiee = None;
+                            i.perform(Act::Ouvrir(P_PRESSE));
+                        });
+                    }
+                    None => {}
                 }
                 let open = with(|i| {
                     i.drag_vol = false;
@@ -3754,6 +4428,7 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     (a, id, path)
                 });
                 match target {
+                    Some((Some(Act::Copie(id) | Act::ImageCopiee(id)), ..)) => copie_menu(hwnd, id),
                     Some((Some(Act::App(_)) | Some(Act::PillApp(_)), Some(id), _)) => app_menu(hwnd, &id),
                     Some((Some(Act::ShelfItem(n)), _, Some(p))) => shelf_menu(hwnd, n, &p),
                     _ => island_menu(hwnd),
@@ -3773,6 +4448,14 @@ fn traiter(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let d = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
                 with(|i| {
                     i.bureaux_but += if msg == WM_MOUSEHWHEEL { d } else { -d };
+                    i.start_anim();
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL if with(|i| i.expanded && i.page == P_PRESSE) == Some(true) => {
+                let haut = ((wp.0 >> 16) & 0xFFFF) as i16 > 0;
+                with(|i| {
+                    i.presse_defil = if haut { i.presse_defil.saturating_sub(1) } else { i.presse_defil + 1 };
                     i.start_anim();
                 });
                 LRESULT(0)
@@ -3911,6 +4594,16 @@ mod tests {
     /// `FERRISDESK_RENDU=dossier cargo test --release rendu_ilot -- --ignored`
     /// (LOCALAPPDATA doit désigner un dossier d'essai.)
     #[test]
+    fn mots_de_passe() {
+        for t in ["Tr0ub4dor&3", "kL9-xx_2Pq"] {
+            assert!(ressemble_mot_de_passe(t), "{t}");
+        }
+        for t in ["bonjour", "Rendez-vous à 18 h", "0612345678", "Ferrisdesk"] {
+            assert!(!ressemble_mot_de_passe(t), "{t}");
+        }
+    }
+
+    #[test]
     #[ignore]
     fn rendu_ilot() {
         assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
@@ -3943,7 +4636,7 @@ mod tests {
         let b = faire("onglet_heure", Some(P_HEURE), &rien, &|_| {});
         assert!(b.iter().any(|b| b.1 == Act::Mois(1)));
         let onglets: Vec<u8> = b.iter().filter_map(|b| if let Act::Tab(p) = b.1 { Some(p) } else { None }).collect();
-        assert_eq!(onglets, [P_NOTIFS, P_METEO, P_HEURE, P_APPLIS, P_LECTURE, P_MINUTEUR, P_ETAGERE, P_PRESSE, P_BUREAUX, P_MAJ, P_CONTROLES]);
+        assert_eq!(onglets, [P_ACCUEIL, P_NOTIFS, P_METEO, P_HEURE, P_APPLIS, P_LECTURE, P_MINUTEUR, P_ETAGERE, P_PRESSE, P_BUREAUX, P_MAJ, P_CONTROLES]);
         let b = faire("onglet_notifs", Some(P_NOTIFS), &rien, &|i| i.hover_act = Some(Act::NotifOuvrir(2)));
         assert_eq!(b.iter().filter(|b| matches!(b.1, Act::NotifRetirer(_))).count(), 4);
         for (nom, p) in [("lecture", P_LECTURE), ("applis", P_APPLIS), ("meteo", P_METEO), ("controles", P_CONTROLES), ("minuteur", P_MINUTEUR)] {
@@ -4037,6 +4730,42 @@ mod tests {
                 i.proposee = Some((Instant::now(), "demo".into()));
             });
             assert!(b.iter().any(|b| b.1 == Act::Proposee && b.0 .1 > 30.0));
+        }
+        // Accueil : sans rien, puis avec tout ; chaque ligne ouvre son onglet.
+        let b = faire("accueil_vide", Some(P_ACCUEIL), &rien, &|i| i.media = Media::default());
+        assert!(!b.iter().any(|b| b.1 == Act::Play));
+        assert!(!faire("accueil_sans", Some(P_HEURE), &|c| c.ilot_accueil = false, &|_| {}).iter().any(|b| b.1 == Act::Tab(P_ACCUEIL)));
+        // Presse-papiers : vide, puis avec des copies inventées.
+        faire("onglet_presse_vide", Some(P_PRESSE), &rien, &|_| {});
+        let ids = copies::tests::exemples();
+        for (nom, taille, clair) in [("accueil", 140, false), ("accueil_clair", 100, true)] {
+            let b = faire(nom, Some(P_ACCUEIL), &|c| {
+                c.ilot_taille = taille;
+                c.ilot_couleur = if clair { Couleur::Clair } else { Couleur::Graphite };
+            }, &|i| {
+                crate::agenda::exemple();
+                i.hover_act = Some(Act::Tab(P_NOTIFS));
+                if clair {
+                    i.perform(Act::Start(5));
+                }
+            });
+            for p in [P_LECTURE, P_HEURE, P_NOTIFS, P_PRESSE] {
+                assert!(b.iter().any(|b| b.1 == Act::Tab(p) && b.0 .2 > 390.0 * taille as f32 / 100.0), "ligne {p}");
+            }
+            assert!(b.iter().any(|b| b.1 == Act::Play));
+        }
+        crate::agenda::vider();
+        let b = faire("onglet_presse", Some(P_PRESSE), &rien, &|i| i.hover_act = Some(Act::Copie(ids[2])));
+        assert_eq!(b.iter().filter(|b| matches!(b.1, Act::Copie(_))).count(), 6, "six lignes");
+        assert!(b.iter().any(|b| b.1 == Act::CopieEpingler(ids[0])) && b.iter().any(|b| b.1 == Act::CopieRetirer(ids[2])));
+        let b = faire("onglet_presse_fin", Some(P_PRESSE), &|c| c.ilot_couleur = Couleur::Clair, &|i| (i.presse_defil, i.saisie, i.presse_choix) = (99, true, 6));
+        assert!(b.iter().any(|b| b.1 == Act::Copie(ids[6])) && !b.iter().any(|b| b.1 == Act::Copie(ids[0])));
+        let b = faire("onglet_presse_cherche", Some(P_PRESSE), &|c| c.ilot_style = IlotStyle::Barre, &|i| (i.cherche, i.saisie) = ("RUE".into(), true));
+        assert_eq!(b.iter().filter(|b| matches!(b.1, Act::Copie(_))).count(), 1);
+        faire("onglet_presse_petit", Some(P_PRESSE), &|c| c.ilot_taille = 100, &|_| {});
+        for (nom, style) in [("pilule", IlotStyle::Pilule), ("encoche", IlotStyle::Encoche), ("barre", IlotStyle::Barre)] {
+            let b = faire(&format!("image_{nom}"), None, &|c| c.ilot_style = style, &|i| i.image_copiee = Some((Instant::now(), ids[1])));
+            assert!(b.iter().any(|b| b.1 == Act::ImageCopiee(ids[1]) && b.0 .1 > 30.0));
         }
         // Beaucoup d'applis : la molette les montre toutes, et le « + » reste atteignable.
         let beaucoup = |c: &mut config::Config| c.ilot_apps = (0..30).map(|n| format!("sys:{}", ["calc", "desktop", "explorer"][n % 3])).collect();
@@ -4349,6 +5078,100 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(h);
         }
+    }
+
+    /// Copier, voir l'image sous l'îlot, ouvrir l'historique, chercher et valider, avec de vrais
+    /// messages, dans une station Windows à part : `cargo test presse_reel -- --ignored`
+    #[test]
+    #[ignore]
+    fn presse_reel() {
+        std::thread::spawn(|| unsafe {
+            copies::tests::station_a_part();
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            config::update(|c| *c = config::Config::default());
+            let cle = ecrans::tous()[0].cle.clone();
+            create(&cle);
+            let h = ilots()[0];
+            let _p = pour(h);
+            let attendre = |quoi: &str, f: &dyn Fn(&mut Island) -> bool| {
+                let t = Instant::now();
+                let mut m = MSG::default();
+                while with(f) != Some(true) {
+                    assert!(t.elapsed().as_secs() < 15, "{quoi}"); // (sans optimisation, le dessin est lent)
+                    while PeekMessageW(&mut m, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            with(|i| {
+                i.chef = true;
+                i.update_clip_listener();
+            });
+            let autre = CreateWindowExW(WS_EX_LEFT, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), HINSTANCE::default(), None).unwrap();
+            copies::tests::copier_ailleurs(autre, false, "un mot à retrouver");
+            attendre("texte vu", &|i| i.clip_flash.is_some() && i.copies_visibles().len() == 1);
+            let base = with(|i| i.canvas.h).unwrap();
+            copies::tests::copier_ailleurs(autre, true, "");
+            attendre("image sous l'îlot", &|i| i.buttons.iter().any(|b| matches!(b.1, Act::ImageCopiee(_))) && i.langue_h.x > 40.0);
+            let clic = |act: &dyn Fn(Act) -> bool, touches: usize| {
+                let r = with(|i| i.buttons.iter().find(|b| act(b.1)).unwrap().0).unwrap();
+                let p = LPARAM(((r.1 + r.3 / 2.0) as isize) << 16 | (r.0 + 12.0) as isize);
+                SendMessageW(h, WM_LBUTTONDOWN, WPARAM(1 | touches), p);
+                SendMessageW(h, WM_LBUTTONUP, WPARAM(touches), p);
+            };
+            clic(&|a| matches!(a, Act::ImageCopiee(_)), 0);
+            with(|i| i.hold_open(60)); // comme si la souris restait dessus
+            attendre("historique ouvert", &|i| i.expanded && i.page == P_PRESSE && i.buttons.iter().filter(|b| matches!(b.1, Act::Copie(_))).count() == 2);
+            assert!(with(|i| i.canvas.h).unwrap() > base);
+            // La recherche au clavier.
+            clic(&|a| a == Act::CopieChercher, 0);
+            println!("clavier pris : {:?}", with(|i| i.saisie));
+            with(|i| i.saisie = true);
+            let touche = |vk: VIRTUAL_KEY| SendMessageW(h, WM_KEYDOWN, WPARAM(vk.0 as usize), LPARAM(0));
+            for c in "MOT x".encode_utf16() {
+                SendMessageW(h, WM_CHAR, WPARAM(c as usize), LPARAM(0));
+            }
+            assert_eq!(with(|i| (i.cherche.clone(), i.copies_visibles().len())), Some(("MOT x".into(), 0)));
+            touche(VK_RETURN); // rien à valider : rien ne se passe
+            SendMessageW(h, WM_CHAR, WPARAM(8), LPARAM(0));
+            assert_eq!(with(|i| i.copies_visibles().len()), Some(1));
+            touche(VK_ESCAPE);
+            assert_eq!(with(|i| (i.cherche.is_empty(), i.expanded)), Some((true, true)));
+            touche(VK_DOWN);
+            touche(VK_DOWN);
+            assert_eq!(with(|i| i.presse_choix), Some(1), "la dernière");
+            touche(VK_TAB);
+            assert_eq!(with(|i| (i.filtre, i.copies_visibles().len())), Some((Filtre::Textes, 1)));
+            touche(VK_RETURN);
+            assert_eq!(extras::clipboard_text(h).as_deref(), Some("un mot à retrouver"));
+            attendre("refermé, à sa taille", &|i| !i.expanded && !i.saisie && i.canvas.h == base);
+            assert!(with(|i| i.coller.is_none()).unwrap(), "pas dans une fenêtre à nous");
+            // La nôtre n'est pas recomptée, et passe en tête.
+            assert!(matches!(copies::liste(Filtre::Tout, "").iter().map(|c| &c.contenu).collect::<Vec<_>>()[..], [Contenu::Texte(_), Contenu::Image(..)]));
+            // Épingler et retirer, au clavier.
+            with(|i| {
+                i.perform(Act::Ouvrir(P_PRESSE));
+                i.hold_open(60);
+            });
+            attendre("rouvert", &|i| i.open.x > 95.0);
+            with(|i| i.saisie = true);
+            touche(VK_DOWN);
+            let image = with(|i| i.copies_visibles()[1].id).unwrap();
+            SendMessageW(h, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0)); // hors de tout bouton : sans effet sur la liste
+            copies::epingler(image);
+            assert_eq!(copies::liste(Filtre::Tout, "")[0].id, image, "les épinglées d'abord");
+            with(|i| (i.expanded, i.saisie, i.presse_choix) = (true, true, 1));
+            touche(VK_DELETE);
+            assert_eq!(copies::liste(Filtre::Tout, "").iter().map(|c| c.id).collect::<Vec<_>>(), [image]);
+            // Désactivé : plus rien en mémoire.
+            config::update(|c| c.ilot_presse = false);
+            with(|i| i.update_clip_listener());
+            attendre("oublié", &|i| i.copies_visibles().is_empty());
+            let _ = DestroyWindow(h);
+        })
+        .join()
+        .unwrap();
     }
 
     /// Ce que Ferrisdesk pense de chaque écran : `cargo test plein_ecran_reel -- --ignored --nocapture`

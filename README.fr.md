@@ -57,6 +57,7 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 - Montre les applis que tu gardes et celles qui sont ouvertes, sur chaque écran, avec un aperçu des fenêtres et le nombre de messages non lus.
 - Se met en bas, en haut, à gauche ou à droite de l'écran.
 - Garde aussi des dossiers. Un clic montre ce qu'il y a dedans, à côté du dock. Dépose un fichier sur un dossier pour l'y déplacer.
+- Dépose un fichier sur une appli pour l'ouvrir avec elle. Attends dessus pour faire venir sa fenêtre et y lâcher le fichier.
 - Au premier lancement, il reprend les applis épinglées à ta barre des tâches, dans le même ordre.
 - Peut remplacer la barre des tâches de Windows. Il affiche alors la zone de notification et l'heure, et le menu Démarrer peut s'ouvrir du côté de son icône.
 - Peut se cacher tout le temps, ou seulement si une fenêtre est maximisée.
@@ -84,7 +85,9 @@ puis supprime `ferrisdesk.exe` et le dossier `%LOCALAPPDATA%\Ferrisdesk`.
 ### Îlot
 
 - Une petite barre en haut de l'écran avec l'heure, les notifications, le morceau en cours et, si tu veux, la météo.
-- Un clic ouvre le calendrier, la lecture et le volume de chaque appli, le minuteur et le Pomodoro, l'historique du presse-papiers, une étagère pour tes fichiers et des réglages rapides (Wi-Fi, Bluetooth, luminosité…).
+- Un clic ouvre un résumé : la météo, ton prochain rendez-vous, le morceau en cours, la dernière notification et ta dernière copie. Clique sur une ligne pour en voir plus.
+- Des onglets pour le calendrier, la lecture et le volume de chaque appli, le minuteur et le Pomodoro, l'historique du presse-papiers, une étagère pour tes fichiers et des réglages rapides (Wi-Fi, Bluetooth, luminosité…).
+- Historique du presse-papiers (textes, images, fichiers) : cherche, épingle ce qui te sert souvent, et colle d'un clic ou avec Entrée. Une nouvelle capture d'écran attend sous l'îlot, prête à être glissée dans une discussion ou un dossier.
 - Peut remplacer la barre de volume et les bulles de notification de Windows.
 - Garde tes applis préférées : dans la vue des applis, clic droit → *Épingler sur l'îlot*.
 - Liste les mises à jour de tes applis (par winget) et installe celles que tu choisis dans un terminal visible.
@@ -114,7 +117,7 @@ Ils marchent dans toutes les applis. Tu peux changer ou enlever chacun d'eux dan
 | `Win + Alt + C` | Ouvre ou ferme le rabat, devant tes fenêtres. |
 | `Win + Alt + I` | Ouvre l'îlot. |
 | `Win + Alt + A` | Ouvre les notifications dans l'îlot. |
-| `Win + Alt + V` | Ouvre l'historique du presse-papiers dans l'îlot. |
+| `Win + Alt + V` | Ouvre l'historique du presse-papiers dans l'îlot : tape pour chercher, Entrée pour coller. |
 | `Win + Alt + S` | Ouvre la vue des applis. |
 | `Win + Alt + O` | Ouvre les réglages. |
 | `Win + Alt + Espace` | Active ou arrête la mosaïque. |
@@ -153,6 +156,8 @@ Toute l'appli est en français et en anglais.
 - Ctrl+Z dans l'Explorateur annule un déplacement. Un fichier du même nom est renommé, jamais écrasé.
 
 Si Ferrisdesk se ferme tout seul, `%LOCALAPPDATA%\Ferrisdesk\ferrisdesk.log` dit pourquoi.
+
+**Historique du presse-papiers :** gardé en mémoire seulement, sauf ce que tu épingles, chiffré pour ton compte Windows dans `%LOCALAPPDATA%\Ferrisdesk\Copies`. Une option y garde aussi le reste. Les copies que les gestionnaires de mots de passe marquent comme privées sont ignorées. Une image que tu glisses ailleurs ou que tu ouvres devient un fichier ordinaire dans son dossier `Images`, effacé à un démarrage suivant quand il a plus d'un jour.
 
 ## Ce qui va en ligne
 
@@ -197,9 +202,9 @@ Ferrisdesk utilise directement l'API Win32, sans bibliothèque d'interface. Les 
 |---|---|
 | `main.rs`, `capture.rs`, `stash.rs` | rabat, capture en direct, fichiers de la réserve |
 | `enclos.rs`, `enclos/onglets.rs`, `titre.rs`, `devant.rs` | enclos |
-| `dock.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs` | dock, zone de notification, ses panneaux et ses dossiers |
+| `dock.rs`, `trayhost.rs`, `panneau.rs`, `pile.rs`, `ouvrir_avec.rs` | dock, zone de notification, ses panneaux et ses dossiers |
 | `lanceur.rs`, `applis.rs`, `recherche.rs`, `demarrer.rs`, `demarrer_epingler.rs` | vue des applis, menu Démarrer de Windows |
-| `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs` | îlot, notifications, volume |
+| `ilot.rs`, `notifs.rs`, `action_notif.rs`, `bulles.rs`, `copies.rs` | îlot, notifications, volume, historique du presse-papiers |
 | `widgets.rs`, `agenda.rs` | widgets, agenda |
 | `sysinfo.rs`, `capteurs.rs`, `perf.rs` | mesures du PC et météo |
 | `logiciels.rs`, `update.rs` | mises à jour des applis et de Ferrisdesk |

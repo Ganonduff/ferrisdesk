@@ -845,14 +845,26 @@ impl Ui {
         );
 
         self.section(p, x, y, tr("Étagère et presse-papiers", "Shelf and clipboard"));
+        self.option(
+            p, x, y, w,
+            tr("S'ouvrir sur l'accueil", "Open on the home page"),
+            tr("Un résumé : heure, météo, agenda, morceau, notifications, dernière copie. Sinon, le dernier onglet vu.", "A summary: time, weather, calendar, track, notifications, last copy. Otherwise, the last tab you used."),
+            c.ilot_accueil,
+            |c| c.ilot_accueil = !c.ilot_accueil,
+        );
         self.option(p, x, y, w, tr("Étagère", "Shelf"), tr("Dépose des fichiers sur l'îlot pour les garder sous la main.", "Drop files on the island to keep them at hand."), c.ilot_etagere, |c| c.ilot_etagere = !c.ilot_etagere);
         self.option(
             p, x, y, w,
             tr("Historique du presse-papiers", "Clipboard history"),
-            tr("Les 12 derniers textes copiés, mots de passe compris. Jamais écrits sur le disque.", "The last 12 copied texts, passwords included. Never written to disk."),
+            tr("Textes (mots de passe compris), images et fichiers : les 50 derniers, plus ceux que tu épingles.", "Texts (passwords included), pictures and files: the last 50, plus the ones you pin."),
             c.ilot_presse,
             |c| c.ilot_presse = !c.ilot_presse,
         );
+        if c.ilot_presse {
+            self.option(p, x, y, w, tr("Coller aussitôt", "Paste right away"), tr("Un clic sur une copie la colle dans la fenêtre d'avant. Avec Ctrl : copier seulement.", "A click on an item pastes it in the previous window. With Ctrl: only copies it."), c.presse_coller, |c| c.presse_coller = !c.presse_coller);
+            self.option(p, x, y, w, tr("Montrer les images copiées", "Show copied pictures"), tr("Une capture d'écran attend un instant sous l'îlot : glisse-la où tu veux.", "A screenshot waits below the island for a moment: drag it anywhere."), c.presse_images, |c| c.presse_images = !c.presse_images);
+            self.option(p, x, y, w, tr("Retrouver l'historique après un redémarrage", "Keep the history after a restart"), tr("Il est alors écrit sur le disque, chiffré pour ton compte Windows. Sinon, seules les copies épinglées le sont.", "It is then written to disk, encrypted for your Windows account. Otherwise only pinned items are."), c.presse_garder, |c| c.presse_garder = !c.presse_garder);
+        }
         self.option(p, x, y, w, tr("Signaler les copies", "Show when something is copied"), tr("« Copié » s'affiche un instant dans l'îlot.", "“Copied” shows briefly in the island."), c.ilot_bulle_copie, |c| c.ilot_bulle_copie = !c.ilot_bulle_copie);
 
         self.section(p, x, y, tr("Minuteur", "Timer"));
@@ -939,7 +951,7 @@ impl Ui {
 
         self.section(p, x, y, tr("Quand le cacher", "When to hide it"));
         self.masquer(p, x, y, w, c.dock_auto, c.dock_auto_max, tr("Le dock revient quand la souris touche son bord de l'écran.", "The dock comes back when the mouse touches its edge of the screen."), |c| c.dock_auto = !c.dock_auto, |c| c.dock_auto_max = !c.dock_auto_max);
-        self.note(p, x, y, w, tr("Pour garder une appli : clic droit sur son icône → Garder dans le dock, ou dépose son raccourci sur le dock. Un dossier peut aussi y être déposé.", "To keep an app: right-click its icon → Keep in dock, or drop its shortcut on the dock. You can also drop a folder there."));
+        self.note(p, x, y, w, tr("Pour garder une appli : clic droit sur son icône → Garder dans le dock, ou dépose son raccourci sur le dock. Un dossier peut aussi y être déposé. Un fichier lâché au milieu d'une appli s'ouvre avec elle.", "To keep an app: right-click its icon → Keep in dock, or drop its shortcut on the dock. You can also drop a folder there. A file dropped on the middle of an app opens with it."));
     }
 
     fn onglet_applis(&mut self, p: &Pal, x: f32, y: &mut f32, w: f32, c: &Config) {
@@ -1152,7 +1164,7 @@ impl Ui {
         self.raccourci(p, x, y, w, c, Action::Ilot, desc);
         let desc = if c.ilot && c.ilot_notifs { tr("La liste, dans l'îlot.", "The list, in the island.") } else { tr("Désactivées : « Cloche des notifications », onglet Îlot.", "Off: “Notification bell”, Island tab.") };
         self.raccourci(p, x, y, w, c, Action::Notifs, desc);
-        let desc = if c.ilot && c.ilot_presse { tr("Les derniers textes copiés, dans l'îlot.", "The last copied texts, in the island.") } else { tr("Désactivé : « Historique du presse-papiers », onglet Îlot.", "Off: “Clipboard history”, Island tab.") };
+        let desc = if c.ilot && c.ilot_presse { tr("Pour chercher et coller ce que tu as copié, sans la souris.", "To search and paste what you copied, without the mouse.") } else { tr("Désactivé : « Historique du presse-papiers », onglet Îlot.", "Off: “Clipboard history”, Island tab.") };
         self.raccourci(p, x, y, w, c, Action::Presse, desc);
         self.raccourci(p, x, y, w, c, Action::Dock, tr("La barre des tâches de Windows revient quand il est masqué.", "The Windows taskbar comes back while it is hidden."));
         self.raccourci(p, x, y, w, c, Action::Applis, tr("Avec la recherche. Sur l'écran où est la souris.", "With the search. On the screen where the mouse is."));
@@ -1443,7 +1455,7 @@ impl Ui {
                 y,
                 w,
                 tr("Historique du presse-papiers", "Clipboard history"),
-                tr("Garde ce que tu copies, mots de passe compris. Jamais sur le disque.", "Keeps what you copy, passwords included. Never written to disk."),
+                tr("Garde ce que tu copies, mots de passe compris. Rien n'est envoyé.", "Keeps what you copy, passwords included. Nothing is sent."),
                 c.ilot_presse,
                 Act::Set(Box::new(|c| c.ilot_presse = !c.ilot_presse)),
             );

@@ -6,6 +6,7 @@
 //! transmet ensuite les fichiers par le même message WM_DROPFILES qu'avant.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 
 use windows::core::{implement, Result};
 use windows::Win32::Foundation::*;
@@ -34,6 +35,47 @@ struct Cible {
 }
 
 const FICHIERS: FORMATETC = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+
+thread_local! {
+    /// Ce qui passe au-dessus d'une de nos fenêtres, et ses chemins s'ils ont été demandés.
+    static EN_COURS: RefCell<Option<(IDataObject, Option<Vec<PathBuf>>)>> = const { RefCell::new(None) };
+}
+
+/// Les fichiers en train d'être glissés. Lus seulement quand on les demande : une archive, par
+/// exemple, peut devoir les préparer.
+pub fn chemins() -> Vec<PathBuf> {
+    let Some((d, deja)) = EN_COURS.with(|e| e.borrow().clone()) else { return Vec::new() };
+    if let Some(v) = deja {
+        return v;
+    }
+    let v = unsafe {
+        d.GetData(&FICHIERS).map(|mut m| {
+            let v = liste(HDROP(m.u.hGlobal.0));
+            ReleaseStgMedium(&mut m);
+            v
+        })
+    }
+    .unwrap_or_default();
+    EN_COURS.with(|e| {
+        if let Some(e) = e.borrow_mut().as_mut() {
+            e.1 = Some(v.clone());
+        }
+    });
+    v
+}
+
+/// Les chemins d'un dépôt.
+pub fn liste(h: HDROP) -> Vec<PathBuf> {
+    unsafe {
+        (0..DragQueryFileW(h, u32::MAX, None))
+            .map(|i| {
+                let mut b = vec![0u16; DragQueryFileW(h, i, None) as usize + 1];
+                let n = DragQueryFileW(h, i, Some(&mut b)) as usize;
+                PathBuf::from(String::from_utf16_lossy(&b[..n]))
+            })
+            .collect()
+    }
+}
 
 /// La fenêtre accepte les fichiers et les reçoit par WM_DROPFILES.
 pub fn accepter(hwnd: HWND, effet: DROPEFFECT, survol: Option<Survol>) {
@@ -103,6 +145,7 @@ impl IDropTarget_Impl for Cible_Impl {
     fn DragEnter(&self, data: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, effet: *mut DROPEFFECT) -> Result<()> {
         unsafe {
             *self.donnees.borrow_mut() = data.filter(|d| d.QueryGetData(&FICHIERS) == S_OK).cloned();
+            EN_COURS.with(|e| *e.borrow_mut() = self.donnees.borrow().clone().map(|d| (d, None)));
             self.survoler(Some(pt));
             *effet = self.choisir(*effet);
             if let (Some(i), Some(d)) = (&self.image, data) {
@@ -128,6 +171,7 @@ impl IDropTarget_Impl for Cible_Impl {
             let _ = unsafe { i.DragLeave() };
         }
         self.donnees.borrow_mut().take();
+        EN_COURS.with(|e| e.take());
         self.survoler(None);
         Ok(())
     }
@@ -141,6 +185,7 @@ impl IDropTarget_Impl for Cible_Impl {
                 let _ = i.Drop(d, &POINT { x: pt.x, y: pt.y }, e);
             }
             let donnees = self.donnees.borrow_mut().take();
+            EN_COURS.with(|e| e.take());
             self.survoler(None);
             if let Some(d) = donnees {
                 self.transmettre(&d, pt)?;
@@ -153,7 +198,6 @@ impl IDropTarget_Impl for Cible_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::time::Duration;
     use windows::core::{w, PCWSTR};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;

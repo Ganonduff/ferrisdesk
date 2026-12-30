@@ -295,8 +295,16 @@ pub struct Config {
     /// L'îlot annonce les notifications à la place des bulles de Windows.
     pub remplace_bulles: bool,
     pub ilot_etagere: bool,
-    /// Historique des textes copiés (en mémoire seulement).
+    /// L'îlot s'ouvre sur l'accueil (un résumé), et non sur le dernier onglet vu.
+    pub ilot_accueil: bool,
+    /// Historique de ce qui est copié (voir copies.rs).
     pub ilot_presse: bool,
+    /// Le retrouver après un redémarrage : il est alors écrit sur le disque, chiffré.
+    pub presse_garder: bool,
+    /// Un clic colle dans la fenêtre d'avant (sinon, il copie seulement).
+    pub presse_coller: bool,
+    /// Une image copiée se montre un instant sous l'îlot, prête à être glissée ailleurs.
+    pub presse_images: bool,
     /// Petite bulle « Copié » dans l'îlot à chaque copie.
     pub ilot_bulle_copie: bool,
     /// Son à la fin du minuteur et des phases du Pomodoro.
@@ -514,7 +522,11 @@ impl Default for Config {
             remplace_volume: false,
             remplace_bulles: false,
             ilot_etagere: true,
+            ilot_accueil: true,
             ilot_presse: true,
+            presse_garder: false,
+            presse_coller: true,
+            presse_images: true,
             ilot_bulle_copie: true,
             ilot_son: true,
             pomodoro_travail: 25,

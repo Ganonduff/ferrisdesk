@@ -169,7 +169,29 @@ pub(crate) fn decode_art(r: &windows::Storage::Streams::IRandomAccessStreamRefer
 // ---------------------------------------------------------------------------
 // Volume
 
+/// La sortie par défaut. La demander à Windows est long : elle est gardée trois secondes.
 fn endpoint() -> Option<IAudioEndpointVolume> {
+    use std::mem::ManuallyDrop;
+    use std::time::Instant;
+    // (Jamais rendue à la toute fin du fil : COM n'y est plus.)
+    thread_local!(static SORTIE: std::cell::RefCell<Option<(Instant, ManuallyDrop<IAudioEndpointVolume>)>> = const { std::cell::RefCell::new(None) });
+    SORTIE.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some((t, v)) = &*s {
+            if t.elapsed() < Duration::from_secs(3) {
+                return Some(IAudioEndpointVolume::clone(v));
+            }
+        }
+        if let Some((_, v)) = s.take() {
+            drop(ManuallyDrop::into_inner(v));
+        }
+        let v = ouvrir_sortie()?;
+        *s = Some((Instant::now(), ManuallyDrop::new(v.clone())));
+        Some(v)
+    })
+}
+
+fn ouvrir_sortie() -> Option<IAudioEndpointVolume> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let dev = en.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;

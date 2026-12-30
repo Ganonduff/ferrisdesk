@@ -37,7 +37,7 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -119,6 +119,7 @@ fn fin_menu(hwnd: HWND) {
         d.start_anim();
     });
 }
+use crate::ouvrir_avec::{self, Moyen};
 use crate::{apercu, appid, appmenu, corbeille, demarrer, ecrans, extras, media, perf, reglages, stash, trayhost, Surface};
 
 const ANIM: usize = 1;
@@ -127,6 +128,8 @@ const REFRESH: usize = 2;
 const APERCU: usize = 3;
 /// Animation des icônes de performances.
 const PERF: usize = 4;
+/// Des fichiers attendent au-dessus d'une appli ouverte.
+const RESSORT: usize = 5;
 const WM_MOUSELEAVE_: u32 = 0x02A3;
 const WM_APPBAR: u32 = WM_APP + 60;
 /// La liste des icônes de notification a changé.
@@ -219,6 +222,8 @@ enum Depot {
     Garder,
     /// Au milieu d'un dossier : ils y seront rangés.
     Dossier(usize),
+    /// Au milieu d'une appli : elle les ouvrira.
+    Ouvrir(usize),
 }
 
 struct Dock {
@@ -272,6 +277,16 @@ struct Dock {
     appui: Option<(usize, f32)>,
     glisse: Option<Glisse>,
     depot: Depot,
+    /// Appli sous les fichiers glissés : sa clé, et comment elle les ouvrirait.
+    essai: Option<(String, Option<Moyen>)>,
+    /// La même, si elle est ouverte : attendre dessus montre ses fenêtres, l'une après l'autre.
+    ressort: Option<(String, Vec<HWND>, usize)>,
+    /// Applis gardées déjà lues : réglages d'alors, quand, chemins et identités.
+    gardees: Option<(Arc<config::Config>, Instant, Vec<(String, String)>)>,
+    /// Dernière image des tuiles de performances.
+    anime: Option<Instant>,
+    /// Ce qui est à l'écran : réglages d'alors, et empreinte de tout ce qui se voit.
+    montre: Option<(Arc<config::Config>, u64)>,
     /// Dossiers gardés : nom, icône, et si c'est l'icône commune.
     dossiers: HashMap<String, (String, Option<Arc<Image>>, bool)>,
 }
@@ -450,21 +465,20 @@ fn hote_icones() -> bool {
 
 fn taskbars() -> Vec<HWND> {
     let mut out = Vec::new();
-    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
-        let out = &mut *(lp.0 as *mut Vec<HWND>);
-        let mut cls = [0u16; 40];
-        let n = GetClassNameW(h, &mut cls);
-        let c = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
-        // (Pas notre propre « Shell_TrayWnd », celle de l'hôte des icônes.)
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        if (c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") && pid != std::process::id() {
-            out.push(h);
+    for classe in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+        let mut h = HWND::default();
+        while let Ok(n) = unsafe { FindWindowExW(HWND::default(), h, classe, PCWSTR::null()) } {
+            if n.is_invalid() || out.len() > 32 {
+                break;
+            }
+            h = n;
+            // (Pas notre propre « Shell_TrayWnd », celle de l'hôte des icônes.)
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            if pid != std::process::id() {
+                out.push(h);
+            }
         }
-        TRUE
-    }
-    unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize));
     }
     out
 }
@@ -724,7 +738,7 @@ pub(crate) fn exe_of(h: HWND) -> Option<String> {
 /// Les fenêtres « d'applis » visibles, comme dans la barre des tâches.
 /// Une fenêtre maximisée (et pas réduite) sur cet écran ?
 pub(crate) fn fenetre_maximisee(hmon: HMONITOR) -> bool {
-    app_windows().into_iter().any(|h| unsafe { IsZoomed(h).as_bool() && !IsIconic(h).as_bool() } && ecrans::de_fenetre(h) == hmon)
+    app_windows_recentes().into_iter().any(|h| unsafe { IsZoomed(h).as_bool() && !IsIconic(h).as_bool() } && ecrans::de_fenetre(h) == hmon)
 }
 
 /// Une fenêtre d'appli, sur n'importe quel bureau virtuel (elle peut y être cachée par Windows).
@@ -736,6 +750,56 @@ pub(crate) fn fenetre_appli(h: HWND) -> bool {
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
         ex & WS_EX_TOOLWINDOW.0 == 0 || ex & WS_EX_APPWINDOW.0 != 0
     }
+}
+
+/// La même liste, relue au plus quatre fois par seconde : les docks et les îlots de chaque
+/// écran la demandent tous en même temps.
+pub(crate) fn app_windows_recentes() -> Vec<HWND> {
+    thread_local!(static LUE: RefCell<Option<(Instant, Vec<HWND>)>> = const { RefCell::new(None) });
+    LUE.with(|l| {
+        let mut l = l.borrow_mut();
+        match &*l {
+            Some((t, v)) if t.elapsed().as_millis() < 250 => v.clone(),
+            _ => {
+                let v = app_windows();
+                *l = Some((Instant::now(), v.clone()));
+                v
+            }
+        }
+    })
+}
+
+/// Le programme et l'identifiant d'une fenêtre. Ils ne changent presque jamais : relus à chaque
+/// fois pendant ses dix premières secondes (certaines applis donnent leur identifiant en
+/// retard), puis toutes les dix secondes.
+fn programme_et_id(h: HWND) -> Option<(String, Option<String>)> {
+    struct Lue {
+        pid: u32,
+        vue: Instant,
+        lue: Instant,
+        exe: String,
+        id: Option<String>,
+    }
+    thread_local!(static LUES: RefCell<HashMap<isize, Lue>> = Default::default());
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    let cle = h.0 as isize;
+    let (deja, vue) = LUES.with(|l| match l.borrow().get(&cle).filter(|e| e.pid == pid) {
+        Some(e) if e.vue.elapsed().as_secs() >= 10 && e.lue.elapsed().as_secs() < 10 => (Some((e.exe.clone(), e.id.clone())), e.vue),
+        Some(e) => (None, e.vue),
+        None => (None, Instant::now()),
+    });
+    if deja.is_some() {
+        return deja;
+    }
+    let exe = exe_of(h)?;
+    let id = appmenu::app_id(h);
+    LUES.with(|l| {
+        let mut l = l.borrow_mut();
+        l.retain(|h, _| unsafe { IsWindow(HWND(*h as *mut c_void)).as_bool() });
+        l.insert(cle, Lue { pid, vue, lue: Instant::now(), exe: exe.clone(), id: id.clone() });
+    });
+    Some((exe, id))
 }
 
 pub(crate) fn app_windows() -> Vec<HWND> {
@@ -919,6 +983,11 @@ impl Dock {
             appui: None,
             glisse: None,
             depot: Depot::Non,
+            essai: None,
+            ressort: None,
+            gardees: None,
+            montre: None,
+            anime: None,
             dossiers: HashMap::new(),
             menu: false,
             maximisee: false,
@@ -956,15 +1025,15 @@ impl Dock {
             }
         }
         let mut running: Vec<(String, PathBuf, String, HWND)> = Vec::new();
-        for h in app_windows() {
-            let Some(exe) = exe_of(h) else { continue };
+        for h in app_windows_recentes() {
+            let Some((exe, app_id)) = programme_et_id(h) else { continue };
             let lower = exe.to_lowercase();
             if lower.ends_with("\\applicationframehost.exe") {
                 let t = win_title(h);
                 // L'identifiant de l'appli, stable ; son titre peut changer (page, document).
-                let id = appmenu::app_id(h).unwrap_or_else(|| t.clone());
+                let id = app_id.unwrap_or_else(|| t.clone());
                 running.push((format!("uwp:{id}"), PathBuf::from(&exe), t, h));
-            } else if let Some(id) = appmenu::app_id(h).filter(|i| i.contains("_crx_")) {
+            } else if let Some(id) = app_id.filter(|i| i.contains("_crx_")) {
                 // Appli web du navigateur (Chrome, Edge…) : sa propre icône et sa propre place,
                 // pas celles du navigateur.
                 let t = win_title(h);
@@ -991,8 +1060,12 @@ impl Dock {
         let ici = |h: &HWND| !trier || ecrans::de_fenetre(*h) == hmon;
         let mut items = vec![Item::new(Kind::Start, tr("Démarrer", "Start"), None)];
         let mut used = vec![false; running.len()];
-        // Applis gardées : (chemin, identité du programme visé).
-        let mut pins: Vec<(String, String)> = Vec::new();
+        // Applis gardées : (chemin, identité du programme visé). Leurs fichiers ne sont relus que
+        // toutes les cinq secondes, ou quand les réglages changent.
+        let deja = self.gardees.take().filter(|g| Arc::ptr_eq(&g.0, &cfg) && g.1.elapsed().as_secs() < 5);
+        let relire = deja.is_none();
+        let mut pins: Vec<(String, String)> = deja.as_ref().map(|g| g.2.clone()).unwrap_or_default();
+        self.gardees = deja;
         let mut dossiers: Vec<Item> = Vec::new();
         for p in &epingles(&self.ecran) {
             if est_dossier(p) {
@@ -1006,6 +1079,9 @@ impl Dock {
                     })
                     .clone();
                 dossiers.push(Item::new(Kind::Dossier { key, path, commun }, nom, icone));
+                continue;
+            }
+            if !relire {
                 continue;
             }
             let mut p = p.clone();
@@ -1027,6 +1103,9 @@ impl Dock {
             if id.is_empty() || !pins.iter().any(|x| x.1 == id) {
                 pins.push((p, id));
             }
+        }
+        if relire {
+            self.gardees = Some((cfg.clone(), Instant::now(), pins.clone()));
         }
         // D'abord les correspondances exactes, puis les applis ouvertes par un lanceur.
         let mut pin_wins: Vec<Vec<HWND>> = vec![Vec::new(); pins.len()];
@@ -1379,7 +1458,45 @@ impl Dock {
         self.icons_font.draw(&mut self.canvas, cx - gw / 2.0, cy - asc + px / 2.0, &g, px, rgb, op, &all);
     }
 
+    /// Tout ce qui se voit au repos, en un nombre. (Les valeurs des tuiles de performances n'en
+    /// sont pas : `animer_perf` les redessine à part.)
+    fn empreinte(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        (&self.clock, reglages::accent(), self.win, self.hidden_fs).hash(&mut h);
+        let devant = unsafe { GetForegroundWindow() };
+        for it in &self.items {
+            std::mem::discriminant(&it.kind).hash(&mut h);
+            (&it.name, it.icon.as_ref().map(Arc::as_ptr)).hash(&mut h);
+            match &it.badge {
+                None => 0u8.hash(&mut h),
+                Some(Pastille::Point) => 1u8.hash(&mut h),
+                Some(Pastille::Nombre(n)) => (2u8, n).hash(&mut h),
+                Some(Pastille::Icone(i)) => (3u8, Arc::as_ptr(i)).hash(&mut h),
+            }
+            match &it.kind {
+                Kind::App { key, wins, .. } => (key, wins.is_empty(), wins.contains(&devant), wins.iter().all(|w| unsafe { IsIconic(*w).as_bool() })).hash(&mut h),
+                Kind::Perf(n, l) => (n, l.to_bits()).hash(&mut h),
+                Kind::TrayVol => media::volume().is_some_and(|v| v.1).hash(&mut h),
+                _ => {}
+            }
+        }
+        h.finish()
+    }
+
+    /// Redessine si quelque chose a changé depuis la dernière image.
+    fn draw_si_change(&mut self) {
+        let e = self.empreinte();
+        let pareil = self.montre.as_ref().is_some_and(|m| m.1 == e && Arc::ptr_eq(&m.0, &config::get()));
+        if !pareil {
+            self.draw();
+        } else if !self.tuiles.is_empty() && self.fonds.is_empty() && !self.timer_on && self.hide_t < 0.02 {
+            self.draw(); // les tuiles n'ont pas pu être préparées (dock qui revenait)
+        }
+    }
+
     fn draw(&mut self) {
+        self.montre = Some((config::get(), self.empreinte()));
         let cfg = config::get();
         let s = self.s;
         let lk = self.look();
@@ -1461,8 +1578,8 @@ impl Dock {
                 plein(&mut self.canvas, r4(a - 3.0 * s, sz + 6.0 * s, bg_d + pad * 0.6, bg_h - pad * 1.2), 8.0 * s, lk.fg, 0.12);
             }
             let dragged = self.glisse.as_ref().is_some_and(|g| g.idx == i);
-            if self.depot == Depot::Dossier(i) {
-                // Les fichiers glissés iront dans ce dossier.
+            if matches!(self.depot, Depot::Dossier(n) | Depot::Ouvrir(n) if n == i) {
+                // Les fichiers glissés iront dans ce dossier, ou seront ouverts par cette appli.
                 let m = 4.0 * s;
                 self.canvas.fill_round_rect(x - m, y - m, sz + 2.0 * m, sz + 2.0 * m, sz * 0.2, accent, 0.75);
             }
@@ -1564,6 +1681,7 @@ impl Dock {
                     Depot::Non => name,
                     Depot::Garder => tr("Garder dans le dock", "Keep in dock").to_string(),
                     Depot::Dossier(_) => format!("{} {name}", tr("Ranger dans", "Move to")),
+                    Depot::Ouvrir(_) => format!("{} {name}", tr("Ouvrir avec", "Open with")),
                 };
                 // Du côté du bureau, après l'icône agrandie.
                 let d = bg_d + (sz + pad).max(bg_h) + 8.0 * s;
@@ -1775,15 +1893,27 @@ impl Dock {
         }
     }
 
-    /// Le dossier où irait un fichier lâché ici : il faut viser le milieu de son icône, les
-    /// bords servent à poser quelque chose à côté.
-    fn dossier_vise(&self, x: f32, y: f32) -> Option<usize> {
+    /// L'icône visée par un fichier lâché ici : il faut viser son milieu, les bords servent à
+    /// poser quelque chose à côté.
+    fn milieu(&self, x: f32, y: f32) -> Option<usize> {
         let i = self.item_at(x, y)?;
-        let r = self.rects.get(i)?;
-        let (debut, l) = self.etendue(*r);
+        let (debut, l) = self.etendue(*self.rects.get(i)?);
         let a = self.place(x, y)?;
-        let dedans = a >= debut + l * 0.12 && a < debut + l * 0.88;
-        (dedans && matches!(self.items[i].kind, Kind::Dossier { .. } | Kind::Downloads)).then_some(i)
+        (a >= debut + l * 0.12 && a < debut + l * 0.88).then_some(i)
+    }
+
+    /// Le dossier où irait un fichier lâché ici.
+    fn dossier_vise(&self, x: f32, y: f32) -> Option<usize> {
+        self.milieu(x, y).filter(|i| matches!(self.items[*i].kind, Kind::Dossier { .. } | Kind::Downloads))
+    }
+
+    /// L'appli où irait un fichier lâché ici : rang, clé, programme, fenêtres.
+    fn appli_visee(&self, x: f32, y: f32) -> Option<(usize, String, PathBuf, Vec<HWND>)> {
+        let i = self.milieu(x, y)?;
+        match &self.items[i].kind {
+            Kind::App { key, path, wins, ailleurs, .. } => Some((i, key.clone(), path.clone(), if wins.is_empty() { ailleurs.clone() } else { wins.clone() })),
+            _ => None,
+        }
     }
 
     fn item_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -1871,17 +2001,53 @@ fn cle_dossier(k: &Kind) -> String {
 /// Des fichiers passent au-dessus du dock : il se montre, et indique ce qu'il en ferait.
 fn survol_depot(hwnd: HWND, p: Option<(i32, i32)>) -> Option<DROPEFFECT> {
     let _p = pour(hwnd);
+    let appli = p.and_then(|(x, y)| with(|d| d.appli_visee(x as f32, y as f32)).flatten());
+    // Une seule question par appli : lire un raccourci à chaque mouvement serait lent.
+    // (Hors de `with` : Windows peut nous envoyer des messages pendant ce temps.)
+    let nouvelle = appli.as_ref().filter(|a| with(|d| d.essai.as_ref().is_some_and(|e| e.0 == a.1)) == Some(false));
+    let essai = nouvelle.map(|a| (a.1.clone(), ouvrir_avec::moyen(&a.1, &a.2, &crate::glisser::chemins(), lnk_target)));
     with(|d| {
-        d.depot = match p {
-            None => Depot::Non,
-            Some((x, y)) => d.dossier_vise(x as f32, y as f32).map_or(Depot::Garder, Depot::Dossier),
+        if p.is_none() {
+            d.essai = None;
+        } else if essai.is_some() {
+            d.essai = essai;
+        }
+        let peut = |a: &(usize, String, PathBuf, Vec<HWND>)| d.essai.as_ref().is_some_and(|e| e.0 == a.1 && e.1.is_some());
+        d.depot = match (p, &appli) {
+            (None, _) => Depot::Non,
+            (_, Some(a)) if peut(a) => Depot::Ouvrir(a.0),
+            (Some((x, y)), _) => d.dossier_vise(x as f32, y as f32).map_or(Depot::Garder, Depot::Dossier),
         };
+        // Attendre au-dessus d'une appli ouverte la montre, pour y lâcher les fichiers.
+        let ouverte = appli.filter(|a| !a.3.is_empty());
+        if ouverte.as_ref().map(|a| &a.1) != d.ressort.as_ref().map(|r| &r.0) {
+            d.ressort = ouverte.map(|a| (a.1, a.3, 0));
+            unsafe {
+                if d.ressort.is_some() {
+                    SetTimer(hwnd, RESSORT, 800, None);
+                } else {
+                    let _ = KillTimer(hwnd, RESSORT);
+                }
+            }
+        }
         d.mouse = p.and_then(|p| d.place(p.0 as f32, p.1 as f32));
         d.left_at = d.mouse.is_none().then(Instant::now);
         d.start_anim();
-        matches!(d.depot, Depot::Dossier(_)).then_some(DROPEFFECT_MOVE)
+        match d.depot {
+            Depot::Dossier(_) => Some(DROPEFFECT_MOVE),
+            Depot::Ouvrir(_) => Some(DROPEFFECT_COPY),
+            _ => None,
+        }
     })
     .flatten()
+}
+
+/// La fenêtre à montrer maintenant, et s'il faudra passer à la suivante.
+fn detendre(d: &mut Dock) -> Option<(HWND, bool)> {
+    let (_, wins, n) = d.ressort.as_mut()?;
+    let h = *wins.get(*n % wins.len())?;
+    *n += 1;
+    Some((h, wins.len() > 1))
 }
 
 fn click(hwnd: HWND, i: usize) {
@@ -2294,10 +2460,27 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 if wp.0 == ANIM {
                     with(|d| d.tick());
                 } else if wp.0 == PERF {
-                    with(|d| d.animer_perf());
+                    // Personne devant l'ordinateur depuis une minute : une image par seconde suffit.
+                    let calme = extras::sans_activite() >= 60_000;
+                    with(|d| {
+                        if !calme || d.anime.is_none_or(|t| t.elapsed().as_millis() >= 1000) {
+                            d.anime = Some(Instant::now());
+                            d.animer_perf();
+                        }
+                    });
                 } else if wp.0 == APERCU {
                     let _ = KillTimer(hwnd, APERCU);
                     montrer_apercu();
+                } else if wp.0 == RESSORT {
+                    let _ = KillTimer(hwnd, RESSORT);
+                    if let Some((h, encore)) = with(detendre).flatten() {
+                        if encore {
+                            SetTimer(hwnd, RESSORT, 1500, None);
+                        }
+                        if IsWindow(h).as_bool() && GetForegroundWindow() != h {
+                            activate(h);
+                        }
+                    }
                 } else {
                     with(|d| {
                         let hide = crate::ilot::fullscreen_app(&d.mon);
@@ -2317,11 +2500,8 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                                 }
                             }
                         }
-                        let before = (d.items.len(), d.clock.clone());
                         d.refresh();
-                        if (d.items.len(), d.clock.clone()) != before || d.mouse.is_none() {
-                            d.draw();
-                        }
+                        d.draw_si_change();
                     });
                     if config::get().dock_menu_suit && docks().first() == Some(&hwnd) {
                         suivre_demarrer_principal();
@@ -2444,17 +2624,15 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
             WM_DROPFILES => {
                 let hdrop = HDROP(wp.0 as *mut c_void);
-                let n = DragQueryFileW(hdrop, u32::MAX, None);
-                let mut paths = Vec::new();
-                for i in 0..n {
-                    let len = DragQueryFileW(hdrop, i, None) as usize;
-                    let mut buf = vec![0u16; len + 1];
-                    DragQueryFileW(hdrop, i, Some(&mut buf));
-                    paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
-                }
+                let paths = crate::glisser::liste(hdrop);
                 let mut p = POINT::default();
                 let _ = DragQueryPoint(hdrop, &mut p);
                 DragFinish(hdrop);
+                let appli = with(|d| d.appli_visee(p.x as f32, p.y as f32)).flatten();
+                if let Some(m) = appli.and_then(|a| ouvrir_avec::moyen(&a.1, &a.2, &paths, lnk_target)) {
+                    ouvrir_avec::ouvrir(m, paths);
+                    return LRESULT(0);
+                }
                 let dossier = with(|d| d.dossier_vise(p.x as f32, p.y as f32).and_then(|i| d.dossier_de(i))).flatten();
                 match dossier {
                     Some(dossier) => stash::deposer(hwnd, &paths, &dossier),
@@ -3065,6 +3243,13 @@ pub(crate) mod tests {
         (d.mouse, d.hover_t, d.depot) = (Some(r.0 + r.2 / 2.0), 1.0, Depot::Dossier(i));
         d.draw();
         crate::render::enregistrer(&d.canvas, "docksurvol");
+        // La première appli gardée : ouvrir avec.
+        let r = d.rects[1];
+        assert_eq!(d.appli_visee(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0).map(|a| a.0), Some(1));
+        assert!(d.appli_visee(r.0 + 1.0, r.1 + r.3 / 2.0).is_none() && d.dossier_vise(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0).is_none());
+        (d.mouse, d.depot) = (Some(r.0 + r.2 / 2.0), Depot::Ouvrir(1));
+        d.draw();
+        crate::render::enregistrer(&d.canvas, "dockouvrir");
         (d.mouse, d.hover_t, d.depot) = (None, 0.0, Depot::Non);
         d.draw();
         crate::render::enregistrer(&d.canvas, "dockdossiers");
@@ -3090,7 +3275,7 @@ pub(crate) mod tests {
     #[ignore]
     fn depot_reel() {
         use pile::tests::Essai;
-        use windows::Win32::System::Ole::{IDropTarget, DROPEFFECT_COPY, DROPEFFECT_NONE};
+        use windows::Win32::System::Ole::{IDropTarget, DROPEFFECT_NONE};
         use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
         #[link(name = "user32")]
         extern "system" {
@@ -3155,6 +3340,54 @@ pub(crate) mod tests {
             assert!(e.0.join("b.txt").exists());
             // (Windows peut rendre la forme longue d'un chemin donné en forme courte.)
             assert!(config::get().dock_apps[1].ends_with("\\b.txt") && config::get().dock_apps.len() == 2);
+            // Sur une appli : elle ouvre le fichier, et rien n'est ajouté au dock. (FERRISDESK_TEMOIN :
+            // un programme sans fenêtre, qui écrit ce qu'il a reçu à côté de lui.)
+            let temoin = e.0.join("Temoin.exe");
+            std::fs::copy(std::env::var("FERRISDESK_TEMOIN").unwrap(), &temoin).unwrap();
+            config::update(|c| c.dock_apps.insert(0, temoin.display().to_string()));
+            with(|d| (d.refresh(), d.start_anim()));
+            assert_eq!(glisser("b.txt", 1), DROPEFFECT_COPY);
+            let recu = e.0.join("recu.txt");
+            for _ in 0..100 {
+                if !recu.exists() {
+                    pomper(50);
+                }
+            }
+            pomper(100);
+            assert!(std::fs::read_to_string(&recu).unwrap().ends_with("b.txt"));
+            assert!(e.0.join("b.txt").exists() && config::get().dock_apps.len() == 3);
+            // Un programme lâché dessus est gardé, comme avant.
+            assert_eq!(glisser("Temoin.exe", 1), DROPEFFECT_LINK);
+            assert_eq!(config::get().dock_apps.len(), 3, "déjà gardé");
+            // Attendre dessus montre sa fenêtre.
+            let sa = CreateWindowExW(WS_EX_LEFT, w!("STATIC"), w!("essai"), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MINIMIZE, 0, 0, 200, 200, HWND::default(), HMENU::default(), HINSTANCE::default(), None).unwrap();
+            assert!(IsIconic(sa).as_bool());
+            let data = stash::donnees(&[e.0.join("b.txt")]).unwrap();
+            let mut ef = tous;
+            t.DragEnter(&data, cles, vers(1), &mut ef).unwrap();
+            let debut = Instant::now();
+            let mut quand = None;
+            while quand.is_none() && debut.elapsed().as_millis() < 3000 {
+                with(|d| {
+                    if let Kind::App { wins, .. } = &mut d.items[1].kind {
+                        *wins = vec![sa];
+                    }
+                });
+                ef = tous;
+                t.DragOver(cles, vers(1), &mut ef).unwrap();
+                pomper(15);
+                quand = (!IsIconic(sa).as_bool()).then(|| debut.elapsed().as_millis());
+            }
+            println!("fenêtre montrée après {quand:?} ms");
+            assert!(quand.is_some_and(|q| q >= 700));
+            t.DragLeave().unwrap();
+            assert!(with(|d| d.ressort.is_none() && d.essai.is_none()).unwrap());
+            let _ = DestroyWindow(sa);
+            config::update(|c| {
+                c.dock_apps.remove(0);
+            });
+            with(|d| (d.refresh(), d.start_anim()));
+            pomper(300);
             // Un clic montre le contenu, un second le referme.
             let clic = |i: usize| {
                 // La souris vient de passer : le dock, qui se masque tout seul, est là.
@@ -3179,6 +3412,80 @@ pub(crate) mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// Combien coûtent les fils de fond, l'un après l'autre (ils ne font que lire) :
+    /// `cargo test cout_fils -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cout_fils() {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        let temps = || unsafe {
+            let (mut a, mut b, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u).unwrap();
+            let v = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 1e4;
+            v(k) + v(u)
+        };
+        let mut avant = 0.0;
+        let fils: [(&str, fn()); 5] = [("rien", || ()), ("corbeille", pastilles::suivre_corbeille), ("lecture", || media::start(HWND::default(), 0)), ("notifications", || crate::notifs::start(HWND::default(), 0)), ("mesures", crate::sysinfo::start_perf)];
+        for (nom, f) in fils {
+            f();
+            std::thread::sleep(std::time::Duration::from_secs(3)); // le démarrage ne compte pas
+            let t = temps();
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            let p = (temps() - t) / 80.0;
+            println!("{nom:<16}{:.2} % d'un coeur", p - avant);
+            avant = p;
+        }
+    }
+
+    /// Combien coûte chaque travail fait en permanence, au repos (lit les fenêtres ouvertes, n'en
+    /// montre et n'en change aucune) : `cargo test --release cout_repos -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cout_repos() {
+        assert!(std::env::var("LOCALAPPDATA").unwrap().contains("ferrisdesk-essai"));
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        crate::sysinfo::start_perf();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let mesurer = |nom: &str, par_seconde: f32, f: &mut dyn FnMut()| {
+            f(); // les caches se remplissent
+            let t = Instant::now();
+            let mut n = 0;
+            while n < 5 || t.elapsed().as_millis() < 400 {
+                f();
+                n += 1;
+            }
+            let us = t.elapsed().as_micros() as f32 / n as f32;
+            println!("{nom:<28}{us:>9.0} us  x{par_seconde:>5}/s = {:.2} % d'un coeur", us * par_seconde / 1e4);
+        };
+        mesurer("config::get", 1.0, &mut || drop(config::get()));
+        mesurer("app_windows", 1.0, &mut || drop(app_windows()));
+        mesurer("écrans", 4.0, &mut || drop(ecrans::tous()));
+        mesurer("volume", 1.0, &mut || _ = std::hint::black_box(media::volume()));
+        mesurer("barres de Windows", 2.0, &mut || drop(taskbars()));
+        mesurer("réserve", 0.5, &mut || drop(stash::list()));
+        for e in ecrans::tous() {
+            let mut d = Dock::nouveau(HWND::default(), &e.cle);
+            d.relayout();
+            d.refresh();
+            d.draw();
+            println!("-- écran {}x{}, {} icônes, {} tuiles", d.canvas.w, d.canvas.h, d.items.len(), d.fonds.len());
+            mesurer("plein écran ?", 2.0, &mut || _ = std::hint::black_box(crate::ilot::fullscreen_app(&d.mon)));
+            mesurer("refresh", 1.0, &mut || d.refresh());
+            mesurer("draw (animations)", 0.0, &mut || d.draw());
+            mesurer("draw_si_change", 1.0, &mut || d.draw_si_change());
+            for (n, t) in d.tuiles.clone().iter().enumerate() {
+                let mut c = Canvas::new(200, 100);
+                mesurer(&format!("  icône {n} {}", t.nom), 0.0, &mut || perf::icone(&mut c, t, 50.0, 50.0, 40.0, [255; 3], 1.0));
+                mesurer("  avec son texte", 0.0, &mut || perf::tuile_dock(&mut c, &mut d.text, t, 10.0, 50.0, 72.0, [255; 3]));
+            }
+            mesurer("animer_perf (sans présenter)", 20.0, &mut || d.animer_perf());
+        }
     }
 
     /// Dessine le dock de chaque écran hors écran :

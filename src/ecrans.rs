@@ -89,6 +89,17 @@ pub fn par_cle(cle: &str) -> Option<Ecran> {
     tous().into_iter().find(|e| e.cle == cle)
 }
 
+/// L'écran où est ce rectangle, et sa place libre. (Bien plus rapide que `par_cle`, qui demande
+/// à Windows le nom de chaque écran.)
+pub fn place_libre(r: &RECT) -> (HMONITOR, RECT) {
+    unsafe {
+        let h = MonitorFromRect(r, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(h, &mut mi);
+        (h, mi.rcWork)
+    }
+}
+
 /// L'écran d'une fenêtre (pour une fenêtre réduite : celui où elle reviendra).
 pub fn de_fenetre(h: HWND) -> HMONITOR {
     unsafe {

@@ -1,8 +1,7 @@
 //! Les extras de l'îlot, sans dessin : minuteur / Pomodoro / chronomètre,
-//! étagère de fichiers, historique du presse-papiers et contrôles rapides
+//! étagère de fichiers et contrôles rapides
 //! (Wi-Fi, Bluetooth, mode sombre, luminosité, verrouillage, capture).
 
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -158,75 +157,9 @@ pub fn shelf_save(v: &[PathBuf]) {
 }
 
 // ---------------------------------------------------------------------------
-// Presse-papiers : les derniers textes copiés, gardés en mémoire seulement.
+// Presse-papiers (l'historique est dans copies.rs)
 
-const CLIP_MAX: usize = 12;
 const CF_UNICODETEXT: u32 = 13;
-
-fn clip_hist() -> &'static Mutex<VecDeque<String>> {
-    static H: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
-    H.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-/// Texte qu'on vient de remettre soi-même dans le presse-papiers (à ne pas recompter).
-fn own_set() -> &'static Mutex<Option<String>> {
-    static S: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(None))
-}
-
-pub fn clip_list() -> Vec<String> {
-    clip_hist().lock().map(|h| h.iter().cloned().collect()).unwrap_or_default()
-}
-
-pub fn clip_clear() {
-    if let Ok(mut h) = clip_hist().lock() {
-        h.clear();
-    }
-}
-
-/// Lit le presse-papiers après un changement. Renvoie vrai si un nouveau texte
-/// a été ajouté. Les gestionnaires de mots de passe marquent leurs copies pour
-/// qu'on ne les garde pas : on respecte ce marquage.
-pub fn clip_changed(hwnd: HWND) -> bool {
-    unsafe {
-        let excl = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
-        if excl != 0 && IsClipboardFormatAvailable(excl).is_ok() {
-            return false;
-        }
-        let hist_off = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
-        if hist_off != 0 && IsClipboardFormatAvailable(hist_off).is_ok() {
-            return false; // marqué « ne pas garder dans l'historique »
-        }
-        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() || OpenClipboard(hwnd).is_err() {
-            return false;
-        }
-        let mut text = String::new();
-        if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
-            let p = GlobalLock(HGLOBAL(h.0)) as *const u16;
-            if !p.is_null() {
-                let mut n = 0;
-                while *p.add(n) != 0 && n < 100_000 {
-                    n += 1;
-                }
-                text = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-                let _ = GlobalUnlock(HGLOBAL(h.0));
-            }
-        }
-        let _ = CloseClipboard();
-        let text = text.trim().to_string();
-        if text.is_empty() {
-            return false;
-        }
-        if own_set().lock().ok().and_then(|mut s| s.take()).is_some_and(|s| s == text) {
-            return false;
-        }
-        let Ok(mut h) = clip_hist().lock() else { return false };
-        h.retain(|t| *t != text);
-        h.push_front(text);
-        h.truncate(CLIP_MAX);
-        true
-    }
-}
 
 /// Texte actuellement dans le presse-papiers.
 pub fn clipboard_text(hwnd: HWND) -> Option<String> {
@@ -251,11 +184,12 @@ pub fn clipboard_text(hwnd: HWND) -> Option<String> {
     }
 }
 
-/// Remet un texte de l'historique dans le presse-papiers (et en tête de liste).
-pub fn clip_copy(hwnd: HWND, i: usize) {
-    if let Some(text) = clip_hist().lock().ok().and_then(|h| h.get(i).cloned()) {
-        copier(hwnd, text);
-    }
+/// Millisecondes depuis le dernier geste (souris ou clavier).
+pub fn sans_activite() -> u32 {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut l = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe { if GetLastInputInfo(&mut l).as_bool() { GetTickCount().wrapping_sub(l.dwTime) } else { 0 } }
 }
 
 pub fn copier(hwnd: HWND, text: String) {
@@ -270,17 +204,10 @@ pub fn copier(hwnd: HWND, text: String) {
             if !p.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
                 let _ = GlobalUnlock(g);
-                if let Ok(mut s) = own_set().lock() {
-                    *s = Some(text.clone());
-                }
                 let _ = SetClipboardData(CF_UNICODETEXT, HANDLE(g.0));
             }
         }
         let _ = CloseClipboard();
-    }
-    if let Ok(mut h) = clip_hist().lock() {
-        h.retain(|t| *t != text);
-        h.push_front(text);
     }
 }
 
